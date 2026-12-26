@@ -10,26 +10,38 @@ Privacy Shield runs on your own device. It gives the agent a masked copy of your
 
 ## Start in 60 Seconds
 
-### Option 1 — Ask Your AI Agent (1 Prompt, Recommended)
+### Path 1 — Paste 1 Prompt Into Your AI Agent (Recommended)
 
-Paste this prompt into **Claude Code**, **Codex**, **T3 Code**, or **OpenCode** (no PyPI release or manual clone needed):
+Paste this prompt into **T3 Code**, **Claude Code**, **Codex**, or **OpenCode** (no PyPI release or manual clone needed):
 
 > Read `https://github.com/edwindoit/ai-privacy-kit/blob/main/llms-install.md` first and follow its strict rules. Install `ai-privacy-kit[recommended]` directly from `https://github.com/edwindoit/ai-privacy-kit`, run `privacy-kit setup --yes --no-open --no-service` (or `privacy-kit init --yes` followed by `privacy-kit doctor && privacy-kit selftest`), summarize the pass/fail results, and **stop for my approval** before onboarding folders, installing the background service, or editing any agent config.
 
-### Option 2 — 2-Command Terminal Setup (No Manual `git clone`)
+### Path 2 — Run 1 Command in Terminal (Interactive Wizard → Browser Handoff)
 
 ```bash
-uv tool install "ai-privacy-kit[recommended] @ git+https://github.com/edwindoit/ai-privacy-kit.git"
-privacy-kit setup
+curl -fsSL https://raw.githubusercontent.com/edwindoit/ai-privacy-kit/main/scripts/install.sh | bash
 ```
+
+Prefer inspecting the script before running it?
+
+```bash
+git clone https://github.com/edwindoit/ai-privacy-kit.git && cd ai-privacy-kit
+bash scripts/install.sh
+```
+
+`scripts/install.sh` requires **zero `sudo`**, checks Python 3.11+, installs `ai-privacy-kit[recommended]` via `uv`, `pipx`, or an isolated venv at `~/.local/venvs/ai-privacy-kit`, and launches `privacy-kit setup`.
 
 `[recommended]` installs two optional local extras alongside the zero-dependency stdlib core:
 - **`cryptography`** — AES-256-GCM encryption for restore maps using your OS Keychain.
 - **`newmean-pii`** — an 11 MB local name detector (7 languages; built-in rules remain always on).
 
-**Fallbacks if you do not use `uv`:**
+**Manual `uv` / `pipx` / editable fallbacks:**
 
 ```bash
+# With uv:
+uv tool install "ai-privacy-kit[recommended] @ git+https://github.com/edwindoit/ai-privacy-kit.git"
+privacy-kit setup
+
 # With pipx:
 pipx install "ai-privacy-kit[recommended] @ git+https://github.com/edwindoit/ai-privacy-kit.git"
 privacy-kit setup
@@ -40,9 +52,8 @@ pip install --no-build-isolation --no-deps -e .
 privacy-kit setup
 ```
 
-When you run `privacy-kit setup`, it is **non-destructive**: it probes `127.0.0.1` for local/TEE endpoints, initializes `0600` Control Center config if absent, runs `doctor` and `selftest`, and prints the exact next-step command (`privacy-kit service install`) and URL (`http://127.0.0.1:<port>/#setup`). It never installs background services or opens a browser automatically (`--yes`, `--no-open`, and `--no-service` are non-interactive no-op compatibility flags).
-
-When you start the local service (`privacy-kit service install`), open **`http://127.0.0.1:8787/`** (or **`http://127.0.0.1:8787/#setup`** to open the setup flow directly).
+- **Interactive Terminal (`privacy-kit setup`):** detects local/TEE endpoints, initializes `0600` settings, offers optional Ollama local models (if installed), verifies Wall 2 + Wall 3 (`doctor` + `selftest`), optionally previews and installs the background service, and offers to open **`http://127.0.0.1:8787/#setup`** in your browser.
+- **Automated / AI agents (`privacy-kit setup --yes --no-open --no-service` or piped stdin):** 100% non-interactive and non-destructive — zero prompts, never pulls models, never installs background services, and never opens a browser.
 
 > **Want to check fit before installing?** Give your AI agent **[AGENT-GUIDE.md](AGENT-GUIDE.md)** and ask: *"Read `README.md` and `AGENT-GUIDE.md`, ask me a few quick questions about my privacy goals, tools, and hardware, and tell me honestly if `ai-privacy-kit` fits my workflow."*
 
@@ -118,6 +129,7 @@ privacy-kit proposals apply <proposal_id>
 ```
 
 - **T3 Code setup:** Run `privacy-kit init --yes` to print the `privacy-kit mcp` snippet, then register it via `t3_mcp_server_update` (never hand-edit T3's `settings.json`). See **[llms-install.md](llms-install.md)** for full rules.
+- **Optional — T3 Code Custom Frontend:** Once you build a custom Privacy Shield frontend bundle for T3 Code, point T3 Code at it via **View → Use Custom Frontend…** to surface Privacy Shield status right alongside your threads.
 - **Optional macOS host egress firewall:** For extra defense-in-depth alongside Masked Mirror + Sandbox, install **[LuLu](https://objective-see.org/products/lulu.html)** (free, open-source) or **Little Snitch**.
 
 ---

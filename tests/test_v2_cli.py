@@ -3336,6 +3336,319 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                     ])
                 self.assertEqual(rc_bad, 2, f"Expected exit 2 for --control-cors-origin {bad_origin!r}")
 
+    def test_interactive_setup_wizard_with_injected_callbacks_zero_real_side_effects(self) -> None:
+        from gateway.core.diagnostics import DiagnosticCheck, DoctorReport, SelftestReport
+        from gateway.core.launcher import ProxyHealthResult, ServiceInstallResult
+
+        pass_doc = DoctorReport(
+            ok=True,
+            checks=(
+                DiagnosticCheck(id="python-runtime", status="pass", category="host", summary="Python OK"),
+            ),
+            failed_count=0,
+            warn_count=0,
+            skipped_count=0,
+            duration_ms=8.0,
+        )
+        pass_st = SelftestReport(
+            ok=True,
+            checks=(
+                DiagnosticCheck(id="outbound_raw_and_encoded_leaks", status="pass", category="selftest", summary="OK"),
+            ),
+            failed_count=0,
+            duration_ms=6.0,
+        )
+        fail_doc = DoctorReport(
+            ok=False,
+            checks=(
+                DiagnosticCheck(
+                    id="sandbox-probe",
+                    status="fail",
+                    category="sandbox",
+                    summary="Sandbox probe failed.",
+                ),
+            ),
+            failed_count=1,
+            warn_count=0,
+            skipped_count=0,
+            duration_ms=5.0,
+        )
+
+        parser = v2_cli.build_v2_parser()
+
+        with tempfile.TemporaryDirectory(prefix="apk-setup-interactive-") as td:
+            root = Path(td)
+            settings_path = root / "state" / "control-center.json"
+            mirrors_root = root / "mirrors"
+
+            # 1. Full interactive happy path: choose Ollama pull (2), service install (y), open browser (Enter=Y)
+            prompts: list[str] = []
+            answers = iter(["2", "y", ""])
+            pulled: list[tuple[str, str]] = []
+            service_calls: list[tuple[str, int, bool]] = []
+            health_calls: list[tuple[str, int]] = []
+            opened_urls: list[str] = []
+
+            def _fake_input(prompt: str) -> str:
+                prompts.append(prompt)
+                return next(answers)
+
+            def _fake_service_install(*, host: str, port: int, dry_run: bool = False) -> ServiceInstallResult:
+                service_calls.append((host, port, dry_run))
+                return ServiceInstallResult(
+                    ok=True,
+                    dry_run=dry_run,
+                    platform="darwin",
+                    service_file=str(root / "fake.plist"),
+                    log_dir=str(root / "logs"),
+                    host=host,
+                    port=port,
+                    content="<plist/>",
+                    commands=(("launchctl", "bootstrap"),),
+                    detail="mocked",
+                )
+
+            def _fake_health(host: str, port: int) -> ProxyHealthResult:
+                health_calls.append((host, port))
+                return ProxyHealthResult(
+                    reachable=True,
+                    verified=True,
+                    status_code=200,
+                    service="ai-privacy-kit",
+                    url=f"http://{host}:{port}/health",
+                    reason="ok",
+                )
+
+            args = parser.parse_args([
+                "setup",
+                "--port", "8795",
+                "--settings-path", str(settings_path),
+                "--mirrors-root", str(mirrors_root),
+            ])
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    v2_cli,
+                    "detect_local_and_tee_endpoints",
+                    return_value=[{"id": "ollama", "name": "Ollama", "kind": "local_llm", "base_url": "http://127.0.0.1:11434"}],
+                ),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=True),
+                redirect_stdout(buf),
+            ):
+                rc = v2_cli._run_setup(
+                    args,
+                    input_fn=_fake_input,
+                    ollama_bin_fn=lambda: "/opt/homebrew/bin/ollama",
+                    ollama_pull_fn=lambda binary, model: pulled.append((binary, model)) or True,
+                    service_installer_fn=_fake_service_install,
+                    health_probe_fn=_fake_health,
+                    browser_open_fn=lambda url: opened_urls.append(url) or True,
+                )
+            out = buf.getvalue()
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(pulled, [("/opt/homebrew/bin/ollama", "gemma4:12b")])
+            self.assertEqual(service_calls, [("127.0.0.1", 8795, True), ("127.0.0.1", 8795, False)])
+            self.assertEqual(health_calls, [("127.0.0.1", 8795)])
+            self.assertEqual(opened_urls, ["http://127.0.0.1:8795/#setup"])
+            self.assertEqual(len(prompts), 3)
+            self.assertIn("Step 1 — Essentials & Local Detection", out)
+            self.assertIn("Step 2 — Optional Local Models", out)
+            self.assertIn("Step 3 — Verify Privacy Walls", out)
+            self.assertIn("✓ Privacy Shield is installed, verified, and running!", out)
+            self.assertIn("Setup dashboard: http://127.0.0.1:8795/#setup", out)
+            self.assertEqual(stat.S_IMODE(os.lstat(settings_path).st_mode), 0o600)
+
+            # 2. Ollama absent + user declines service -> zero ollama/service-install/browser calls
+            service_calls.clear()
+            opened_urls.clear()
+            buf_no_svc = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                redirect_stdout(buf_no_svc),
+            ):
+                rc2 = v2_cli._run_setup(
+                    args,
+                    input_fn=lambda _p: "n",
+                    ollama_bin_fn=lambda: None,
+                    ollama_pull_fn=lambda _b, _m: (_ for _ in ()).throw(AssertionError("should not pull")),
+                    service_installer_fn=_fake_service_install,
+                    health_probe_fn=_fake_health,
+                    browser_open_fn=lambda url: opened_urls.append(url) or True,
+                )
+            out2 = buf_no_svc.getvalue()
+            self.assertEqual(rc2, 0, out2)
+            self.assertIn("Ollama not detected", out2)
+            self.assertEqual(service_calls, [("127.0.0.1", 8795, True)])
+            self.assertEqual(opened_urls, [])
+
+            # 3. Failing doctor stops cleanly with exit 1 BEFORE offering service install or browser
+            service_calls.clear()
+            opened_urls.clear()
+            buf_fail = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=fail_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                redirect_stdout(buf_fail),
+            ):
+                rc3 = v2_cli._run_setup(
+                    args,
+                    input_fn=lambda _p: "1",
+                    ollama_bin_fn=lambda: None,
+                    service_installer_fn=_fake_service_install,
+                    health_probe_fn=_fake_health,
+                    browser_open_fn=lambda url: opened_urls.append(url) or True,
+                )
+            out3 = buf_fail.getvalue()
+            self.assertEqual(rc3, 1, out3)
+            self.assertIn("✗ sandbox-probe: Sandbox probe failed.", out3)
+            self.assertEqual(service_calls, [])
+            self.assertEqual(opened_urls, [])
+
+            # 4. --yes --no-open --no-service stays 100% non-interactive even if input_fn is provided
+            args_yes = parser.parse_args([
+                "setup",
+                "--yes",
+                "--no-open",
+                "--no-service",
+                "--port", "8795",
+                "--settings-path", str(settings_path),
+                "--mirrors-root", str(mirrors_root),
+            ])
+            buf_yes = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                redirect_stdout(buf_yes),
+            ):
+                rc4 = v2_cli._run_setup(
+                    args_yes,
+                    input_fn=lambda _p: (_ for _ in ()).throw(AssertionError("must not prompt")),
+                    ollama_bin_fn=lambda: "/opt/homebrew/bin/ollama",
+                    ollama_pull_fn=lambda _b, _m: (_ for _ in ()).throw(AssertionError("must not pull")),
+                    service_installer_fn=lambda **_kw: (_ for _ in ()).throw(AssertionError("must not install service")),
+                    browser_open_fn=lambda _u: (_ for _ in ()).throw(AssertionError("must not open browser")),
+                )
+            self.assertEqual(rc4, 0, buf_yes.getvalue())
+            self.assertIn("Privacy Shield — 60-Second Setup", buf_yes.getvalue())
+
+    def test_install_script_syntax_flags_and_mocked_installers(self) -> None:
+        import subprocess
+
+        script_path = REPO_ROOT / "scripts" / "install.sh"
+        self.assertTrue(script_path.is_file())
+        self.assertTrue(bool(os.stat(script_path).st_mode & stat.S_IXUSR))
+        script_text = script_path.read_text(encoding="utf-8")
+        self.assertNotIn("sudo ", script_text)
+        self.assertNotIn("launchctl setenv", script_text)
+
+        # 1. bash -n syntax check + --help + unknown flag
+        syn = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True, check=False)
+        self.assertEqual(syn.returncode, 0, syn.stderr)
+
+        hlp = subprocess.run(["bash", str(script_path), "--help"], capture_output=True, text=True, check=False)
+        self.assertEqual(hlp.returncode, 0, hlp.stderr)
+        self.assertIn("--non-interactive", hlp.stdout)
+        self.assertIn("--from-dir", hlp.stdout)
+        self.assertIn("--no-setup", hlp.stdout)
+
+        bad = subprocess.run(["bash", str(script_path), "--bogus-flag"], capture_output=True, text=True, check=False)
+        self.assertEqual(bad.returncode, 2)
+
+        # 2. Mocked uv / pipx / venv flows in isolated temp HOME (zero network, zero real HOME writes)
+        for mode in ("uv", "pipx", "venv"):
+            with self.subTest(installer=mode), tempfile.TemporaryDirectory(prefix=f"apk-inst-{mode}-") as td:
+                root = Path(td)
+                fake_home = root / "home"
+                fake_home.mkdir()
+                fake_bin = root / "bin"
+                fake_bin.mkdir()
+                log_file = root / "calls.log"
+
+                def _write_exec(path: Path, body: str) -> None:
+                    path.write_text(body, encoding="utf-8")
+                    os.chmod(path, 0o755)
+
+                cli_stub_body = (
+                    "#!/usr/bin/env bash\n"
+                    f"printf 'cli:%s\\n' \"$*\" >> \"{log_file}\"\n"
+                    "exit 0\n"
+                )
+
+                # Fake python3 that passes 3.11+ version check and fakes `-m venv` + `-m pip`
+                _write_exec(
+                    fake_bin / "python3",
+                    "#!/usr/bin/env bash\n"
+                    f"printf 'py:%s\\n' \"$*\" >> \"{log_file}\"\n"
+                    "if [ \"${1:-}\" = \"-c\" ]; then exit 0; fi\n"
+                    "if [ \"${1:-}\" = \"-m\" ] && [ \"${2:-}\" = \"venv\" ]; then\n"
+                    "  mkdir -p \"$3/bin\"\n"
+                    f"  cp \"{fake_bin / 'python3'}\" \"$3/bin/python\"\n"
+                    "  cat > \"$3/bin/privacy-kit\" <<'EOC'\n"
+                    + cli_stub_body
+                    + "EOC\n"
+                    "  chmod 0755 \"$3/bin/python\" \"$3/bin/privacy-kit\"\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"${1:-}\" = \"-m\" ] && [ \"${2:-}\" = \"pip\" ]; then exit 0; fi\n"
+                    "exit 0\n",
+                )
+
+                if mode in ("uv", "pipx"):
+                    _write_exec(
+                        fake_bin / mode,
+                        "#!/usr/bin/env bash\n"
+                        f"printf '{mode}:%s\\n' \"$*\" >> \"{log_file}\"\n"
+                        "mkdir -p \"$HOME/.local/bin\"\n"
+                        "cat > \"$HOME/.local/bin/privacy-kit\" <<'EOC'\n"
+                        + cli_stub_body
+                        + "EOC\n"
+                        "chmod 0755 \"$HOME/.local/bin/privacy-kit\"\n"
+                        "exit 0\n",
+                    )
+
+                env = {
+                    "HOME": str(fake_home),
+                    "PATH": f"{fake_bin}:/usr/bin:/bin",
+                    "LANG": "C",
+                }
+                proc = subprocess.run(
+                    [
+                        "/bin/bash",
+                        str(script_path),
+                        "--from-dir",
+                        str(REPO_ROOT),
+                        "--non-interactive",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+                calls = log_file.read_text(encoding="utf-8")
+                expected_spec = f"{REPO_ROOT}[recommended]"
+                if mode == "uv":
+                    self.assertIn(f"uv:tool install --force --python {fake_bin / 'python3'} {expected_spec}", calls)
+                elif mode == "pipx":
+                    self.assertIn(f"pipx:install --force --python {fake_bin / 'python3'} {expected_spec}", calls)
+                else:
+                    self.assertIn(f"py:-m venv {fake_home / '.local/venvs/ai-privacy-kit'}", calls)
+                    self.assertIn(f"py:-m pip install --upgrade {expected_spec}", calls)
+                    self.assertTrue((fake_home / ".local/bin/privacy-kit").is_symlink())
+                    self.assertEqual(stat.S_IMODE(os.lstat(fake_home / ".local/bin").st_mode), 0o700)
+                self.assertIn("cli:--help", calls)
+                self.assertIn("cli:setup --yes --no-open --no-service", calls)
+                self.assertIn("PATH hint:", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

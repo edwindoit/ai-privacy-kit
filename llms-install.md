@@ -22,9 +22,19 @@ Use this guide when a user asks you to install, verify, or set up `ai-privacy-ki
 
 Requires **Python 3.11+**. The core runtime has **zero third-party dependencies** (`dependencies = []`). The `[recommended]` extra adds `cryptography` (AES-256-GCM + Keychain) and `newmean-pii` (11 MB local name detector).
 
-### Step 1 — Install `ai-privacy-kit` Directly from GitHub
+### Step 1 — Install `ai-privacy-kit` & Run Non-Interactive Verification
 
-Choose the package runner already available on the user's machine (no PyPI prerequisite):
+Run the user-space bootstrap script (zero `sudo`, auto-selects `uv`, `pipx`, or an isolated venv at `~/.local/venvs/ai-privacy-kit`, installs `[recommended]`, and runs `privacy-kit setup --yes --no-open --no-service`):
+
+```bash
+# Inside a local checkout:
+bash scripts/install.sh --non-interactive
+
+# Or directly from GitHub (non-interactive):
+curl -fsSL https://raw.githubusercontent.com/edwindoit/ai-privacy-kit/main/scripts/install.sh | bash -s -- --non-interactive
+```
+
+Or install manually with the package runner already available on the user's machine (no PyPI prerequisite):
 
 ```bash
 # Recommended isolated CLI install (uv)
@@ -32,6 +42,11 @@ uv tool install "ai-privacy-kit[recommended] @ git+https://github.com/edwindoit/
 
 # Fallback with pipx
 pipx install "ai-privacy-kit[recommended] @ git+https://github.com/edwindoit/ai-privacy-kit.git"
+
+# Fallback with an isolated user venv (zero uv/pipx required)
+python3 -m venv ~/.local/venvs/ai-privacy-kit
+~/.local/venvs/ai-privacy-kit/bin/python -m pip install --upgrade "ai-privacy-kit[recommended] @ git+https://github.com/edwindoit/ai-privacy-kit.git"
+mkdir -p ~/.local/bin && ln -sfn ~/.local/venvs/ai-privacy-kit/bin/privacy-kit ~/.local/bin/privacy-kit
 ```
 
 If installing from a local git clone:
@@ -52,7 +67,7 @@ privacy-kit --help
 
 ### Step 2 — Run 60-Second Setup & Verify Wall 2 + Wall 3 Locally
 
-Run the non-interactive setup command. It silently probes `127.0.0.1` only (zero external calls), writes `0600` settings to `~/.local/state/ai-privacy-kit/control-center.json` if none exist (preserving existing settings), and runs both `doctor` and `selftest`:
+If you installed manually (or passed `--no-setup`), run the non-interactive setup command. It silently probes `127.0.0.1` only (zero external calls), writes `0600` settings to `~/.local/state/ai-privacy-kit/control-center.json` if none exist (preserving existing settings), runs both `doctor` and `selftest`, and never installs a service, pulls models, or opens a browser:
 
 ```bash
 privacy-kit setup --yes --no-open --no-service
@@ -150,3 +165,4 @@ Follow these T3 Code-specific rules strictly:
 4. **Configure Full 3-Wall protection (Masked Mirror + Sandbox) for all T3 Code providers:**
    - Onboard folders via `privacy-kit mirror onboard <dir>` and register `privacy-kit mcp` via `t3_mcp_server_update`.
    - Workspace access runs inside the Masked Mirror + offline Seatbelt sandbox (Wall 1 + 2 + 3), works identically across API-key and OAuth/web-login providers, and stages all edits for local Review & Apply (`privacy-kit proposals`).
+5. **Optional — T3 Code Custom Frontend:** Once you build a compatible Privacy Shield T3 frontend bundle, users can point T3 Code at it anytime via **View → Use Custom Frontend…** (no `settings.json` edits required).

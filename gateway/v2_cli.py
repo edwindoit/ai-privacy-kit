@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import importlib.util
 import json
 import math
 import os
@@ -24,11 +25,14 @@ import shutil
 import socket
 import sqlite3
 import stat
+import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -113,11 +117,14 @@ from .core.diagnostics import (
 from .core.launcher import (
     DEFAULT_LAUNCHAGENT_LABEL,
     DEFAULT_LAUNCHAGENT_RELPATH,
+    ProxyHealthResult,
+    ServiceInstallResult,
     format_service_install_result,
     format_service_status_result,
     format_service_uninstall_result,
     get_background_service_status,
     install_background_service,
+    probe_proxy_health,
     uninstall_background_service,
     validate_service_port,
     write_launchagent_plist as _launcher_write_launchagent_plist,
@@ -171,6 +178,14 @@ DEFAULT_LOOPBACK_SETUP_TARGETS: tuple[tuple[str, str, int, str, str], ...] = (
 DEFAULT_SETUP_PROBE_TIMEOUT_S = 0.25
 DEFAULT_LLM_PROBE_TIMEOUT_S = 0.4
 MAX_PROBE_RESPONSE_BYTES = 64 * 1024
+DEFAULT_OLLAMA_RECOMMENDED_MODELS: tuple[str, ...] = ("gemma4:12b",)
+_TRUSTED_OLLAMA_DIRS: tuple[str, ...] = (
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/Applications/Ollama.app/Contents/Resources",
+)
 
 DEFAULT_MAX_COST_USD = 0.50
 DEFAULT_MAX_ATTEMPTS = 2
@@ -1207,29 +1222,35 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
     """Attach v2 privacy gateway subcommands to a parent `argparse` subparsers group."""
     stp = sub.add_parser(
         "setup",
-        help="Non-destructive 60-second setup: detect local/TEE endpoints, init 0600 config, run doctor + selftest, and print next-step commands.",
+        help="60-second setup: interactive wizard on a TTY, or non-destructive automated setup with --yes / non-TTY.",
         description=(
-            "Non-destructive setup: probes 127.0.0.1 for optional local/TEE endpoints, initializes 0600 "
-            "Control Center config if absent, runs `doctor` and `selftest`, and prints the exact next-step "
-            "command (`privacy-kit service install`) and URL (`http://127.0.0.1:<port>/#setup`). "
-            "Never installs background services or opens a browser automatically."
+            "60-second setup: probes 127.0.0.1 for local/TEE endpoints, initializes 0600 Control Center "
+            "config if absent, and verifies Wall 2 + Wall 3 with `doctor` and `selftest`. On an interactive "
+            "TTY (without --yes or --json), guides optional Ollama model pull, background service install, "
+            "and browser handoff to `http://127.0.0.1:<port>/#setup`. With --yes or non-TTY stdin, stays "
+            "100% non-interactive and non-destructive."
         ),
     )
     stp.add_argument(
         "--yes",
         "-y",
         action="store_true",
-        help="Non-interactive no-op compatibility flag (setup is always non-interactive and non-destructive).",
+        help="Run non-interactively (zero prompts, no model pulls, no service install, no browser launch).",
     )
     stp.add_argument(
         "--no-open",
         action="store_true",
-        help="Non-interactive no-op compatibility flag (setup never opens a browser automatically; prints http://127.0.0.1:<port>/#setup).",
+        help="Do not offer to open the setup dashboard in a browser.",
     )
     stp.add_argument(
         "--no-service",
         action="store_true",
-        help="Non-interactive no-op compatibility flag (setup never installs background services; prints `privacy-kit service install`).",
+        help="Do not offer to install or start the background service.",
+    )
+    stp.add_argument(
+        "--no-models",
+        action="store_true",
+        help="Do not offer to pull optional local models via Ollama.",
     )
     stp.add_argument(
         "--port",
@@ -4501,11 +4522,145 @@ def _run_config(args: argparse.Namespace) -> int:
     raise ContractValidationError(f"Unsupported config action: {action!r}.")
 
 
-def _run_setup(args: argparse.Namespace) -> int:
+def _find_trusted_ollama_bin() -> str | None:
+    """Return an executable `ollama` binary from fixed trusted system directories only."""
+    for directory in _TRUSTED_OLLAMA_DIRS:
+        candidate = os.path.join(directory, "ollama")
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _run_ollama_pull(ollama_bin: str, model: str) -> bool:
+    """Invoke `ollama pull <model>` with `shell=False` and live output."""
+    try:
+        proc = subprocess.run([ollama_bin, "pull", model], shell=False, check=False)
+    except OSError:
+        return False
+    return int(proc.returncode) == 0
+
+
+def _verify_service_health_brief(host: str, port: int) -> ProxyHealthResult:
+    """Briefly poll loopback `/health` after starting the background service."""
+    last = probe_proxy_health(host, port, timeout_s=0.8)
+    for _ in range(5):
+        if last.verified:
+            return last
+        time.sleep(0.3)
+        last = probe_proxy_health(host, port, timeout_s=0.8)
+    return last
+
+
+def _prompt_line(prompt: str, input_fn: Callable[[str], str]) -> str:
+    try:
+        return str(input_fn(prompt)).strip()
+    except EOFError:
+        return ""
+
+
+def _prompt_yes_no(prompt: str, input_fn: Callable[[str], str], *, default_yes: bool = True) -> bool:
+    raw = _prompt_line(prompt, input_fn).lower()
+    if not raw:
+        return default_yes
+    if raw in ("y", "yes"):
+        return True
+    if raw in ("n", "no"):
+        return False
+    return default_yes
+
+
+def _collect_setup_diagnostics(
+    *,
+    state_dir: Path | str | None,
+    skip_sandbox: bool,
+) -> tuple[
+    Any,
+    Any,
+    dict[str, Any],
+    dict[str, Any],
+    list[dict[str, str]],
+    list[dict[str, str]],
+    list[dict[str, str]],
+    list[dict[str, str]],
+]:
+    doctor_report = run_environment_doctor(state_dir=state_dir, skip_sandbox=skip_sandbox)
+    selftest_report = run_proxy_selftest()
+    doctor_summary = sanitize_doctor_report_for_api(doctor_report)
+    selftest_summary = sanitize_selftest_report_for_api(selftest_report)
+
+    def _pick(summary: dict[str, Any], status: str) -> list[dict[str, str]]:
+        return [
+            {"id": str(chk["id"]), "status": str(chk["status"]), "summary": str(chk["summary"])}
+            for chk in summary.get("checks", ())
+            if chk.get("status") == status
+        ]
+
+    return (
+        doctor_report,
+        selftest_report,
+        doctor_summary,
+        selftest_summary,
+        _pick(doctor_summary, "fail"),
+        _pick(doctor_summary, "warn"),
+        _pick(selftest_summary, "fail"),
+        _pick(selftest_summary, "warn"),
+    )
+
+
+def _print_setup_diagnostics(
+    *,
+    doctor_ok: bool,
+    doctor_summary: dict[str, Any],
+    doctor_failed_checks: Sequence[Mapping[str, str]],
+    doctor_warn_checks: Sequence[Mapping[str, str]],
+    selftest_ok: bool,
+    selftest_summary: dict[str, Any],
+    selftest_failed_checks: Sequence[Mapping[str, str]],
+    selftest_warn_checks: Sequence[Mapping[str, str]],
+) -> None:
+    print(
+        f"  Doctor:   {'PASS' if doctor_ok else 'FAIL'} "
+        f"({doctor_summary['passed']} passed, {doctor_summary['warn']} warn, "
+        f"{doctor_summary['skipped']} skipped, {doctor_summary['failed']} failed)"
+    )
+    for chk in doctor_failed_checks:
+        print(f"    ✗ {chk['id']}: {chk['summary']}")
+    for chk in doctor_warn_checks:
+        print(f"    ! {chk['id']}: {chk['summary']}")
+    print(
+        f"  Selftest: {'PASS' if selftest_ok else 'FAIL'} "
+        f"({selftest_summary['passed']}/{selftest_summary['total_checks']} passed, "
+        f"{selftest_summary['failed']} failed)"
+    )
+    for chk in selftest_failed_checks:
+        print(f"    ✗ {chk['id']}: {chk['summary']}")
+    for chk in selftest_warn_checks:
+        print(f"    ! {chk['id']}: {chk['summary']}")
+
+
+def _run_setup(
+    args: argparse.Namespace,
+    *,
+    input_fn: Callable[[str], str] | None = None,
+    ollama_bin_fn: Callable[[], str | None] | None = None,
+    ollama_pull_fn: Callable[[str, str], bool] | None = None,
+    service_installer_fn: Callable[..., ServiceInstallResult] | None = None,
+    health_probe_fn: Callable[[str, int], ProxyHealthResult] | None = None,
+    browser_open_fn: Callable[[str], bool] | None = None,
+) -> int:
     from .core.masked_mirror import has_plaintext_pseudonym_maps  # noqa: PLC0415
 
     port = validate_service_port(int(getattr(args, "port", DEFAULT_PROXY_PORT)))
     as_json = bool(getattr(args, "json", False))
+    non_interactive_env = _parse_bool_env(os.environ.get("NONINTERACTIVE"), default=False)
+    is_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
+    interactive = (
+        (not as_json)
+        and (not bool(getattr(args, "yes", False)))
+        and (input_fn is not None or (is_tty and not non_interactive_env))
+    )
+    eff_input = input_fn if input_fn is not None else input
+
     settings_path = resolve_control_settings_path(getattr(args, "settings_path", None))
     mirrors_root = _resolve_mirrors_root(getattr(args, "mirrors_root", None))
 
@@ -4563,36 +4718,178 @@ def _run_setup(args: argparse.Namespace) -> int:
         else:
             eff_state_dir = None
 
-    doctor_report = run_environment_doctor(
+    dashboard_url = f"http://{DEFAULT_PROXY_HOST}:{port}/"
+    setup_url = f"http://{DEFAULT_PROXY_HOST}:{port}/#setup"
+
+    if interactive:
+        try:
+            py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+            has_seatbelt = os.path.isfile("/usr/bin/sandbox-exec") and os.access(
+                "/usr/bin/sandbox-exec", os.X_OK
+            )
+            has_enc = bool(is_pseudonym_encryption_available())
+            has_ner = importlib.util.find_spec("newmean_pii") is not None
+
+            print("Privacy Shield — Interactive Setup")
+            print()
+            print("Step 1 — Essentials & Local Detection")
+            print(f"  Python:      {py_ver}")
+            print(
+                f"  Seatbelt:    {'available (macOS Wall 3 sandbox)' if has_seatbelt else 'unavailable (non-macOS)'}"
+            )
+            print(
+                f"  Encryption:  {'Keychain + AES-256-GCM ready' if has_enc else 'optional (install cryptography extra)'}"
+            )
+            print(
+                f"  newmean-pii: {'installed (11 MB local name detector)' if has_ner else 'optional (built-in rules active)'}"
+            )
+            if detected:
+                names = ", ".join(f"{d['name']} ({d['base_url']})" for d in detected)
+                print(f"  Endpoints:   {names}")
+            else:
+                print("  Endpoints:   none on 127.0.0.1 (optional — Masked Frontier works out of the box)")
+            print(
+                f"  Settings:    {settings_action} (0600, engine={effective_settings.default_engine}, "
+                f"encrypt_pseudonym_maps={effective_settings.encrypt_pseudonym_maps})"
+            )
+
+            # Step 2 — Optional Local Models
+            if not bool(getattr(args, "no_models", False)):
+                eff_ollama_bin = (
+                    ollama_bin_fn() if ollama_bin_fn is not None else _find_trusted_ollama_bin()
+                )
+                print()
+                print("Step 2 — Optional Local Models")
+                if eff_ollama_bin:
+                    models_label = ", ".join(DEFAULT_OLLAMA_RECOMMENDED_MODELS)
+                    print("  [1] Essentials only (Recommended — fast, ready now)")
+                    print(f"  [2] Pull recommended local models via Ollama ({models_label} + local chat)")
+                    print("  [3] Skip for now")
+                    choice = _prompt_line("Choose [1/2/3] (Enter = 1): ", eff_input) or "1"
+                    if choice == "2":
+                        eff_pull = ollama_pull_fn if ollama_pull_fn is not None else _run_ollama_pull
+                        for model in DEFAULT_OLLAMA_RECOMMENDED_MODELS:
+                            print(f"  Running: ollama pull {model}")
+                            if eff_pull(eff_ollama_bin, model):
+                                print(f"  ✓ Pulled {model}")
+                            else:
+                                print(
+                                    f"  ! Could not pull {model}; retry later with: ollama pull {model}"
+                                )
+                    else:
+                        print("  Keeping essentials only.")
+                else:
+                    print(
+                        "  Ollama not detected — you can add local models later or use Private Cloud AI (TEE) in the dashboard."
+                    )
+
+            # Step 3 — Verify Privacy Walls
+            print()
+            print("Step 3 — Verify Privacy Walls")
+            (
+                doctor_report,
+                selftest_report,
+                doctor_summary,
+                selftest_summary,
+                doctor_failed_checks,
+                doctor_warn_checks,
+                selftest_failed_checks,
+                selftest_warn_checks,
+            ) = _collect_setup_diagnostics(
+                state_dir=eff_state_dir,
+                skip_sandbox=bool(getattr(args, "skip_sandbox", False)),
+            )
+            _print_setup_diagnostics(
+                doctor_ok=bool(doctor_report.ok),
+                doctor_summary=doctor_summary,
+                doctor_failed_checks=doctor_failed_checks,
+                doctor_warn_checks=doctor_warn_checks,
+                selftest_ok=bool(selftest_report.ok),
+                selftest_summary=selftest_summary,
+                selftest_failed_checks=selftest_failed_checks,
+                selftest_warn_checks=selftest_warn_checks,
+            )
+
+            if not (doctor_report.ok and selftest_report.ok):
+                print()
+                print(
+                    "Setup stopped: fix the failing privacy wall check(s) above before starting the background service."
+                )
+                return 1
+
+            # Step 4 — Background Service
+            service_installed = False
+            if not bool(getattr(args, "no_service", False)):
+                eff_installer = (
+                    service_installer_fn
+                    if service_installer_fn is not None
+                    else install_background_service
+                )
+                eff_health_probe = (
+                    health_probe_fn if health_probe_fn is not None else _verify_service_health_brief
+                )
+                print()
+                print("Step 4 — Background Service")
+                preview = eff_installer(host=DEFAULT_PROXY_HOST, port=port, dry_run=True)
+                print(f"  Service file (0600): {preview.service_file}")
+                if _prompt_yes_no(
+                    f"Start Privacy Shield in the background on login (127.0.0.1:{port})? [Y/n]: ",
+                    eff_input,
+                    default_yes=True,
+                ):
+                    install_res = eff_installer(host=DEFAULT_PROXY_HOST, port=port, dry_run=False)
+                    if not install_res.ok:
+                        print(f"  ✗ Service install failed: {install_res.detail}")
+                        return 1
+                    service_installed = True
+                    health = eff_health_probe(DEFAULT_PROXY_HOST, port)
+                    if health.verified:
+                        print(f"  ✓ Background service running and verified ({health.url})")
+                    else:
+                        print(f"  ✓ Background service installed ({health.reason})")
+                else:
+                    print(
+                        f"  Skipped background service. Start anytime with: privacy-kit service install --port {port}"
+                    )
+
+            # Step 5 — Complete -> Browser Handoff
+            print()
+            if service_installed:
+                print("✓ Privacy Shield is installed, verified, and running!")
+                print(f"  Setup dashboard: {setup_url}")
+                if not bool(getattr(args, "no_open", False)):
+                    eff_browser_open = (
+                        browser_open_fn if browser_open_fn is not None else webbrowser.open
+                    )
+                    if _prompt_yes_no(
+                        "Open setup dashboard in your browser now? [Y/n]: ",
+                        eff_input,
+                        default_yes=True,
+                    ):
+                        eff_browser_open(setup_url)
+            else:
+                print("✓ Privacy Shield is installed and verified!")
+                print(f"  Start service:   privacy-kit service install --port {port}")
+                print(f"  Setup dashboard: {setup_url}")
+            return 0
+        except KeyboardInterrupt:
+            print("\nSetup cancelled.")
+            return 130
+
+    (
+        doctor_report,
+        selftest_report,
+        doctor_summary,
+        selftest_summary,
+        doctor_failed_checks,
+        doctor_warn_checks,
+        selftest_failed_checks,
+        selftest_warn_checks,
+    ) = _collect_setup_diagnostics(
         state_dir=eff_state_dir,
         skip_sandbox=bool(getattr(args, "skip_sandbox", False)),
     )
-    selftest_report = run_proxy_selftest()
-    doctor_summary = sanitize_doctor_report_for_api(doctor_report)
-    selftest_summary = sanitize_selftest_report_for_api(selftest_report)
-    doctor_failed_checks = [
-        {"id": str(chk["id"]), "status": str(chk["status"]), "summary": str(chk["summary"])}
-        for chk in doctor_summary.get("checks", ())
-        if chk.get("status") == "fail"
-    ]
-    doctor_warn_checks = [
-        {"id": str(chk["id"]), "status": str(chk["status"]), "summary": str(chk["summary"])}
-        for chk in doctor_summary.get("checks", ())
-        if chk.get("status") == "warn"
-    ]
-    selftest_failed_checks = [
-        {"id": str(chk["id"]), "status": str(chk["status"]), "summary": str(chk["summary"])}
-        for chk in selftest_summary.get("checks", ())
-        if chk.get("status") == "fail"
-    ]
-    selftest_warn_checks = [
-        {"id": str(chk["id"]), "status": str(chk["status"]), "summary": str(chk["summary"])}
-        for chk in selftest_summary.get("checks", ())
-        if chk.get("status") == "warn"
-    ]
 
-    dashboard_url = f"http://{DEFAULT_PROXY_HOST}:{port}/"
-    setup_url = f"http://{DEFAULT_PROXY_HOST}:{port}/#setup"
     overall_ok = bool(doctor_report.ok and selftest_report.ok)
     next_steps = [
         f"Start background service: privacy-kit service install --port {port}",
@@ -4632,24 +4929,16 @@ def _run_setup(args: argparse.Namespace) -> int:
             f"  Settings ({settings_action}): engine={effective_settings.default_engine}, "
             f"encrypt_pseudonym_maps={effective_settings.encrypt_pseudonym_maps}"
         )
-        print(
-            f"  Doctor:   {'PASS' if doctor_report.ok else 'FAIL'} "
-            f"({doctor_summary['passed']} passed, {doctor_summary['warn']} warn, "
-            f"{doctor_summary['skipped']} skipped, {doctor_summary['failed']} failed)"
+        _print_setup_diagnostics(
+            doctor_ok=bool(doctor_report.ok),
+            doctor_summary=doctor_summary,
+            doctor_failed_checks=doctor_failed_checks,
+            doctor_warn_checks=doctor_warn_checks,
+            selftest_ok=bool(selftest_report.ok),
+            selftest_summary=selftest_summary,
+            selftest_failed_checks=selftest_failed_checks,
+            selftest_warn_checks=selftest_warn_checks,
         )
-        for chk in doctor_failed_checks:
-            print(f"    ✗ {chk['id']}: {chk['summary']}")
-        for chk in doctor_warn_checks:
-            print(f"    ! {chk['id']}: {chk['summary']}")
-        print(
-            f"  Selftest: {'PASS' if selftest_report.ok else 'FAIL'} "
-            f"({selftest_summary['passed']}/{selftest_summary['total_checks']} passed, "
-            f"{selftest_summary['failed']} failed)"
-        )
-        for chk in selftest_failed_checks:
-            print(f"    ✗ {chk['id']}: {chk['summary']}")
-        for chk in selftest_warn_checks:
-            print(f"    ! {chk['id']}: {chk['summary']}")
         print()
         print("Next steps:")
         for idx, step in enumerate(next_steps, start=1):
