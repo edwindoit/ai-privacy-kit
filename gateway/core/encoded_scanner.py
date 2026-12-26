@@ -40,14 +40,13 @@ import urllib.parse
 
 from .router import (
     has_provider_secret,
+    has_valid_iban,
     is_non_secret_code_expr,
     is_sensitive_url_param as _is_sensitive_url_param,
-    is_valid_iban as _router_is_valid_iban,
     is_valid_luhn as _is_valid_luhn,
     is_valid_nl_bsn as _is_valid_nl_bsn,
     is_valid_us_ssn as _is_valid_us_ssn,
     iter_raw_query_param_spans as _iter_raw_query_param_spans,
-    iter_valid_iban_spans,
     looks_like_secret_token as _looks_like_secret_token,
     unquote_deep as _unquote_deep,
 )
@@ -373,15 +372,7 @@ def _has_labeled_secret(text: str) -> bool:
 
 
 def _has_verified_iban(text: str) -> bool:
-    for s, e in iter_valid_iban_spans(text):
-        cand = text[s:e]
-        compact = re.sub(r"[ \t\u00a0-]+", "", cand)
-        # Reject contiguous lowercase hex hashes that accidentally satisfy MOD-97.
-        if compact == cand and compact.islower() and re.fullmatch(r"[0-9a-f]+", compact):
-            continue
-        if _router_is_valid_iban(cand):
-            return True
-    return False
+    return has_valid_iban(text)
 
 
 def _has_verified_card(text: str) -> bool:

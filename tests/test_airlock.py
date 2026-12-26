@@ -3293,7 +3293,11 @@ class RehydrationOracleAndDefaultHardRedactTests(unittest.TestCase):
                 self.assertEqual(scan_encoded_secrets(f"blob={b64_safe}"), [])
 
     def test_unspaced_lowercase_ibans_masked_and_lowercase_hex_hashes_ignored(self) -> None:
+        import base64
+
         from gateway.core import airlock as airlock_mod
+        from gateway.core.encoded_scanner import redact_encoded_secrets, scan_encoded_secrets
+        from gateway.core.masked_mirror import hard_redact_mirror_text
         from gateway.core.router import is_valid_iban
 
         # Verify shared hard-floor helpers are exported in airlock.__all__.
@@ -3342,6 +3346,34 @@ class RehydrationOracleAndDefaultHardRedactTests(unittest.TestCase):
                 self.assertEqual(hf_out, "Pay [IBAN_REDACTED].")
                 self.assertEqual(counts.get("IBAN"), 1)
 
+                mir_out, mir_counts = hard_redact_mirror_text(
+                    f"Transfer to {iban} immediately.",
+                    preserve_code_syntax=False,
+                )
+                self.assertEqual(mir_out, "Transfer to [IBAN_REDACTED] immediately.")
+                self.assertEqual(mir_counts.get("IBAN"), 1)
+
+                for p_idx, payload in enumerate((iban, f"Transfer to {iban} immediately.")):
+                    b64_payload = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+                    b64_text = f"blob={b64_payload}"
+                    hits = scan_encoded_secrets(b64_text)
+                    self.assertEqual(len(hits), 1)
+                    self.assertEqual(hits[0].matched_category, "iban")
+                    self.assertEqual(redact_encoded_secrets(b64_text), "blob=[SECRET_REDACTED]")
+
+                    sess_b64 = AirlockSession(
+                        f"lc-iban-b64-{idx}-{p_idx}",
+                        config=AirlockConfig(
+                            mode="typed_token",
+                            hard_redact_secrets=True,
+                            strict_outbound_leak_check=True,
+                        ),
+                    )
+                    res_b64 = sess_b64.mask(b64_text)
+                    self.assertNotIn(b64_payload, res_b64.masked_text)
+                    self.assertIn("[SECRET_REDACTED]", res_b64.masked_text)
+                    self.assertGreaterEqual(res_b64.entity_counts.get("SECRET", 0), 1)
+
         hex_hashes = (
             "de89deadbeef1234567890",
             "de92deadbeef1234567890",
@@ -3357,6 +3389,39 @@ class RehydrationOracleAndDefaultHardRedactTests(unittest.TestCase):
                 res = sess.mask(raw)
                 self.assertEqual(res.masked_text, raw)
                 self.assertEqual(res.entity_counts.get("IBAN", 0), 0)
+
+                mir_hex_out, mir_hex_counts = hard_redact_mirror_text(
+                    raw,
+                    preserve_code_syntax=False,
+                )
+                self.assertEqual(mir_hex_out, raw)
+                self.assertEqual(mir_hex_counts.get("IBAN", 0), 0)
+
+                for p_idx, payload in enumerate((digest, raw)):
+                    b64_hex = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+                    b64_hex_text = f"blob={b64_hex}"
+                    self.assertEqual(scan_encoded_secrets(b64_hex_text), [])
+                    self.assertEqual(redact_encoded_secrets(b64_hex_text), b64_hex_text)
+
+                    sess_b64_hex = AirlockSession(
+                        f"hex-hash-b64-{idx}-{p_idx}",
+                        config=AirlockConfig(
+                            mode="typed_token",
+                            hard_redact_secrets=True,
+                            strict_outbound_leak_check=True,
+                        ),
+                    )
+                    res_b64_hex = sess_b64_hex.mask(b64_hex_text)
+                    self.assertEqual(res_b64_hex.masked_text, b64_hex_text)
+                    self.assertEqual(res_b64_hex.entity_counts.get("SECRET", 0), 0)
+                    self.assertEqual(res_b64_hex.entity_counts.get("IBAN", 0), 0)
+
+                    mir_b64_hex_out, mir_b64_hex_counts = hard_redact_mirror_text(
+                        b64_hex_text,
+                        preserve_code_syntax=False,
+                    )
+                    self.assertEqual(mir_b64_hex_out, b64_hex_text)
+                    self.assertEqual(mir_b64_hex_counts, {})
 
 
 if __name__ == "__main__":
