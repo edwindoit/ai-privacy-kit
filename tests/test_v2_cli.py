@@ -3166,6 +3166,97 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                 self.assertEqual(rc2, 0, err2)
                 data2 = json.loads(out2)
                 self.assertEqual(data2["settings_action"], "kept_existing")
+                self.assertEqual(data2["doctor_failed_checks"], [])
+                self.assertEqual(data2["selftest_failed_checks"], [])
+
+    def test_setup_cli_surfaces_failed_and_warning_checks_in_text_and_json(self) -> None:
+        from gateway.core.diagnostics import DiagnosticCheck, DoctorReport, SelftestReport
+
+        fake_home_path = "/" + "Users" + "/example"
+        fail_doc = DoctorReport(
+            ok=False,
+            checks=(
+                DiagnosticCheck(id="python-runtime", status="pass", category="host", summary="Python OK"),
+                DiagnosticCheck(
+                    id="control-read-mirror",
+                    status="fail",
+                    category="sandbox_control",
+                    summary=f"Positive control failed in {fake_home_path}/sandbox.",
+                ),
+                DiagnosticCheck(
+                    id="sandbox-backend",
+                    status="warn",
+                    category="host",
+                    summary="Seatbelt warning check.",
+                ),
+            ),
+            failed_count=1,
+            warn_count=1,
+            skipped_count=0,
+            duration_ms=14.0,
+        )
+        fail_st = SelftestReport(
+            ok=False,
+            checks=(
+                DiagnosticCheck(id="outbound_raw_and_encoded_leaks", status="pass", category="selftest", summary="OK"),
+                DiagnosticCheck(
+                    id="multi_turn_tool_result_leak",
+                    status="fail",
+                    category="selftest",
+                    summary="Multi-turn tool_result check failed.",
+                ),
+            ),
+            failed_count=1,
+            duration_ms=18.0,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="apk-setup-fail-") as td:
+            root = Path(td)
+            settings_path = root / "state" / "control-center.json"
+            mirrors_root = root / "mirrors"
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=fail_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=fail_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+            ):
+                rc_txt, out_txt, err_txt = self._run_cli([
+                    "setup",
+                    "--yes",
+                    "--no-open",
+                    "--no-service",
+                    "--settings-path", str(settings_path),
+                    "--mirrors-root", str(mirrors_root),
+                ])
+                self.assertEqual(rc_txt, 1, err_txt)
+                self.assertIn("Doctor:   FAIL", out_txt)
+                self.assertIn("    ✗ control-read-mirror:", out_txt)
+                self.assertIn("    ! sandbox-backend: Seatbelt warning check.", out_txt)
+                self.assertIn("Selftest: FAIL", out_txt)
+                self.assertIn("    ✗ multi_turn_tool_result_leak: Multi-turn tool_result check failed.", out_txt)
+                self.assertNotIn(fake_home_path, out_txt)
+
+                rc_json, out_json, err_json = self._run_cli([
+                    "setup",
+                    "--yes",
+                    "--no-open",
+                    "--no-service",
+                    "--settings-path", str(settings_path),
+                    "--mirrors-root", str(mirrors_root),
+                    "--json",
+                ])
+                self.assertEqual(rc_json, 1, err_json)
+                payload = json.loads(out_json)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(
+                    [c["id"] for c in payload["doctor_failed_checks"]],
+                    ["control-read-mirror"],
+                )
+                self.assertEqual(
+                    [c["id"] for c in payload["selftest_failed_checks"]],
+                    ["multi_turn_tool_result_leak"],
+                )
+                self.assertNotIn(fake_home_path, payload["doctor_failed_checks"][0]["summary"])
 
 
 if __name__ == "__main__":

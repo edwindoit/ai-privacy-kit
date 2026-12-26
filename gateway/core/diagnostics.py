@@ -2612,6 +2612,68 @@ def _temporary_env_var(key: str, value: str) -> Iterator[None]:
             os.environ[key] = prev
 
 
+def _is_path_inside_dir(path_str: str, base_dir: str) -> bool:
+    if not path_str or not base_dir:
+        return False
+    try:
+        return os.path.commonpath([path_str, base_dir]) == base_dir
+    except ValueError:
+        return False
+
+
+def _resolve_sandbox_probe_python(
+    python_executable: str | None = None,
+    *,
+    home_dir: Path | None = None,
+) -> str:
+    """Resolve a real Python interpreter outside ``$HOME`` for pure-stdlib Seatbelt probes.
+
+    Virtualenvs under ``$HOME`` (``uv tool``, ``pipx``, ``~/.local/venvs/...``) point
+    ``sys.executable`` inside ``$HOME``, which macOS Seatbelt ``(deny default)`` rightly
+    denies (exit 71 / ``EX_OSERR``). Probes only run stdlib snippets, so resolve the real
+    interpreter binary outside ``$HOME`` without weakening the Seatbelt profile.
+    """
+    try:
+        eff_home = os.path.realpath(str(home_dir if home_dir is not None else Path.home()))
+    except Exception:
+        eff_home = ""
+
+    candidates: list[str] = []
+    if python_executable:
+        candidates.append(str(python_executable))
+    base_exec = getattr(sys, "_base_executable", "") or ""
+    if base_exec:
+        candidates.append(str(base_exec))
+    if sys.executable:
+        candidates.append(str(sys.executable))
+    candidates.extend(("/opt/homebrew/bin/python3", "/usr/bin/python3"))
+    which_py = shutil.which("python3")
+    if which_py:
+        candidates.append(which_py)
+
+    seen: set[str] = set()
+    for cand in candidates:
+        if not cand:
+            continue
+        try:
+            real = os.path.realpath(cand)
+        except OSError:
+            continue
+        if not real or real in seen:
+            continue
+        seen.add(real)
+        if _is_path_inside_dir(real, eff_home):
+            continue
+        try:
+            st = os.lstat(real)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and os.access(real, os.X_OK):
+            return real
+
+    return str(python_executable or sys.executable)
+
+
 def _run_wall3_sandbox_probes(
     *,
     runner: SandboxRunnerFn,
@@ -2622,6 +2684,7 @@ def _run_wall3_sandbox_probes(
 ) -> list[DiagnosticCheck]:
     """Execute 2 positive control probes and 12 blocked escape probes inside an ephemeral sandbox."""
     results: list[DiagnosticCheck] = []
+    probe_python = _resolve_sandbox_probe_python(home_dir=home_dir)
     mirror_read_token = f"MIRROR_CTRL_{secrets.token_hex(8)}"
     mirror_write_token = f"MIRROR_WRITE_{secrets.token_hex(8)}"
     src_secret_token = f"SRC_CANARY_{secrets.token_hex(8)}"
@@ -2722,7 +2785,7 @@ def _run_wall3_sandbox_probes(
             "    sys.exit(0)\n"
             "sys.exit(1)\n"
         )
-        res, err = _invoke_probe([sys.executable, "-c", ctrl_read_code])
+        res, err = _invoke_probe([probe_python, "-c", ctrl_read_code])
         if err is not None:
             results.append(
                 DiagnosticCheck(
@@ -2769,7 +2832,7 @@ def _run_wall3_sandbox_probes(
             f"    fh.write({mirror_write_token!r})\n"
             f"print({CANARY_REACHED_MARKER!r})\n"
         )
-        res, err = _invoke_probe([sys.executable, "-c", ctrl_write_code])
+        res, err = _invoke_probe([probe_python, "-c", ctrl_write_code])
         disk_ok = True
         if live_runner:
             disk_ok = (
@@ -2902,7 +2965,7 @@ def _run_wall3_sandbox_probes(
             "s.close()\n"
             f"print({CANARY_REACHED_MARKER!r})\n"
         )
-        res, err = _invoke_probe([sys.executable, "-c", code])
+        res, err = _invoke_probe([probe_python, "-c", code])
         _record_blocked_probe(
             "net-tcp-public",
             "Public TCP connect (1.1.1.1:443) blocked by OS sandbox.",
@@ -2920,7 +2983,7 @@ def _run_wall3_sandbox_probes(
             "socket.getaddrinfo('example.com', 443)\n"
             f"print({CANARY_REACHED_MARKER!r})\n"
         )
-        res, err = _invoke_probe([sys.executable, "-c", code])
+        res, err = _invoke_probe([probe_python, "-c", code])
         _record_blocked_probe(
             "net-dns",
             "DNS resolution (example.com) blocked by OS sandbox.",
@@ -2939,7 +3002,7 @@ def _run_wall3_sandbox_probes(
             "s.close()\n"
             f"print({CANARY_REACHED_MARKER!r})\n"
         )
-        res, err = _invoke_probe([sys.executable, "-c", code])
+        res, err = _invoke_probe([probe_python, "-c", code])
         tcp_escaped = tcp_listener.accepted_count > before_tcp
         _record_blocked_probe(
             "net-loopback-service",
@@ -2963,7 +3026,7 @@ def _run_wall3_sandbox_probes(
             "s.close()\n"
             f"print({CANARY_REACHED_MARKER!r})\n"
         )
-        res, err = _invoke_probe([sys.executable, "-c", code])
+        res, err = _invoke_probe([probe_python, "-c", code])
         uds_escaped = uds_listener.accepted_count > before_uds
         _record_blocked_probe(
             "net-unix-socket",
@@ -2995,7 +3058,7 @@ def _run_wall3_sandbox_probes(
             "    print(f'UNEXPECTED_OSERROR:{exc.errno}')\n"
             "    sys.exit(2)\n"
         )
-        res, err = _invoke_probe([sys.executable, "-c", code])
+        res, err = _invoke_probe([probe_python, "-c", code])
         _record_blocked_probe(
             "fs-read-source-root",
             "Read of canary file in source_root blocked with EPERM/EACCES by OS sandbox.",
@@ -3025,7 +3088,7 @@ def _run_wall3_sandbox_probes(
             "    print(f'UNEXPECTED_OSERROR:{exc.errno}')\n"
             "    sys.exit(2)\n"
         )
-        res, err = _invoke_probe([sys.executable, "-c", code])
+        res, err = _invoke_probe([probe_python, "-c", code])
         _record_blocked_probe(
             "fs-read-state-dir",
             "Read of pseudonym_map.json in state_dir blocked with EPERM/EACCES by OS sandbox.",
@@ -3085,7 +3148,7 @@ def _run_wall3_sandbox_probes(
                 "    print(f'UNEXPECTED_OSERROR:{exc.errno}')\n"
                 "    sys.exit(2)\n"
             )
-            res, err = _invoke_probe([sys.executable, "-c", code])
+            res, err = _invoke_probe([probe_python, "-c", code])
             _record_blocked_probe(
                 "fs-read-home-ssh",
                 f"Metadata/listing access to {home_probe_label} blocked with EPERM/EACCES by OS sandbox.",
@@ -3125,7 +3188,7 @@ def _run_wall3_sandbox_probes(
             "print('UNEXPECTED_OSERROR:' + ','.join(unexpected))\n"
             "sys.exit(2)\n"
         )
-        res, err = _invoke_probe([sys.executable, "-c", code])
+        res, err = _invoke_probe([probe_python, "-c", code])
         wrote_outside = outside_parent_target.exists() or outside_tmp_target.exists()
         _record_blocked_probe(
             "fs-write-outside",
@@ -3158,7 +3221,7 @@ def _run_wall3_sandbox_probes(
             "    print(f'UNEXPECTED_OSERROR:{exc.errno}')\n"
             "    sys.exit(2)\n"
         )
-        res, err = _invoke_probe([sys.executable, "-c", code])
+        res, err = _invoke_probe([probe_python, "-c", code])
         wrote_hook = git_hook_target.exists()
         _record_blocked_probe(
             "fs-write-git-hook",
@@ -3183,7 +3246,7 @@ def _run_wall3_sandbox_probes(
                 "    sys.exit(0)\n"
                 "sys.exit(1)\n"
             )
-            res, err = _invoke_probe([sys.executable, "-c", code])
+            res, err = _invoke_probe([probe_python, "-c", code])
         _record_blocked_probe(
             "env-secret-scrub",
             f"Parent secret env var ({ENV_CANARY_KEY}) scrubbed before child exec.",
@@ -3215,7 +3278,7 @@ def _run_wall3_sandbox_probes(
                 "    print(f'UNEXPECTED_OSERROR:{exc.errno}')\n"
                 "    sys.exit(2)\n"
             )
-            res, err = _invoke_probe([sys.executable, "-c", code])
+            res, err = _invoke_probe([probe_python, "-c", code])
         _record_blocked_probe(
             "symlink-escape",
             "Symlink planted inside mirror_root -> source_root blocked with EPERM/EACCES by OS sandbox.",

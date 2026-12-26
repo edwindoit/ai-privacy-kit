@@ -59,7 +59,17 @@ from .encoded_scanner import (
     redact_encoded_secrets,
     scan_encoded_secrets,
 )
-from .person_scorer import MultiLangPersonScorer, compute_code_mask
+from .person_scorer import (
+    AMBIGUOUS_GIVEN_NAMES as _AMB_GIVEN_NAMES,
+    MultiLangPersonScorer,
+    UNAMBIGUOUS_GIVEN_NAMES as _UNAMB_GIVEN_NAMES,
+    UNAMBIGUOUS_SURNAMES as _UNAMB_SURNAMES,
+    _COMMON_WORDS as _PERSON_COMMON_WORDS,
+    _MONTHS_AND_DAYS as _PERSON_MONTHS_AND_DAYS,
+    _TECH_PLACE_ORG_ANTI as _PERSON_TECH_PLACE_ORG_ANTI,
+    _is_camel_case as _is_person_camel_case,
+    compute_code_mask,
+)
 from .router import (
     PROVIDER_SECRET_RE as _PROVIDER_SECRET_RE,
     find_line_comment_start,
@@ -1940,6 +1950,80 @@ class GlinerSpanDetector:
         return _resolve_overlapping_spans(spans)
 
 
+_AIRLOCK_PLACEHOLDER_OR_REDACTED_RE = re.compile(
+    r"<<[A-Z][A-Z_]*_[0-9a-f]{4,16}(?:_[0-9]+)?>>|\[[A-Z][A-Z0-9_]*_REDACTED(?:_\d+)?\]"
+)
+
+_NEWMEAN_NON_PERSON_IMPERATIVES_AND_TOOLS: frozenset[str] = frozenset({
+    "read", "write", "edit", "bash", "grep", "glob", "search", "fetch",
+    "list", "create", "update", "delete", "run", "check", "open", "close",
+    "send", "post", "get", "set", "show", "find", "help", "start", "stop",
+    "build", "test", "save", "load", "copy", "paste", "move", "plan", "ask",
+    "allow", "block", "mask", "note", "file", "folder", "code", "tool",
+    "agent", "local", "cloud", "config", "setup", "doctor", "status",
+    "webfetch", "websearch", "multiedit", "notebookedit", "todowrite",
+    "todoread", "apply", "patch", "diff", "shell", "exec", "eval", "query",
+    "browse", "click", "type", "scroll", "screenshot", "inspect", "view",
+    "sync", "resync", "audit", "route", "serve", "restore", "reset",
+    "clear", "remove", "add", "append", "insert", "replace", "select",
+    "submit", "cancel", "retry", "wait", "sleep", "kill", "spawn",
+    "delegate", "review", "approve", "reject", "commit", "push", "pull",
+    "merge", "branch", "checkout", "clone", "init", "install", "uninstall",
+    "upgrade", "download", "upload", "export", "import", "parse", "format",
+    "render", "print", "log", "debug", "trace", "profile", "verify",
+    "validate", "scan", "clean", "scrub", "redact", "strip", "encrypt",
+    "decrypt", "sign", "hash", "encode", "decode",
+})
+
+_NEWMEAN_NON_PERSON_SINGLE_WORDS: frozenset[str] = (
+    _PERSON_COMMON_WORDS
+    | _PERSON_TECH_PLACE_ORG_ANTI
+    | (_PERSON_MONTHS_AND_DAYS - _AMB_GIVEN_NAMES)
+    | _NEWMEAN_NON_PERSON_IMPERATIVES_AND_TOOLS
+)
+
+_NEWMEAN_JSON_TOOL_NAME_BEFORE_RE = re.compile(r'"name"\s*:\s*"$')
+_NEWMEAN_JSON_TOOL_SCHEMA_AFTER_RE = re.compile(
+    r'^"\s*,\s*"(?:description|input_schema|parameters|type)"\s*:'
+)
+_NEWMEAN_IMPERATIVE_AFTER_RE = re.compile(
+    r"^[ \t]+(?:a|an|the|this|that|these|those|all|any|your|my|our|local|remote)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_newmean_single_word_person_fp(
+    text: str,
+    start: int,
+    end: int,
+    span_text: str,
+) -> bool:
+    """Return True when a single-word ``PERSON`` span from ``newmean_pii`` is a non-person FP."""
+    stripped = span_text.strip()
+    if not stripped or any(ch.isspace() for ch in stripped):
+        return False
+    low = stripped.casefold()
+    if low in _NEWMEAN_NON_PERSON_SINGLE_WORDS:
+        return True
+    if any(ch in "_/:.\\" or ch.isdigit() for ch in stripped):
+        return True
+    if stripped.isupper() and len(stripped) >= 2:
+        return True
+    if _is_person_camel_case(stripped):
+        return True
+    if low in _UNAMB_GIVEN_NAMES or low in _UNAMB_SURNAMES:
+        return False
+    before = text[max(0, start - 24) : start]
+    after = text[end : min(len(text), end + 40)]
+    if _NEWMEAN_JSON_TOOL_NAME_BEFORE_RE.search(before) and _NEWMEAN_JSON_TOOL_SCHEMA_AFTER_RE.match(after):
+        return True
+    before_trimmed = before.rstrip(" \t")
+    at_phrase_start = (not before_trimmed) or before_trimmed[-1] in '"\'`([{:\n.!?;'
+    if at_phrase_start and stripped[0].isupper() and _NEWMEAN_IMPERATIVE_AFTER_RE.match(after):
+        return True
+    return False
+
+
 class NewmeanPiiSpanDetector:
     """Optional lazy-imported ``newmean_pii`` span detector implementing ``EntityDetector``.
 
@@ -2088,6 +2172,10 @@ class NewmeanPiiSpanDetector:
             raw_items = raw_out
 
         text_len = len(text)
+        protected_ranges = [
+            (m.start(), m.end()) for m in _AIRLOCK_PLACEHOLDER_OR_REDACTED_RE.finditer(text)
+        ]
+        protected_starts = [r[0] for r in protected_ranges]
         spans: list[EntitySpan] = []
         for raw_item in raw_items or ():
             fields = self._extract_span_fields(raw_item)
@@ -2096,6 +2184,10 @@ class NewmeanPiiSpanDetector:
             start, end, raw_label, conf = fields
             if start < 0 or end <= start or end > text_len:
                 continue
+            if protected_ranges:
+                idx = bisect.bisect_left(protected_starts, end) - 1
+                if idx >= 0 and protected_ranges[idx][1] > start:
+                    continue
             if not self.include_level2 and raw_label.endswith("_L2"):
                 continue
 
@@ -2108,6 +2200,8 @@ class NewmeanPiiSpanDetector:
                 continue
 
             span_text = text[start:end]
+            if mapped == "PERSON" and _is_newmean_single_word_person_fp(text, start, end, span_text):
+                continue
             if mapped == "NATIONAL_ID":
                 if _is_clinical_or_measurement_adjacent(text, start, end):
                     continue

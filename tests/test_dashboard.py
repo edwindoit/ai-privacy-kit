@@ -438,7 +438,54 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         ):
             self.assertEqual(found(f"Repository, {bad}"), "", bad)
         with mock.patch("importlib.metadata.metadata", side_effect=importlib.metadata.PackageNotFoundError("ai-privacy-kit")):
-            self.assertEqual(_resolve_repo_url(), "")
+            # When package metadata is absent (e.g. `.pth` dev link), fall back cleanly to local pyproject.toml.
+            self.assertEqual(_resolve_repo_url(), PROJECT_URL)
+            with tempfile.TemporaryDirectory(prefix="dash-pyproject-") as td:
+                missing_pp = Path(td) / "pyproject.toml"
+                with mock.patch("gateway.core.dashboard._PYPROJECT_FALLBACK_PATH", missing_pp):
+                    self.assertEqual(_resolve_repo_url(), "")
+                bad_pp = Path(td) / "bad.toml"
+                bad_pp.write_text('[project.urls]\nRepository = "http://code.example/insecure"\n', encoding="utf-8")
+                with mock.patch("gateway.core.dashboard._PYPROJECT_FALLBACK_PATH", bad_pp):
+                    self.assertEqual(_resolve_repo_url(), "")
+                good_pp = Path(td) / "good.toml"
+                good_pp.write_text(f'[project.urls]\nHomepage = "{home}"\n', encoding="utf-8")
+                with mock.patch("gateway.core.dashboard._PYPROJECT_FALLBACK_PATH", good_pp):
+                    self.assertEqual(_resolve_repo_url(), home)
+
+    def test_remote_hostname_switches_copy_to_host_mac(self) -> None:
+        page = render_dashboard_html(build_synthetic_demo_entries(), is_demo=True)
+        payload_json = json.dumps(json.dumps(_page_payload(page)))
+        js_views = _js_block("var ICONS = {", "  // ---- Drawing.")
+
+        # Local view (127.0.0.1 / localhost): says "on this Mac", never "on the host Mac"
+        for local_host in ("127.0.0.1", "localhost", "::1", "[::1]", ""):
+            self._node(
+                f"const location = {{ hostname: {json.dumps(local_host)} }};",
+                f"const PAYLOAD = {payload_json};",
+                "const document = { getElementById: () => ({ textContent: PAYLOAD }), querySelector: () => null };",
+                js_views,
+                "assert.strictEqual(REMOTE, false);",
+                "U.guide = 'newmean|s1'; const s1 = stage1();",
+                "assert.ok(s1.includes('on this Mac'), 'local stage1 should say on this Mac');",
+                "assert.ok(!s1.includes('on the host Mac'), 'local stage1 must not say on the host Mac');",
+                "assert.ok(!s1.includes('Run on the host Mac running Privacy Shield'));",
+            )
+
+        # Remote Tailscale view: says "on the host Mac" + "Run on the host Mac running Privacy Shield"
+        self._node(
+            'const location = { hostname: "host.tailnet.example" };',
+            f"const PAYLOAD = {payload_json};",
+            "const document = { getElementById: () => ({ textContent: PAYLOAD }), querySelector: () => null };",
+            js_views,
+            "assert.strictEqual(REMOTE, true);",
+            "U.guide = 'newmean|s1'; const s1 = stage1();",
+            "assert.ok(s1.includes('on the host Mac'), 'remote stage1 should say on the host Mac');",
+            "assert.ok(s1.includes('Run on the host Mac running Privacy Shield'), 'remote guide should clarify host execution');",
+            "assert.ok(!s1.includes('on this Mac'), 'remote stage1 should not say on this Mac');",
+            "const setupHtml = setupRows();",
+            "assert.ok(setupHtml.includes('on the host Mac') && !setupHtml.includes('on this Mac'));",
+        )
 
     def test_a_checkout_without_metadata_gets_general_install_text(self) -> None:
         for value in ("", "javascript:alert(1)", "http://code.example/x"):

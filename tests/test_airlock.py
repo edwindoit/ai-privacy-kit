@@ -1098,6 +1098,81 @@ class NewmeanPiiDetectorAndCompositeTests(unittest.TestCase):
         self.assertEqual(manual_detect_calls, [])
         self.assertNotIn("carol@example.org", res_comp.masked_text)
 
+    def test_newmean_skips_airlock_placeholders_redaction_markers_and_tool_name_fps(self) -> None:
+        from gateway.core.airlock import CompositeEntityDetector, NewmeanPiiSpanDetector
+
+        class _OvereagerNewmeanRedactor:
+            """Simulates newmean-pii 1.7.3 false positives on placeholders and AI tool schemas."""
+
+            def detect(self, text: str) -> list[dict[str, Any]]:
+                hits: list[dict[str, Any]] = []
+                for needle, label in (
+                    ("PERSON_59d9c9_72364", "SECRET"),
+                    ("EMAIL_a1b2c3d4e5f6", "SECRET"),
+                    ("SECRET_REDACTED", "SECRET"),
+                    ("Read", "PERSON"),
+                    ("Edit", "PERSON"),
+                    ("Write", "PERSON"),
+                    ("Bash", "PERSON"),
+                    ("Grep", "PERSON"),
+                    ("Search", "PERSON"),
+                    ("Fetch", "PERSON"),
+                    ("WebFetch", "PERSON"),
+                    ("Analyze", "PERSON"),
+                    ("Henrik Vermeer", "PERSON"),
+                    ("Sarah Chen", "PERSON"),
+                    ("Jan de Vries", "PERSON"),
+                    ("Henrik", "PERSON"),
+                    ("Sanne", "PERSON"),
+                    ("Maria", "PERSON"),
+                    ("Jansen", "PERSON"),
+                ):
+                    pos = 0
+                    while True:
+                        idx = text.find(needle, pos)
+                        if idx < 0:
+                            break
+                        hits.append({"start": idx, "end": idx + len(needle), "label": label, "score": 1.0})
+                        pos = idx + len(needle)
+                return hits
+
+        det = NewmeanPiiSpanDetector(redactor=_OvereagerNewmeanRedactor())
+
+        # 1. Existing Airlock placeholders and redaction markers must NEVER be re-flagged
+        ph_text = (
+            "Check config.env for <<PERSON_59d9c9_72364>>, <<EMAIL_a1b2c3d4e5f6>>, and [SECRET_REDACTED]."
+        )
+        self.assertEqual(det.detect(ph_text), [])
+
+        # 2. Common single-word tool names and imperative tool descriptions must NOT be flagged as PERSON
+        tool_payloads = [
+            '{"name": "Read", "description": "Read a local file"}',
+            '{"name": "Edit", "description": "Edit a local file"}',
+            '{"name": "Write", "description": "Write a local file"}',
+            '{"name": "Bash", "description": "Run a bash command"}',
+            '{"name": "Grep", "description": "Search code"}',
+            '{"name": "Search", "description": "Search local files"}',
+            '{"name": "Fetch", "description": "Fetch a URL"}',
+            '{"name": "WebFetch", "description": "WebFetch a page"}',
+            '{"name": "Analyze", "description": "Analyze a local file"}',
+        ]
+        for payload in tool_payloads:
+            self.assertEqual(det.detect(payload), [], f"Unexpected FP on tool payload: {payload}")
+
+        # 3. All real multi-word AND single person names remain 100% detected
+        prose = "Henrik Vermeer met Sarah Chen and Jan de Vries. Ask Henrik, Sanne, Maria, and Jansen."
+        spans = det.detect(prose)
+        detected_persons = [sp.text for sp in spans if sp.label == "PERSON"]
+        for expected_name in ("Henrik Vermeer", "Sarah Chen", "Jan de Vries", "Henrik", "Sanne", "Maria", "Jansen"):
+            self.assertIn(expected_name, detected_persons)
+
+        # 4. End-to-end AirlockSession + leak guard passes cleanly on Anthropic tool JSON
+        sess = AirlockSession("sess-tool-no-fp", detector=CompositeEntityDetector([HeuristicEntityDetector(), det]))
+        tool_json = '{"name": "Read", "description": "Read a local file"}'
+        res = sess.mask(tool_json)
+        self.assertEqual(res.masked_text, tool_json)
+        sess.verify_no_outbound_leaks(res.masked_text, res.spans)
+
 
 class HygieneAndLazyImportTests(unittest.TestCase):
     """Ensure zero hard third-party imports and zero personal/private strings in core/airlock.py."""

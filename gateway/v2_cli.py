@@ -4538,6 +4538,26 @@ def _run_setup(args: argparse.Namespace) -> int:
     selftest_report = run_proxy_selftest()
     doctor_summary = sanitize_doctor_report_for_api(doctor_report)
     selftest_summary = sanitize_selftest_report_for_api(selftest_report)
+    doctor_failed_checks = [
+        {"id": str(chk["id"]), "status": str(chk["status"]), "summary": str(chk["summary"])}
+        for chk in doctor_summary.get("checks", ())
+        if chk.get("status") == "fail"
+    ]
+    doctor_warn_checks = [
+        {"id": str(chk["id"]), "status": str(chk["status"]), "summary": str(chk["summary"])}
+        for chk in doctor_summary.get("checks", ())
+        if chk.get("status") == "warn"
+    ]
+    selftest_failed_checks = [
+        {"id": str(chk["id"]), "status": str(chk["status"]), "summary": str(chk["summary"])}
+        for chk in selftest_summary.get("checks", ())
+        if chk.get("status") == "fail"
+    ]
+    selftest_warn_checks = [
+        {"id": str(chk["id"]), "status": str(chk["status"]), "summary": str(chk["summary"])}
+        for chk in selftest_summary.get("checks", ())
+        if chk.get("status") == "warn"
+    ]
 
     dashboard_url = f"http://{DEFAULT_PROXY_HOST}:{port}/"
     setup_url = f"http://{DEFAULT_PROXY_HOST}:{port}/#setup"
@@ -4555,7 +4575,9 @@ def _run_setup(args: argparse.Namespace) -> int:
         "encrypt_pseudonym_maps": bool(effective_settings.encrypt_pseudonym_maps),
         "detected_endpoints": detected,
         "doctor": doctor_summary,
+        "doctor_failed_checks": doctor_failed_checks,
         "selftest": selftest_summary,
+        "selftest_failed_checks": selftest_failed_checks,
         "service_installed": False,
         "browser_opened": False,
         "urls": {
@@ -4583,11 +4605,19 @@ def _run_setup(args: argparse.Namespace) -> int:
             f"({doctor_summary['passed']} passed, {doctor_summary['warn']} warn, "
             f"{doctor_summary['skipped']} skipped, {doctor_summary['failed']} failed)"
         )
+        for chk in doctor_failed_checks:
+            print(f"    ✗ {chk['id']}: {chk['summary']}")
+        for chk in doctor_warn_checks:
+            print(f"    ! {chk['id']}: {chk['summary']}")
         print(
             f"  Selftest: {'PASS' if selftest_report.ok else 'FAIL'} "
             f"({selftest_summary['passed']}/{selftest_summary['total_checks']} passed, "
             f"{selftest_summary['failed']} failed)"
         )
+        for chk in selftest_failed_checks:
+            print(f"    ✗ {chk['id']}: {chk['summary']}")
+        for chk in selftest_warn_checks:
+            print(f"    ! {chk['id']}: {chk['summary']}")
         print()
         print("Next steps:")
         for idx, step in enumerate(next_steps, start=1):
