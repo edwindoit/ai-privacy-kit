@@ -26,7 +26,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 import urllib.error
 import urllib.request
 
@@ -273,18 +273,14 @@ def _validate_non_negative_finite(value: float, *, field_name: str) -> float:
     return float(value)
 
 
-def probe_proxy_health(
+def _probe_proxy_health_impl(
     host: str = DEFAULT_PROXY_HOST,
     port: int = DEFAULT_PROXY_PORT,
     *,
     timeout_s: float = DEFAULT_HEALTH_TIMEOUT_S,
     opener: urllib.request.OpenerDirector | None = None,
 ) -> ProxyHealthResult:
-    """Probe `GET http://<loopback>:<port>/health` and verify `service == 'ai-privacy-kit'`.
-
-    Uses `build_safe_opener()` so ambient HTTP_PROXY/HTTPS_PROXY variables are ignored and
-    HTTP 3xx redirects are blocked fail-closed.
-    """
+    """Core loopback `/health` probe shared by `probe_proxy_health` and conflict checks."""
     clean_host = validate_loopback_host(host)
     clean_port = validate_service_port(port, min_port=1)
     clean_timeout = _validate_positive_finite(timeout_s, field_name="timeout_s")
@@ -440,6 +436,21 @@ def probe_proxy_health(
         ),
         payload=parsed,
     )
+
+
+def probe_proxy_health(
+    host: str = DEFAULT_PROXY_HOST,
+    port: int = DEFAULT_PROXY_PORT,
+    *,
+    timeout_s: float = DEFAULT_HEALTH_TIMEOUT_S,
+    opener: urllib.request.OpenerDirector | None = None,
+) -> ProxyHealthResult:
+    """Probe `GET http://<loopback>:<port>/health` and verify `service == 'ai-privacy-kit'`.
+
+    Uses `build_safe_opener()` so ambient HTTP_PROXY/HTTPS_PROXY variables are ignored and
+    HTTP 3xx redirects are blocked fail-closed.
+    """
+    return _probe_proxy_health_impl(host, port, timeout_s=timeout_s, opener=opener)
 
 
 # ---------------------------------------------------------------------------
@@ -892,6 +903,118 @@ def _run_service_cmd(
     return proc
 
 
+def _parse_port_token(raw: str) -> int | None:
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if 1 <= value <= MAX_SERVICE_PORT else None
+
+
+def _plist_claimed_port(plist_data: Mapping[str, Any]) -> int | None:
+    """Extract an explicit `--port <N>` (or default 8787 for airlock_bridge) from a LaunchAgent plist."""
+    argv = plist_data.get("ProgramArguments")
+    if not isinstance(argv, list):
+        return None
+    str_args = [str(a) for a in argv]
+    for idx, arg in enumerate(str_args):
+        if arg == "--port" and idx + 1 < len(str_args):
+            parsed_port = _parse_port_token(str_args[idx + 1])
+            if parsed_port is not None:
+                return parsed_port
+        if arg.startswith("--port="):
+            parsed_port = _parse_port_token(arg.split("=", 1)[1])
+            if parsed_port is not None:
+                return parsed_port
+    joined = " ".join(str_args)
+    if "airlock_bridge" in joined or "--airlock-bridge" in joined:
+        return DEFAULT_PROXY_PORT
+    return None
+
+
+def _read_plist_bounded_nofollow(path: Path, *, max_bytes: int = 65_536) -> dict[str, Any] | None:
+    """Safely open a regular plist via `O_NOFOLLOW`, verify via `fstat`, and read at most `max_bytes`."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            os.close(fd)
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            raw = handle.read(max_bytes + 1)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+    if len(raw) > max_bytes:
+        return None
+    try:
+        parsed = plistlib.loads(raw)
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _find_conflicting_macos_launchagent(
+    launch_agents_dir: Path,
+    *,
+    own_label: str,
+    port: int,
+    uid: int,
+    run_fn: Callable[..., Any] | None = None,
+) -> tuple[str, str] | None:
+    """Return `(label, filename)` if another loaded LaunchAgent in `launch_agents_dir` already claims `port`."""
+    try:
+        if not launch_agents_dir.is_dir():
+            return None
+        entries = sorted(launch_agents_dir.glob("*.plist"))
+    except OSError:
+        return None
+    for candidate in entries:
+        parsed = _read_plist_bounded_nofollow(candidate)
+        if parsed is None:
+            continue
+        other_label = str(parsed.get("Label") or "").strip()
+        if not other_label or other_label == own_label:
+            continue
+        if _plist_claimed_port(parsed) == port:
+            probe = _run_service_cmd(
+                ("launchctl", "print", f"gui/{uid}/{other_label}"),
+                run_fn=run_fn,
+                timeout=5.0,
+                check=False,
+            )
+            if int(getattr(probe, "returncode", 1)) == 0:
+                return other_label, candidate.name
+    return None
+
+
+def _probe_existing_airlock_bridge(
+    host: str,
+    port: int,
+    *,
+    conflict_probe_fn: Callable[[str, int], ProxyHealthResult] | None = None,
+) -> bool:
+    """Return True if a live Airlock bridge (`airlock_bridge: true`) already answers on `host:port`."""
+    res = (
+        conflict_probe_fn(host, port)
+        if conflict_probe_fn is not None
+        else _probe_proxy_health_impl(host, port, timeout_s=0.5)
+    )
+    payload = res.payload if isinstance(res.payload, dict) else {}
+    return bool(res.reachable and res.verified and payload.get("airlock_bridge") is True)
+
+
 def install_background_service(
     *,
     host: str = DEFAULT_PROXY_HOST,
@@ -910,6 +1033,7 @@ def install_background_service(
     path_entries: Sequence[str] | None = None,
     wait_for_health_s: float | None = None,
     health_probe_fn: Callable[[str, int], ProxyHealthResult] | None = None,
+    conflict_probe_fn: Callable[[str, int], ProxyHealthResult] | None = None,
 ) -> ServiceInstallResult:
     """Install and bootstrap the loopback-only background proxy service (macOS LaunchAgent / Linux systemd)."""
     plat = _normalize_service_platform(platform_name)
@@ -922,6 +1046,8 @@ def install_background_service(
         raise ContractValidationError("control_cors_allow_tokenless_desktop must be a bool.")
     if health_probe_fn is not None and not callable(health_probe_fn):
         raise ContractValidationError("health_probe_fn must be callable or None.")
+    if conflict_probe_fn is not None and not callable(conflict_probe_fn):
+        raise ContractValidationError("conflict_probe_fn must be callable or None.")
     if wait_for_health_s is None:
         eff_wait_s = DEFAULT_INSTALL_HEALTH_WAIT_S if run_fn is None else 0.0
     else:
@@ -985,6 +1111,30 @@ def install_background_service(
             commands=planned_commands,
             detail="Dry run only: no files written and no service manager commands executed.",
         )
+
+    # Guard against displacing a live Airlock bridge or another loaded LaunchAgent claiming the same port.
+    if plat == "darwin":
+        conflict = _find_conflicting_macos_launchagent(
+            target.parent,
+            own_label=eff_label,
+            port=clean_port,
+            uid=eff_uid,
+            run_fn=run_fn,
+        )
+        if conflict is not None:
+            other_label, other_name = conflict
+            raise LauncherError(
+                f"Refusing to install {eff_label} on {clean_host}:{clean_port}: "
+                f"LaunchAgent {other_label} ({other_name}) is currently loaded on port {clean_port}. "
+                f"Unload it first or pass a different --port (for example --port 8789)."
+            )
+    if conflict_probe_fn is not None or run_fn is None:
+        if _probe_existing_airlock_bridge(clean_host, clean_port, conflict_probe_fn=conflict_probe_fn):
+            raise LauncherError(
+                f"Refusing to install {eff_label} on {clean_host}:{clean_port}: "
+                f"an Airlock bridge is already serving {clean_host}:{clean_port}. "
+                f"Pass a different --port (for example --port 8789) instead."
+            )
 
     _ensure_secure_log_files(eff_log_dir)
     _write_secure_file_atomic(target, blob, mode=0o600, label="service definition file")

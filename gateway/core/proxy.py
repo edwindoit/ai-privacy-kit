@@ -10772,6 +10772,17 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             _sanitize_desktop_permission_response(raw_res, permission=permission),
         )
 
+    def _health_payload(self) -> dict[str, Any]:
+        """Return metadata-only `/health` JSON payload (subclasses may add mode/capability flags)."""
+        return {
+            "status": "ok",
+            "service": "ai-privacy-kit",
+            "bind_mode": self._state.bind_mode,
+            "presets": list(VALID_PRESETS),
+            "default_preset": self._state.active_default_preset.value,
+            "auth_required": self._state.bearer_token is not None,
+        }
+
     def _dispatch_request(self) -> None:
         """Single entry gate enforcing Host, Bearer auth, framing, and security headers for ALL methods."""
         method = (self.command or "").upper()
@@ -10807,17 +10818,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
             if method == "GET":
                 if route_path == "/health":
-                    self._send_json(
-                        200,
-                        {
-                            "status": "ok",
-                            "service": "ai-privacy-kit",
-                            "bind_mode": self._state.bind_mode,
-                            "presets": list(VALID_PRESETS),
-                            "default_preset": self._state.active_default_preset.value,
-                            "auth_required": self._state.bearer_token is not None,
-                        },
-                    )
+                    self._send_json(200, self._health_payload())
                     return
 
                 if route_path == "/v1/audit/recent":

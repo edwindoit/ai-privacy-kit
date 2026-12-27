@@ -436,6 +436,124 @@ class TestBackgroundServiceLifecycle(unittest.TestCase):
             self.assertTrue(audit_file.is_file())
             self.assertTrue((log_dir / "gateway.stdout.log").is_file())
 
+    def test_macos_service_install_refuses_to_displace_airlock_bridge_or_loaded_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            la_dir = root / "LaunchAgents"
+            la_dir.mkdir(parents=True)
+            log_dir = root / "state" / "logs"
+            plist_path = la_dir / "com.ai-privacy-kit.gateway.plist"
+
+            sibling = la_dir / "com.example.airlock-bridge.plist"
+            sibling.write_bytes(
+                plistlib.dumps(
+                    {
+                        "Label": "com.example.airlock-bridge",
+                        "ProgramArguments": [
+                            "/usr/bin/python3",
+                            "-m",
+                            "example_bridge.server",
+                            "--airlock-bridge",
+                            "--host",
+                            "127.0.0.1",
+                            "--port",
+                            "8787",
+                        ],
+                    }
+                )
+            )
+
+            # 1. Actively loaded sibling LaunchAgent claiming port 8787 blocks install before writing or bootstrapping.
+            loaded_cmds: list[list[str]] = []
+
+            def _loaded_run(cmd, **kw):
+                loaded_cmds.append(list(cmd))
+                if cmd[:2] == ["launchctl", "print"] and cmd[2].endswith("/com.example.airlock-bridge"):
+                    return subprocess.CompletedProcess(cmd, 0, stdout="state = running", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with self.assertRaises(LauncherError) as cm_plist:
+                install_background_service(
+                    host="127.0.0.1",
+                    port=8787,
+                    dry_run=False,
+                    platform_name="darwin",
+                    service_file=plist_path,
+                    log_dir=log_dir,
+                    python_executable="/usr/bin/python3",
+                    uid=501,
+                    run_fn=_loaded_run,
+                )
+            self.assertIn("com.example.airlock-bridge", str(cm_plist.exception))
+            self.assertFalse(plist_path.exists())
+            self.assertEqual(loaded_cmds, [["launchctl", "print", "gui/501/com.example.airlock-bridge"]])
+
+            # 2. Intentionally paused/unloaded sibling plist does NOT block install on port 8787.
+            def _unloaded_run(cmd, **kw):
+                if cmd[:2] == ["launchctl", "print"]:
+                    return subprocess.CompletedProcess(cmd, 113, stdout="", stderr="Could not find service")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            paused_ok = install_background_service(
+                host="127.0.0.1",
+                port=8787,
+                dry_run=False,
+                platform_name="darwin",
+                service_file=plist_path,
+                log_dir=log_dir,
+                python_executable="/usr/bin/python3",
+                uid=501,
+                run_fn=_unloaded_run,
+            )
+            self.assertTrue(paused_ok.ok)
+            plist_path.unlink()
+
+            # 3. Loaded sibling on 8787 still allows installing on a different port.
+            alt_ok = install_background_service(
+                host="127.0.0.1",
+                port=8789,
+                dry_run=False,
+                platform_name="darwin",
+                service_file=plist_path,
+                log_dir=log_dir,
+                python_executable="/usr/bin/python3",
+                uid=501,
+                run_fn=_loaded_run,
+            )
+            self.assertTrue(alt_ok.ok)
+            plist_path.unlink()
+            sibling.unlink()
+
+            # 4. Live /health advertising airlock_bridge=True blocks install even without a sibling plist.
+            def _bridge_probe(host: str, port: int) -> ProxyHealthResult:
+                return ProxyHealthResult(
+                    reachable=True,
+                    verified=True,
+                    status_code=200,
+                    service=PROXY_SERVICE_IDENTITY,
+                    url=f"http://{host}:{port}/health",
+                    reason="Verified ai-privacy-kit proxy.",
+                    payload={"status": "ok", "service": PROXY_SERVICE_IDENTITY, "airlock_bridge": True, "mode": "airlock-bridge"},
+                )
+
+            run_spy = mock.Mock()
+            with self.assertRaises(LauncherError) as cm_live:
+                install_background_service(
+                    host="127.0.0.1",
+                    port=8787,
+                    dry_run=False,
+                    platform_name="darwin",
+                    service_file=plist_path,
+                    log_dir=log_dir,
+                    python_executable="/usr/bin/python3",
+                    uid=501,
+                    run_fn=run_spy,
+                    conflict_probe_fn=_bridge_probe,
+                )
+            self.assertIn("Airlock bridge", str(cm_live.exception))
+            self.assertFalse(plist_path.exists())
+            run_spy.assert_not_called()
+
     def test_service_refuses_symlinks_and_supports_linux_systemd(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
