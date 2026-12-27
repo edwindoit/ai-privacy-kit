@@ -15619,6 +15619,43 @@ class TeeModelHealthProbeTests(unittest.TestCase):
                 self.assertFalse(res_empty["key_configured"])
                 self.assertFalse(res_empty["verified"])
 
+                # 4b. Executable 0700 key file fails closed (aligns with load_secret_key 0o7177 mask)
+                home_exec = root / "home_exec"
+                self._write_key_file(home_exec / ".config" / "tinfoil" / "api-key", b"k-exec\n", mode=0o700)
+                res_exec = proxy_mod._probe_tee_endpoint(
+                    settings,
+                    home_dir=home_exec,
+                    env={"TINFOIL_API_KEY": "env-key-ignored"},
+                )
+                self.assertFalse(res_exec["key_configured"])
+                self.assertFalse(res_exec["verified"])
+
+                # 4c. Unreadable 0000 key file fails closed (owner read bit 0o400 required)
+                home_zero = root / "home_zero"
+                self._write_key_file(home_zero / ".config" / "tinfoil" / "api-key", b"k-zero\n", mode=0o000)
+                res_zero = proxy_mod._probe_tee_endpoint(
+                    settings,
+                    home_dir=home_zero,
+                    env={"TINFOIL_API_KEY": "env-key-ignored"},
+                )
+                self.assertFalse(res_zero["key_configured"])
+                self.assertFalse(res_zero["verified"])
+
+                # 4d. Oversized (>4096 bytes) 0600 key file fails closed
+                home_large = root / "home_large"
+                self._write_key_file(
+                    home_large / ".config" / "tinfoil" / "api-key",
+                    b"k" * (proxy_mod.MAX_SECRET_KEY_FILE_BYTES + 1),
+                    mode=0o600,
+                )
+                res_large = proxy_mod._probe_tee_endpoint(
+                    settings,
+                    home_dir=home_large,
+                    env={"TINFOIL_API_KEY": "env-key-ignored"},
+                )
+                self.assertFalse(res_large["key_configured"])
+                self.assertFalse(res_large["verified"])
+
                 # 5. Missing file + non-empty env var -> key_configured=True, verified=True
                 home_env = root / "home_env"
                 home_env.mkdir(parents=True, exist_ok=True)
@@ -15810,6 +15847,35 @@ class TeeModelHealthProbeTests(unittest.TestCase):
                     )
                     self.assertEqual(st_unauth, 403)
 
+                    # POST /v1/control/models/probe with valid token & empty body (no Content-Type) -> 200
+                    st_post_empty, _, raw_post_empty = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/models/probe",
+                        headers={
+                            "X-Privacy-Control-Token": srv.control_token,
+                            "Origin": f"http://127.0.0.1:{srv.port}",
+                        },
+                    )
+                    self.assertEqual(st_post_empty, 200)
+                    self.assertEqual(json.loads(raw_post_empty.decode("utf-8"))["tee"]["status"], "online")
+
+                    # POST /v1/control/models/probe with non-empty body and non-JSON Content-Type -> 415
+                    st_post_bad_ct, _, _ = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/models/probe",
+                        headers={
+                            "Content-Type": "text/plain",
+                            "X-Privacy-Control-Token": srv.control_token,
+                            "Origin": f"http://127.0.0.1:{srv.port}",
+                        },
+                        body=b"{}",
+                    )
+                    self.assertEqual(st_post_bad_ct, 415)
+
                     # POST /v1/control/models/probe with valid token -> 200 & refreshes state
                     st_post, _, raw_post = _http_raw_request(
                         "127.0.0.1",
@@ -15834,13 +15900,19 @@ class TeeModelHealthProbeTests(unittest.TestCase):
                         "online",
                     )
 
-                    # Untrusted / Funnel export strips private Tailscale URL and paths from model_health.tee
+                    # Untrusted / Funnel export strips private Tailscale URL and paths from tee and local entries
                     srv._state.last_model_health["tee"]["url"] = "http://100.64.99.88:3301/v1"
                     srv._state.last_model_health["tee"]["detail"] = "Checked http://100.64.99.88:3301/v1 at /tmp/priv/key"
+                    srv._state.last_model_health["local_chat"]["detail"] = "Failed http://100.64.77.66:11434 from /var/local/chat"
+                    srv._state.last_model_health["local_vision"]["detail"] = "Failed http://100.64.55.44:1234 from /var/local/vision"
                     sanitized = proxy_mod._sanitize_model_health_for_untrusted(srv._state.last_model_health)
                     self.assertEqual(sanitized["tee"]["url"], "")
                     self.assertNotIn("100.64.99.88", sanitized["tee"]["detail"])
                     self.assertNotIn("/tmp/priv/key", sanitized["tee"]["detail"])
+                    self.assertNotIn("100.64.77.66", sanitized["local_chat"]["detail"])
+                    self.assertNotIn("/var/local/chat", sanitized["local_chat"]["detail"])
+                    self.assertNotIn("100.64.55.44", sanitized["local_vision"]["detail"])
+                    self.assertNotIn("/var/local/vision", sanitized["local_vision"]["detail"])
 
                     st_funnel, _, raw_funnel = _http_raw_request(
                         "127.0.0.1",

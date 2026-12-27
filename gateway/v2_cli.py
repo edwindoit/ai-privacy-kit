@@ -14,7 +14,6 @@ Runnable via `privacy-kit <cmd>` or `python3 -m gateway.v2_cli <cmd>`:
 from __future__ import annotations
 
 import argparse
-import ctypes
 import dataclasses
 import importlib.util
 import json
@@ -913,104 +912,6 @@ def build_default_dispatcher(
     )
 
 
-_LOCAL_DESKTOP_PERMISSION_URLS: dict[str, str] = {
-    "screen_recording": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-    "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-}
-
-
-def _probe_local_desktop_driver_info() -> dict[str, Any]:
-    """Read-only, non-prompting macOS TCC check for Screen Recording and Accessibility."""
-    if sys.platform != "darwin":
-        return {
-            "available": False,
-            "screen_recording_granted": None,
-            "accessibility_granted": None,
-            "grant_target_name": "",
-            "can_request_permission": False,
-        }
-    sr = False
-    try:
-        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-        preflight = cg.CGPreflightScreenCaptureAccess
-        preflight.argtypes = []
-        preflight.restype = ctypes.c_bool
-        sr = bool(preflight())
-    except Exception:
-        sr = False
-
-    ax = False
-    try:
-        app_services = ctypes.CDLL(
-            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
-        )
-        is_trusted = app_services.AXIsProcessTrusted
-        is_trusted.argtypes = []
-        is_trusted.restype = ctypes.c_bool
-        ax = bool(is_trusted())
-    except Exception:
-        ax = False
-
-    return {
-        "available": bool(sr and ax),
-        "screen_recording_granted": bool(sr),
-        "accessibility_granted": bool(ax),
-        "grant_target_name": "Python",
-        "can_request_permission": True,
-    }
-
-
-def _request_local_desktop_permission(permission: str) -> dict[str, Any]:
-    """Open the matching macOS System Settings privacy pane for an allowlisted permission."""
-    if not isinstance(permission, str) or permission not in _LOCAL_DESKTOP_PERMISSION_URLS:
-        raise ValueError("permission must be 'screen_recording' or 'accessibility'.")
-    if sys.platform != "darwin":
-        return {
-            "ok": False,
-            "unsupported": True,
-            "permission": permission,
-            "prompted": False,
-            "opened_settings": False,
-            "already_granted": False,
-            "screen_recording_granted": None,
-            "accessibility_granted": None,
-            "grant_target_name": "",
-        }
-
-    before = _probe_local_desktop_driver_info()
-    already_granted = (
-        bool(before.get("screen_recording_granted"))
-        if permission == "screen_recording"
-        else bool(before.get("accessibility_granted"))
-    )
-    settings_url = _LOCAL_DESKTOP_PERMISSION_URLS[permission]
-    try:
-        proc = subprocess.run(
-            ["/usr/bin/open", settings_url],
-            shell=False,
-            timeout=5.0,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        opened_settings = proc.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        opened_settings = False
-
-    after = _probe_local_desktop_driver_info()
-    return {
-        "ok": bool(opened_settings),
-        "permission": permission,
-        "prompted": False,
-        "opened_settings": bool(opened_settings),
-        "already_granted": already_granted,
-        "screen_recording_granted": after.get("screen_recording_granted"),
-        "accessibility_granted": after.get("accessibility_granted"),
-        "grant_target_name": str(after.get("grant_target_name") or "Python"),
-    }
-
-
 def build_default_proxy_server(
     config: V2RuntimeConfig | None = None,
     *,
@@ -1068,21 +969,6 @@ def build_default_proxy_server(
         if mirror_status_provider is not None
         else build_mirror_status_provider(cfg.mirrors_root)
     )
-    resolved_desktop_info_provider = (
-        desktop_driver_info_provider
-        if desktop_driver_info_provider is not None
-        else _probe_local_desktop_driver_info
-    )
-    if desktop_permission_request_fn is not None:
-        resolved_desktop_permission_fn: Callable[[str], Mapping[str, Any]] | None = (
-            desktop_permission_request_fn
-        )
-    elif resolved_proxy_cfg.desktop_permission_request_fn is not None:
-        resolved_desktop_permission_fn = resolved_proxy_cfg.desktop_permission_request_fn
-    elif sys.platform == "darwin":
-        resolved_desktop_permission_fn = _request_local_desktop_permission
-    else:
-        resolved_desktop_permission_fn = None
 
     return PrivacyProxyServer(
         resolved_proxy_cfg,
@@ -1095,8 +981,8 @@ def build_default_proxy_server(
         mirrors_root=resolved_proxy_cfg.mirrors_root or cfg.mirrors_root,
         proposals_dir=resolved_proxy_cfg.proposals_dir or resolve_proposals_dir(),
         browser_driver_available=browser_driver_available,
-        desktop_driver_info_provider=resolved_desktop_info_provider,
-        desktop_permission_request_fn=resolved_desktop_permission_fn,
+        desktop_driver_info_provider=desktop_driver_info_provider,
+        desktop_permission_request_fn=desktop_permission_request_fn,
     )
 
 

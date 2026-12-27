@@ -149,6 +149,7 @@ from .keystore import (
     DEFAULT_PSEUDONYM_PQ_LEVEL,
     KeyFileKeyStore,
     KeyStoreError,
+    MAX_SECRET_KEY_FILE_BYTES,
     MirrorKeyStore,
     VALID_KEYSTORE_BACKENDS,
     detect_pseudonym_encryption_capability,
@@ -3215,12 +3216,14 @@ def _check_tee_api_key_presence(
             if st is not None:
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                     return (False, "insecure")
-                if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
                     return (False, "insecure")
-                if (st.st_mode & 0o077) != 0:
+                if (st.st_mode & 0o7177) != 0 or (st.st_mode & 0o400) == 0:
                     return (False, "insecure")
                 if st.st_size <= 0:
                     return (False, "empty")
+                if st.st_size > MAX_SECRET_KEY_FILE_BYTES:
+                    return (False, "too_large")
                 return (True, "file")
 
     env_map: Mapping[str, str] = os.environ if env is None else env
@@ -3266,6 +3269,8 @@ def _probe_tee_endpoint(
             detail = "API key file permissions must be owner-only 0600 (non-symlink)."
         elif key_reason == "empty":
             detail = "API key file is empty."
+        elif key_reason == "too_large":
+            detail = "API key file exceeds maximum allowed size."
         else:
             detail = "API key not configured."
         return {
@@ -3383,6 +3388,8 @@ def _probe_tee_endpoint(
             detail = "Proxy online, but API key file permissions must be owner-only 0600."
         elif key_reason == "empty":
             detail = "Proxy online, but API key file is empty."
+        elif key_reason == "too_large":
+            detail = "Proxy online, but API key file exceeds maximum allowed size."
         else:
             detail = "Proxy online, but API key is not configured."
     else:
@@ -3392,6 +3399,8 @@ def _probe_tee_endpoint(
             detail = "Proxy offline; API key file permissions must be owner-only 0600."
         elif key_reason == "empty":
             detail = "Proxy offline; API key file is empty."
+        elif key_reason == "too_large":
+            detail = "Proxy offline; API key file exceeds maximum allowed size."
         else:
             detail = "Proxy offline and API key not configured."
 
@@ -3442,6 +3451,16 @@ def _is_loopback_url_only(raw: Any) -> bool:
         return False
 
 
+def _scrub_model_health_detail(raw_detail: Any, *, max_length: int = 160) -> str:
+    text = str(raw_detail or "")
+    scrubbed = _ABS_PATH_SCRUB_RE.sub(_LOCAL_PATH_REDACTED_MARKER, text)
+    scrubbed = _INLINE_HTTP_URL_RE.sub(
+        lambda m: m.group(0) if _is_loopback_url_only(m.group(0)) else "hidden address",
+        scrubbed,
+    )
+    return sanitize_audit_text(scrubbed, max_length=max_length)
+
+
 def _sanitize_model_health_for_untrusted(raw_health: Mapping[str, Any]) -> dict[str, Any]:
     """Return a copy of `model_health` free of private hosts, non-loopback URLs, paths, or secrets."""
     out: dict[str, Any] = {}
@@ -3454,12 +3473,6 @@ def _sanitize_model_health_for_untrusted(raw_health: Mapping[str, Any]) -> dict[
         if key == "tee":
             raw_url = val.get("url")
             safe_url = _scrub_tee_proxy_url(raw_url) if _is_loopback_url_only(raw_url) else ""
-            raw_detail = str(val.get("detail") or "")
-            scrubbed_detail = _ABS_PATH_SCRUB_RE.sub(_LOCAL_PATH_REDACTED_MARKER, raw_detail)
-            scrubbed_detail = _INLINE_HTTP_URL_RE.sub(
-                lambda m: m.group(0) if _is_loopback_url_only(m.group(0)) else "hidden address",
-                scrubbed_detail,
-            )
             out["tee"] = {
                 "provider": sanitize_audit_text(str(val.get("provider") or ""), max_length=32),
                 "url": safe_url,
@@ -3474,7 +3487,7 @@ def _sanitize_model_health_for_untrusted(raw_health: Mapping[str, Any]) -> dict[
                     and math.isfinite(float(val["latency_ms"]))
                     else None
                 ),
-                "detail": sanitize_audit_text(scrubbed_detail, max_length=160),
+                "detail": _scrub_model_health_detail(val.get("detail")),
             }
             continue
         entry = dict(val)
@@ -3484,6 +3497,8 @@ def _sanitize_model_health_for_untrusted(raw_health: Mapping[str, Any]) -> dict[
                 if _is_loopback_url_only(entry["url"])
                 else ""
             )
+        if "detail" in entry and entry["detail"] is not None:
+            entry["detail"] = _scrub_model_health_detail(entry["detail"])
         out[str(key)] = entry
     return out
 
@@ -11069,9 +11084,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 if route_path == "/v1/control/models/probe":
-                    self._enforce_control_write_guard()
-                    if self._has_request_body_headers():
-                        _ = self._read_bounded_json_body()
+                    _ = self._read_guarded_control_json(
+                        allow_empty=True,
+                        require_content_type_when_empty=False,
+                    )
                     body_consumed = True
                     settings = self._state.control_store.get()
                     health = _probe_all_model_health(settings, timeout_s=2.0)

@@ -5035,6 +5035,8 @@ class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
             with mock.patch("gateway.core.proxy.discover_local_browser_driver", return_value=fake_opencode):
                 with v2_cli.build_default_proxy_server(rt_cfg) as srv:
                     self.assertIsNone(srv._state.browser_driver_available)
+                    self.assertIsNone(srv._state.desktop_driver_info_provider)
+                    self.assertIsNone(srv._state.desktop_permission_request_fn)
                     with urllib.request.urlopen(f"{srv.base_url}/v1/control/capabilities", timeout=3.0) as resp:
                         caps = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(caps["browser_driver_available"])
@@ -5057,98 +5059,7 @@ class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
                     self.assertEqual(caps_pw["browser_driver"]["name"], "Playwright")
                     self.assertEqual(caps_pw["browser_driver"]["version"], "1.49.0")
 
-    def test_local_desktop_driver_probe_and_permission_request_helpers(self) -> None:
-        import types
-
-        # 1. Non-macOS platform returns unavailable and never runs /usr/bin/open
-        with mock.patch.object(v2_cli.sys, "platform", "linux"):
-            with mock.patch.object(v2_cli.subprocess, "run") as run_mock:
-                info_linux = v2_cli._probe_local_desktop_driver_info()
-                self.assertFalse(info_linux["available"])
-                self.assertFalse(info_linux["can_request_permission"])
-                self.assertIsNone(info_linux["screen_recording_granted"])
-                self.assertIsNone(info_linux["accessibility_granted"])
-
-                req_linux = v2_cli._request_local_desktop_permission("screen_recording")
-                self.assertFalse(req_linux["ok"])
-                self.assertTrue(req_linux["unsupported"])
-                run_mock.assert_not_called()
-
-        # 2. Invalid permission rejected strictly via allowlist
-        with mock.patch.object(v2_cli.subprocess, "run") as run_mock:
-            with self.assertRaises(ValueError):
-                v2_cli._request_local_desktop_permission("microphone")
-            run_mock.assert_not_called()
-
-        # 3. macOS read-only TCC probe + Settings pane opener (fully mocked, zero real /usr/bin/open)
-        def _make_cdll(sr_val: bool, ax_val: bool):
-            def _cdll_side_effect(lib_path: str):
-                lib = mock.MagicMock()
-                if "CoreGraphics" in lib_path:
-                    lib.CGPreflightScreenCaptureAccess = mock.MagicMock(return_value=sr_val)
-                elif "ApplicationServices" in lib_path:
-                    lib.AXIsProcessTrusted = mock.MagicMock(return_value=ax_val)
-                return lib
-            return _cdll_side_effect
-
-        with mock.patch.object(v2_cli.sys, "platform", "darwin"):
-            with mock.patch.object(v2_cli.ctypes, "CDLL", side_effect=_make_cdll(True, False)):
-                info_partial = v2_cli._probe_local_desktop_driver_info()
-                self.assertFalse(info_partial["available"])
-                self.assertTrue(info_partial["screen_recording_granted"])
-                self.assertFalse(info_partial["accessibility_granted"])
-                self.assertEqual(info_partial["grant_target_name"], "Python")
-                self.assertTrue(info_partial["can_request_permission"])
-
-            with mock.patch.object(v2_cli.ctypes, "CDLL", side_effect=_make_cdll(True, True)):
-                info_granted = v2_cli._probe_local_desktop_driver_info()
-                self.assertTrue(info_granted["available"])
-                self.assertTrue(info_granted["screen_recording_granted"])
-                self.assertTrue(info_granted["accessibility_granted"])
-
-            with mock.patch.object(v2_cli.ctypes, "CDLL", side_effect=OSError("framework unavailable")):
-                info_err = v2_cli._probe_local_desktop_driver_info()
-                self.assertFalse(info_err["available"])
-                self.assertFalse(info_err["screen_recording_granted"])
-                self.assertFalse(info_err["accessibility_granted"])
-
-            fake_completed = types.SimpleNamespace(returncode=0)
-            with (
-                mock.patch.object(v2_cli.ctypes, "CDLL", side_effect=_make_cdll(False, True)),
-                mock.patch.object(v2_cli.subprocess, "run", return_value=fake_completed) as run_mock,
-            ):
-                res_sr = v2_cli._request_local_desktop_permission("screen_recording")
-                self.assertTrue(res_sr["ok"])
-                self.assertTrue(res_sr["opened_settings"])
-                self.assertFalse(res_sr["already_granted"])
-                run_mock.assert_called_once()
-                argv, kwargs = run_mock.call_args[0][0], run_mock.call_args[1]
-                self.assertEqual(
-                    argv,
-                    [
-                        "/usr/bin/open",
-                        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-                    ],
-                )
-                self.assertIs(kwargs.get("shell"), False)
-                self.assertEqual(kwargs.get("timeout"), 5.0)
-
-            with (
-                mock.patch.object(v2_cli.ctypes, "CDLL", side_effect=_make_cdll(True, True)),
-                mock.patch.object(v2_cli.subprocess, "run", return_value=fake_completed) as run_mock,
-            ):
-                res_ax = v2_cli._request_local_desktop_permission("accessibility")
-                self.assertTrue(res_ax["ok"])
-                self.assertTrue(res_ax["already_granted"])
-                self.assertEqual(
-                    run_mock.call_args[0][0],
-                    [
-                        "/usr/bin/open",
-                        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-                    ],
-                )
-
-    def test_build_default_proxy_server_wires_and_overrides_desktop_permission_hooks(self) -> None:
+    def test_build_default_proxy_server_defaults_to_proxy_builtin_desktop_handlers_and_forwards_overrides(self) -> None:
         import urllib.request
 
         with tempfile.TemporaryDirectory() as td:
@@ -5161,27 +5072,73 @@ class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
                 mirrors_root=root / "mirrors",
             )
 
-            # Default darwin wiring uses _probe_local_desktop_driver_info & _request_local_desktop_permission
-            with mock.patch.object(v2_cli.sys, "platform", "darwin"):
-                srv_default = v2_cli.build_default_proxy_server(rt_cfg)
-                self.assertIs(srv_default._state.desktop_driver_info_provider, v2_cli._probe_local_desktop_driver_info)
-                self.assertIs(srv_default._state.desktop_permission_request_fn, v2_cli._request_local_desktop_permission)
+            # Default passthrough leaves browser & desktop handlers as None so
+            # PrivacyProxyServer runs its built-in macOS TCC/app-name handlers.
+            for platform_name in ("darwin", "linux"):
+                with mock.patch.object(v2_cli.sys, "platform", platform_name):
+                    srv_default = v2_cli.build_default_proxy_server(rt_cfg)
+                    self.assertIsNone(srv_default._state.browser_driver_available)
+                    self.assertIsNone(srv_default._state.desktop_driver_info_provider)
+                    self.assertIsNone(srv_default._state.desktop_permission_request_fn)
 
-            # Non-macOS leaves desktop_permission_request_fn=None so can_request_permission stays False
-            with mock.patch.object(v2_cli.sys, "platform", "linux"):
-                srv_linux = v2_cli.build_default_proxy_server(rt_cfg)
-                self.assertIs(srv_linux._state.desktop_driver_info_provider, v2_cli._probe_local_desktop_driver_info)
-                self.assertIsNone(srv_linux._state.desktop_permission_request_fn)
+            # Verify default None delegates to proxy.py's built-in macOS TCC probe & request fn.
+            fake_probe = {
+                "screen_recording_granted": True,
+                "accessibility_granted": False,
+                "grant_target_name": "Terminal",
+            }
+            fake_req_result = {
+                "ok": True,
+                "permission": "accessibility",
+                "prompted": True,
+                "opened_settings": True,
+                "already_granted": False,
+                "screen_recording_granted": True,
+                "accessibility_granted": False,
+                "grant_target_name": "Terminal",
+            }
+            with (
+                mock.patch("gateway.core.proxy.sys.platform", "darwin"),
+                mock.patch("gateway.core.proxy._probe_macos_desktop_permissions", return_value=fake_probe) as probe_mock,
+                mock.patch("gateway.core.proxy._request_macos_desktop_permission", return_value=fake_req_result) as req_mock,
+                v2_cli.build_default_proxy_server(rt_cfg) as srv_builtin,
+            ):
+                with urllib.request.urlopen(f"{srv_builtin.base_url}/v1/control/capabilities", timeout=3.0) as resp:
+                    caps_builtin = json.loads(resp.read().decode("utf-8"))
+                probe_mock.assert_called()
+                self.assertTrue(caps_builtin["desktop_driver"]["screen_recording_granted"])
+                self.assertFalse(caps_builtin["desktop_driver"]["accessibility_granted"])
+                self.assertEqual(caps_builtin["desktop_driver"]["grant_target_name"], "Terminal")
+                self.assertTrue(caps_builtin["desktop_driver"]["can_request_permission"])
 
-            # Callers/tests can cleanly override both providers
+                req = urllib.request.Request(
+                    f"{srv_builtin.base_url}/v1/control/desktop/request-permission",
+                    data=json.dumps({"permission": "accessibility"}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Privacy-Control-Token": srv_builtin.control_token,
+                        "Origin": srv_builtin.base_url,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp_req:
+                    res_builtin = json.loads(resp_req.read().decode("utf-8"))
+                req_mock.assert_called_once_with("accessibility")
+                self.assertTrue(res_builtin["ok"])
+                self.assertEqual(res_builtin["grant_target_name"], "Terminal")
+
+            # Callers/tests can cleanly override browser & desktop providers.
             calls: list[str] = []
+
+            def _fake_browser() -> bool:
+                return False
 
             def _fake_info() -> dict[str, Any]:
                 return {
                     "available": False,
                     "screen_recording_granted": False,
                     "accessibility_granted": True,
-                    "grant_target_name": "Python",
+                    "grant_target_name": "CustomApp",
                     "can_request_permission": True,
                 }
 
@@ -5195,19 +5152,25 @@ class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
                     "already_granted": False,
                     "screen_recording_granted": True,
                     "accessibility_granted": True,
-                    "grant_target_name": "Python",
+                    "grant_target_name": "CustomApp",
                 }
 
             with v2_cli.build_default_proxy_server(
                 rt_cfg,
+                browser_driver_available=_fake_browser,
                 desktop_driver_info_provider=_fake_info,
                 desktop_permission_request_fn=_fake_request,
             ) as srv_override:
+                self.assertIs(srv_override._state.browser_driver_available, _fake_browser)
+                self.assertIs(srv_override._state.desktop_driver_info_provider, _fake_info)
+                self.assertIs(srv_override._state.desktop_permission_request_fn, _fake_request)
                 with urllib.request.urlopen(f"{srv_override.base_url}/v1/control/capabilities", timeout=3.0) as resp:
                     caps = json.loads(resp.read().decode("utf-8"))
+                self.assertFalse(caps["browser_driver_available"])
                 self.assertFalse(caps["desktop_driver"]["available"])
                 self.assertFalse(caps["desktop_driver"]["screen_recording_granted"])
                 self.assertTrue(caps["desktop_driver"]["accessibility_granted"])
+                self.assertEqual(caps["desktop_driver"]["grant_target_name"], "CustomApp")
                 self.assertTrue(caps["desktop_driver"]["can_request_permission"])
 
                 req = urllib.request.Request(
