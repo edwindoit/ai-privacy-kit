@@ -1784,7 +1784,10 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         cp.add_argument(
             "--allow-exec",
             action="store_true",
-            help="Allow offline Seatbelt-confined shell execution inside the sandbox.",
+            help=(
+                "Allow offline Seatbelt-confined Bash execution inside Claude Code "
+                "(Codex CLI always uses its offline Seatbelt mirror_only shell for mirror file access)."
+            ),
         )
         cp.add_argument(
             "--model",
@@ -4752,7 +4755,7 @@ def _run_config(args: argparse.Namespace) -> int:
             )
         return True
 
-    if action in ("show", "review"):
+    if action == "show":
         persisted = _is_persisted(settings_path)
         store = ControlCenterStore(path=settings_path)
         current = store.get()

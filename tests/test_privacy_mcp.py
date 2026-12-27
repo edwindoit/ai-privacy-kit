@@ -6937,6 +6937,167 @@ class TestVanillaTeeVisionWiring(unittest.TestCase):
                 self.assertEqual([e.name for e in reader_fb.config.endpoints], ["local-vision"])
                 self.assertTrue(reader_fb.config.enable_ocr_fallback)
 
+    def test_attachment_hard_locked_strict_routing_doc_pdf_gate_and_tee_audit_summary(self) -> None:
+        from gateway.core.vision_reader import ImageReadResult
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td).resolve()
+            self._write_key(fake_home / ".config" / "tinfoil" / "api-key")
+
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                # 1. P0-5: Hard-locked secret attachment filename fails closed BEFORE vision reader
+                seen_get_reader: list[bool] = []
+                s_tee = ControlCenterSettings(
+                    default_engine="tee_or_zdr",
+                    private_files_mode="tee_or_zdr",
+                    tee_provider="tinfoil",
+                    openweight_zdr_model="gemma4-31b",
+                    image_policy_mode="ask",
+                )
+                h_secret = PrivacyMcpHandlers(
+                    settings=s_tee,
+                    comms_attachment_fetcher_fn=lambda aid: (_TINY_PNG_BYTES, "credentials_backup.png"),
+                )
+                with mock.patch.object(
+                    h_secret,
+                    "_get_vision_reader",
+                    side_effect=lambda *a, **kw: seen_get_reader.append(True),
+                ):
+                    r_sec = h_secret.call_tool("read_image", {"attachment_id": "att_secret1"})
+                self.assertTrue(r_sec.is_error)
+                self.assertEqual(r_sec.error_code, "disabled_by_policy")
+                self.assertEqual(seen_get_reader, [])
+
+                # 2. P0-5: STRICT attachment or private_files_mode='local_only' passes is_strict_file=True -> no TEE!
+                s_mixed = ControlCenterSettings(
+                    default_engine="tee_or_zdr",
+                    private_files_mode="local_only",
+                    tee_provider="tinfoil",
+                    openweight_zdr_model="gemma4-31b",
+                    image_policy_mode="ask",
+                )
+                observed_endpoints: list[list[str]] = []
+                orig_get_reader = PrivacyMcpHandlers._get_vision_reader
+
+                def _spy_get_reader(self_h, st, *, is_strict_file=False):
+                    rdr = orig_get_reader(self_h, st, is_strict_file=is_strict_file)
+                    observed_endpoints.append([e.name for e in rdr.config.endpoints])
+                    # Return a stub reader so no network call is attempted
+                    stub = mock.MagicMock()
+                    stub.read_image.return_value = ImageReadResult(
+                        display_name="passport_scan.png",
+                        mime_type="image/png",
+                        image_bytes_size=len(_TINY_PNG_BYTES),
+                        status="local_vision",
+                        backend_used="local-vision",
+                        extracted_text="Synthetic receipt total 42 EUR",
+                        masked_text="Synthetic receipt total 42 EUR",
+                    )
+                    return stub
+
+                h_att = PrivacyMcpHandlers(
+                    settings=s_mixed,
+                    comms_attachment_fetcher_fn=lambda aid: (_TINY_PNG_BYTES, "passport_scan.png"),
+                )
+                with mock.patch.object(PrivacyMcpHandlers, "_get_vision_reader", _spy_get_reader):
+                    r_att = h_att.call_tool("read_image", {"attachment_id": "att_passport1"})
+                self.assertEqual(observed_endpoints, [["local-vision"]])
+                self.assertFalse(r_att.is_error)
+
+                # 3. P1-3: STRICT PDF does NOT rasterize pages when local vision & OCR are off and TEE is disallowed for STRICT
+                src_dir = fake_home / "doc_src"
+                src_dir.mkdir()
+                (src_dir / "health_report.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+                s_pdf_mixed = ControlCenterSettings(
+                    default_engine="tee_or_zdr",
+                    private_files_mode="local_only",
+                    tee_provider="tinfoil",
+                    local_vision_url="",
+                    enable_ocr_fallback=False,
+                    image_policy_mode="ask",
+                )
+                h_pdf = PrivacyMcpHandlers(
+                    settings=s_pdf_mixed,
+                    workspaces={"docs": {"source_root": src_dir, "mirror_root": src_dir}},
+                )
+                captured_vision_fns: list[Any] = []
+
+                def _fake_read_doc(raw_bytes, name, **kwargs):
+                    from gateway.core.document_reader import DocumentReadResult
+                    captured_vision_fns.append(kwargs.get("vision_page_reader_fn"))
+                    return DocumentReadResult(format="pdf", text="Synthetic PDF summary", ocr_used=False)
+
+                with (
+                    mock.patch.object(
+                        ControlCenterSettings,
+                        "mirror_exclude_strict",
+                        new_callable=mock.PropertyMock,
+                        return_value=False,
+                    ),
+                    mock.patch.object(privacy_mcp_mod, "read_document_bytes", side_effect=_fake_read_doc),
+                ):
+                    h_pdf.call_tool("read_document", {"workspace": "docs", "path": "health_report.pdf"})
+                self.assertEqual(captured_vision_fns, [None])
+
+                # 4. P2-3: TEE vision emits accurate TEE summary instead of 'Read image locally on-device (0 raw pixels sent)'
+                ws_dir = fake_home / "img_ws"
+                ws_dir.mkdir()
+                (ws_dir / "diagram.png").write_bytes(_TINY_PNG_BYTES)
+
+                tee_events: list[dict[str, Any]] = []
+                tee_tool_events: list[dict[str, Any]] = []
+                stub_tee = mock.MagicMock()
+                stub_tee.read_image.return_value = ImageReadResult(
+                    display_name="diagram.png",
+                    mime_type="image/png",
+                    image_bytes_size=len(_TINY_PNG_BYTES),
+                    status="local_vision",
+                    backend_used="tee-tinfoil",
+                    extracted_text="Architecture diagram by Clara Vance",
+                    masked_text="Architecture diagram by Clara Vance",
+                )
+                h_tee_audit = PrivacyMcpHandlers(
+                    settings=s_tee,
+                    workspaces={"proj": {"source_root": ws_dir, "mirror_root": ws_dir}},
+                    vision_reader=stub_tee,
+                    on_shield_event=tee_events.append,
+                    on_tool_call_event=tee_tool_events.append,
+                )
+                r_tee = h_tee_audit.call_tool("read_image", {"workspace": "proj", "path": "diagram.png"})
+                self.assertFalse(r_tee.is_error)
+                self.assertTrue(tee_tool_events)
+                self.assertEqual(
+                    tee_tool_events[-1]["kept_local_summary"],
+                    "Read image via Private Cloud AI (TEE)",
+                )
+                self.assertTrue(tee_events)
+                self.assertIn("Read image via Private Cloud AI (TEE)", tee_events[-1]["summary"])
+
+                local_tool_events: list[dict[str, Any]] = []
+                stub_local = mock.MagicMock()
+                stub_local.read_image.return_value = ImageReadResult(
+                    display_name="diagram.png",
+                    mime_type="image/png",
+                    image_bytes_size=len(_TINY_PNG_BYTES),
+                    status="local_vision",
+                    backend_used="local-vision",
+                    extracted_text="Architecture diagram with box B",
+                    masked_text="Architecture diagram with box B",
+                )
+                h_local_audit = PrivacyMcpHandlers(
+                    settings=s_tee,
+                    workspaces={"proj": {"source_root": ws_dir, "mirror_root": ws_dir}},
+                    vision_reader=stub_local,
+                    on_tool_call_event=local_tool_events.append,
+                )
+                r_loc = h_local_audit.call_tool("read_image", {"workspace": "proj", "path": "diagram.png"})
+                self.assertFalse(r_loc.is_error)
+                self.assertTrue(local_tool_events)
+                self.assertEqual(
+                    local_tool_events[-1]["kept_local_summary"],
+                    "Read image locally on-device (0 raw pixels sent)",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -956,6 +956,7 @@ class _CallShieldCollector:
         self.hit_count: int | None = None
         self.row_count: int | None = None
         self.model_used: str = ""
+        self.used_tee_vision: bool = False
         self.shield_emitted: bool = False
 
     def record_item(
@@ -2263,6 +2264,8 @@ def _build_tool_call_kept_local_summary(
         return f"Rejected {safe_tool} locally due to invalid parameters or tool error"
 
     if safe_tool == "read_image":
+        if collector.used_tee_vision:
+            return "Read image via Private Cloud AI (TEE)"
         return "Read image locally on-device (0 raw pixels sent)"
     if safe_tool == "read_document":
         return "Read document locally on-device (masked before cloud)"
@@ -6765,11 +6768,28 @@ class PrivacyMcpHandlers:
             )
 
         safe_name = _sanitize_comms_attachment_display_name(raw_display_name)
+        if _is_hard_locked_secret_file(safe_name) or safe_name.lower().startswith("pseudonym_map."):
+            return self._safe_policy_error(
+                "read_image", "connector", "disabled_by_policy",
+                "Comms image attachment matches a hard-locked secret/credential filename and cannot be read via cloud MCP (0 raw pixels sent).",
+                "Keep secret/credential image attachments strictly local-only.",
+                settings=settings, collector=collector,
+                extra={"raw_pixels_sent": 0, "reason_code": "strict_file_blocked"},
+            )
+
+        strict_policy = str(_setting_attr(settings, "strict_file_policy", "") or "").strip().lower()
+        private_files_mode = str(_setting_attr(settings, "private_files_mode", "") or "").strip().lower()
+        att_is_strict = (
+            _is_strict_relpath(safe_name, allowlist=())
+            or classify_note_sensitivity(safe_name, "") == SensitivityLevel.STRICT
+            or private_files_mode == "local_only"
+            or strict_policy in ("block", "block_and_notify", "local_only")
+        )
         sess = self._get_airlock_session(settings)
         eff_policy = parse_image_policy_mode(settings.image_policy_mode)
 
         try:
-            reader = self._get_vision_reader(settings)
+            reader = self._get_vision_reader(settings, is_strict_file=att_is_strict)
             res = reader.read_image(
                 bytes(raw_bytes),
                 display_name=safe_name,
@@ -7155,9 +7175,12 @@ class PrivacyMcpHandlers:
 
         if res.status in ("local_vision", "local_ocr"):
             if res.status == "local_vision":
+                used_tee = str(res.backend_used or "").startswith("tee-")
+                if used_tee:
+                    collector.used_tee_vision = True
                 raw_model_lbl = (
                     (settings.openweight_zdr_model or res.backend_used)
-                    if str(res.backend_used or "").startswith("tee-")
+                    if used_tee
                     else settings.local_vision_model
                 )
                 vision_lbl = _safe_tool_model_label(raw_model_lbl)
@@ -7441,18 +7464,30 @@ class PrivacyMcpHandlers:
         effective_doc_ext = (
             detect_document_extension(norm_inner) if (doc_ext in ARCHIVE_EXTENSIONS and norm_inner) else doc_ext
         )
+        doc_is_strict = (
+            (
+                (not is_allowlisted)
+                and (
+                    override == "sensitive"
+                    or classify_note_sensitivity(real_rel, "") == SensitivityLevel.STRICT
+                    or _is_strict_relpath(real_rel, allowlist=())
+                )
+            )
+            or (
+                norm_inner is not None
+                and (
+                    classify_note_sensitivity(norm_inner, "") == SensitivityLevel.STRICT
+                    or _is_strict_relpath(norm_inner, allowlist=())
+                )
+            )
+        )
         if effective_doc_ext == ".pdf" and raw_img_mode != "off" and (
             self._vision_reader is not None
-            or is_tee_vision_allowed(settings)
+            or is_tee_vision_allowed(settings, is_strict_file=doc_is_strict)
             or settings.local_vision_url
             or settings.enable_ocr_fallback
         ):
             eff_img_policy = parse_image_policy_mode(settings.image_policy_mode)
-            doc_is_strict = (not is_allowlisted) and (
-                override == "sensitive"
-                or classify_note_sensitivity(real_rel, "") == SensitivityLevel.STRICT
-                or _is_strict_relpath(real_rel, allowlist=())
-            )
 
             def _read_pdf_page(page_png: Path, page_num: int) -> str:
                 img_bytes, _mime = load_image_bytes_safe(page_png)

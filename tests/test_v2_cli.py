@@ -5251,11 +5251,13 @@ class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
             self.assertEqual(rc_bad, 2)
             self.assertIn("Refusing security-flag override", err_buf.getvalue())
 
-            # `proposals review` alias parses identically to `proposals show`
+            # `proposals review` alias parses identically to `proposals show`; `config review` stays rejected (P2-2)
             parser = v2_cli.build_v2_parser()
             parsed = parser.parse_args(["proposals", "review", "prop_deadbeef"])
             self.assertEqual(parsed.proposals_action, "review")
             self.assertEqual(parsed.proposal_id, "prop_deadbeef")
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                parser.parse_args(["config", "review"])
 
 
 if __name__ == "__main__":

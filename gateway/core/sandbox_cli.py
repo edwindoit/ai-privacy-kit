@@ -10,25 +10,31 @@ Codex CLI sessions locked strictly to onboarded Masked Mirror roots:
 - Refuses to launch with zero onboarded mirrors or any missing `--project` ID, and NEVER
   mounts raw source folders.
 - Default read-only mount; `--allow-edits` mounts APFS Copy-on-Write clones (`cp -cRp` with
-  safe non-symlink fallback), stages non-empty diffs via `StagedProposalStore` on exit, and
-  securely removes the isolated temp session directory (`O_NOFOLLOW` + `dir_fd`).
+  safe non-symlink fallback) under `sync.lock`, stages only files edited during the session
+  via `StagedProposalStore` on exit, and securely removes the isolated temp session directory
+  (`O_NOFOLLOW` + `dir_fd`).
 - Zero pathname `os.chmod` (`O_NOFOLLOW | O_NONBLOCK` + `os.fchmod` only) and zero `shell=True`.
 """
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import errno
+import hashlib
 import json
 import os
 import re
 import secrets
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,6 +56,8 @@ from .masked_mirror import (
     ProjectPseudonymStore,
     StagedProposal,
     StagedProposalStore,
+    _ensure_dir_nofollow as _mirror_ensure_dir_nofollow,
+    _mirror_sync_lock,
     _safe_rmtree_nofollow,
     create_cow_mirror_clone,
     stage_mirror_diff_as_proposal,
@@ -71,6 +79,8 @@ DEFAULT_SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec"
 DEFAULT_DASHBOARD_HOST = "127.0.0.1"
 DEFAULT_DASHBOARD_PORT = 8787
 MAX_CODEX_AUTH_BYTES = 1024 * 1024  # 1 MiB
+DEFAULT_STALE_SESSION_MAX_AGE_SECONDS = 3600.0
+_SESSION_PID_FILENAME = ".pid"
 
 CLAUDE_EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 CODEX_EFFORT_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh")
@@ -124,6 +134,81 @@ BINARY_TABULAR_EXTENSIONS: tuple[str, ...] = (
 TEXT_TABULAR_EXTENSIONS: tuple[str, ...] = (".csv", ".tsv")
 ALL_TABULAR_EXTENSIONS: tuple[str, ...] = TEXT_TABULAR_EXTENSIONS + BINARY_TABULAR_EXTENSIONS
 
+# Strict allowlists for `-- <extra-args>` (all other flags & subcommands are refused fail-closed).
+CLAUDE_ALLOWED_BOOL_EXTRA_FLAGS: frozenset[str] = frozenset({
+    "--verbose",
+    "--ax-screen-reader",
+})
+CLAUDE_ALLOWED_VALUE_EXTRA_FLAGS: frozenset[str] = frozenset({
+    "-n",
+    "--name",
+})
+CLAUDE_ALLOWED_EXTRA_FLAGS: frozenset[str] = (
+    CLAUDE_ALLOWED_BOOL_EXTRA_FLAGS | CLAUDE_ALLOWED_VALUE_EXTRA_FLAGS
+)
+CLAUDE_SUBCOMMANDS: frozenset[str] = frozenset({
+    "accept-program",
+    "agents",
+    "attach",
+    "auth",
+    "auto-mode",
+    "doctor",
+    "gateway",
+    "help",
+    "import",
+    "install",
+    "kill",
+    "logs",
+    "mcp",
+    "plugin",
+    "plugins",
+    "purge",
+    "respawn",
+    "rm",
+    "setup-token",
+    "stop",
+    "ultrareview",
+    "update",
+    "upgrade",
+})
+
+CODEX_ALLOWED_EXTRA_FLAGS: frozenset[str] = frozenset({
+    "--no-alt-screen",
+})
+CODEX_SUBCOMMANDS: frozenset[str] = frozenset({
+    "agents",
+    "app",
+    "app-server",
+    "apply",
+    "archive",
+    "cloud",
+    "completion",
+    "debug",
+    "delete",
+    "doctor",
+    "e",
+    "exec",
+    "exec-server",
+    "features",
+    "fork",
+    "help",
+    "login",
+    "logout",
+    "mcp",
+    "migrate-nfs-db",
+    "migrate-rollouts",
+    "plugin",
+    "queue",
+    "remote-control",
+    "resume",
+    "review",
+    "sandbox",
+    "unarchive",
+    "update",
+})
+
+# Legacy reference sets preserved for introspection/backwards compatibility;
+# `validate_extra_args` enforces the strict allowlists above.
 CLAUDE_FORBIDDEN_EXTRA_FLAGS: frozenset[str] = frozenset({
     "--settings",
     "--mcp-config",
@@ -157,6 +242,24 @@ CLAUDE_FORBIDDEN_EXTRA_FLAGS: frozenset[str] = frozenset({
     "--desktop",
     "--bg",
     "--background",
+    "-r",
+    "--resume",
+    "-c",
+    "--continue",
+    "-p",
+    "--print",
+    "--fork-session",
+    "--from-pr",
+    "--teleport",
+    "--session-id",
+    "--system-prompt-snapshot",
+    "--debug-file",
+    "--agent",
+    "--agents",
+    "--environment",
+    "--brief",
+    "--tmux",
+    "--permission-prompts",
 })
 
 CODEX_FORBIDDEN_EXTRA_FLAGS: frozenset[str] = frozenset({
@@ -170,7 +273,6 @@ CODEX_FORBIDDEN_EXTRA_FLAGS: frozenset[str] = frozenset({
     "-a",
     "--ask-for-approval",
     "--add-dir",
-    "-c",
     "-C",
     "--cd",
     "--search",
@@ -190,7 +292,6 @@ CODEX_FORBIDDEN_EXTRA_FLAGS: frozenset[str] = frozenset({
     "--strict-config",
     "--no-daemon",
 })
-_CODEX_FORBIDDEN_SHORT_PREFIXES: tuple[str, ...] = ("-c", "-s", "-a", "-C", "-p", "-i")
 
 SCRUBBED_ENV_VARS: frozenset[str] = frozenset({
     "HTTP_PROXY",
@@ -234,7 +335,23 @@ CODEX_DISABLED_FEATURES: tuple[str, ...] = (
     "browser_use",
     "computer_use",
     "apps",
+    "multi_agent",
+    "goals",
+    "plugins",
+    "remote_plugin",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "in_app_browser",
+    "in_app_local_automation",
+    "image_generation",
 )
+
+_SNAPSHOT_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    "_live",
+    ".agents",
+    "__pycache__",
+})
 
 
 class SandboxCliError(CoreGatewayError):
@@ -243,6 +360,14 @@ class SandboxCliError(CoreGatewayError):
 
 class SandboxCliSecurityError(SandboxCliError):
     """Raised on flag injection, symlink violations, or unsafe mirror/auth paths."""
+
+
+class _SandboxSignalTermination(BaseException):
+    """Internal control-flow exception raised by scoped SIGTERM/SIGHUP handlers."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"Terminated by signal {signum}")
+        self.signum = signum
 
 
 @dataclass(frozen=True)
@@ -423,8 +548,20 @@ def validate_cli_effort(cli: str, effort: str | None) -> str | None:
     return cleaned
 
 
+def _validate_session_name_value(value: Any, *, flag_label: str) -> str:
+    if not isinstance(value, str):
+        raise SandboxCliSecurityError(f"Expected string value after {flag_label!r}.")
+    if "\x00" in value or "\r" in value or "\n" in value:
+        raise SandboxCliSecurityError("Control characters in extra_args are not permitted.")
+    if not value.strip() or value.startswith("-") or len(value) > 128:
+        raise SandboxCliSecurityError(
+            f"Invalid value {value!r} for {flag_label!r}; must be a non-empty non-flag name (<=128 chars)."
+        )
+    return value
+
+
 def validate_extra_args(cli: str, extra_args: Sequence[str]) -> tuple[str, ...]:
-    """Validate `-- <extra-args>` and refuse any security-flag override (fail-closed)."""
+    """Validate `-- <extra-args>` against a strict allowlist of safe flags and non-subcommand prompts."""
     if isinstance(extra_args, (str, bytes, bytearray)):
         raise SandboxCliSecurityError("extra_args must be a sequence of strings.")
     raw_list = list(extra_args)
@@ -432,34 +569,69 @@ def validate_extra_args(cli: str, extra_args: Sequence[str]) -> tuple[str, ...]:
         raw_list = raw_list[1:]
 
     cleaned: list[str] = []
-    for item in raw_list:
+    seen_positional = False
+    idx = 0
+    total = len(raw_list)
+
+    while idx < total:
+        item = raw_list[idx]
         if not isinstance(item, str):
             raise SandboxCliSecurityError("All extra_args entries must be strings.")
         if "\x00" in item or "\r" in item or "\n" in item:
             raise SandboxCliSecurityError("Control characters in extra_args are not permitted.")
+
         if cli == "claude":
-            low = item.lower()
-            flag_head = low.split("=", 1)[0]
-            if flag_head in CLAUDE_FORBIDDEN_EXTRA_FLAGS:
+            if item.startswith("-"):
+                if item in CLAUDE_ALLOWED_BOOL_EXTRA_FLAGS:
+                    cleaned.append(item)
+                    idx += 1
+                    continue
+                if item in CLAUDE_ALLOWED_VALUE_EXTRA_FLAGS:
+                    if idx + 1 >= total:
+                        raise SandboxCliSecurityError(
+                            f"Missing required value after {item!r} in `privacy-kit claude` extra args."
+                        )
+                    val = _validate_session_name_value(raw_list[idx + 1], flag_label=item)
+                    cleaned.extend([item, val])
+                    idx += 2
+                    continue
+                if item.startswith("--name="):
+                    val = item.split("=", 1)[1]
+                    _validate_session_name_value(val, flag_label="--name")
+                    cleaned.append(item)
+                    idx += 1
+                    continue
                 raise SandboxCliSecurityError(
-                    f"Refusing security-flag override {item!r} in `privacy-kit claude` extra args."
+                    f"Refusing security-flag override or non-allowlisted flag {item!r} "
+                    "in `privacy-kit claude` extra args."
                 )
-        else:
-            flag_head_raw = item.split("=", 1)[0]
-            flag_head_low = flag_head_raw.lower()
-            if (
-                flag_head_raw in CODEX_FORBIDDEN_EXTRA_FLAGS
-                or flag_head_low in CODEX_FORBIDDEN_EXTRA_FLAGS
-            ):
-                raise SandboxCliSecurityError(
-                    f"Refusing security-flag override {item!r} in `privacy-kit codex` extra args."
-                )
-            if len(flag_head_raw) >= 2 and flag_head_raw.startswith("-") and not flag_head_raw.startswith("--"):
-                if flag_head_raw[:2] in _CODEX_FORBIDDEN_SHORT_PREFIXES:
+            if not seen_positional:
+                if item.strip().lower() in CLAUDE_SUBCOMMANDS:
                     raise SandboxCliSecurityError(
-                        f"Refusing security-flag override {item!r} in `privacy-kit codex` extra args."
+                        f"Refusing Claude subcommand {item!r} in `privacy-kit claude` extra args."
                     )
-        cleaned.append(item)
+                seen_positional = True
+            cleaned.append(item)
+            idx += 1
+        else:
+            if item.startswith("-"):
+                if item in CODEX_ALLOWED_EXTRA_FLAGS:
+                    cleaned.append(item)
+                    idx += 1
+                    continue
+                raise SandboxCliSecurityError(
+                    f"Refusing security-flag override or non-allowlisted flag {item!r} "
+                    "in `privacy-kit codex` extra args."
+                )
+            if not seen_positional:
+                if item.strip().lower() in CODEX_SUBCOMMANDS:
+                    raise SandboxCliSecurityError(
+                        f"Refusing Codex subcommand {item!r} in `privacy-kit codex` extra args."
+                    )
+                seen_positional = True
+            cleaned.append(item)
+            idx += 1
+
     return tuple(cleaned)
 
 
@@ -476,32 +648,11 @@ def is_seatbelt_available(
 
 
 def _ensure_dir_nofollow(path: Path, *, mode: int = 0o700, label: str = "directory") -> None:
-    """Create `path` without following symlinks and set permissions via `os.fchmod` only."""
-    reject_symlinks(path, error_cls=SandboxCliSecurityError, label=label)
-    parts_to_create: list[Path] = []
-    cur = path
-    while not cur.exists():
-        parts_to_create.append(cur)
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    for d in reversed(parts_to_create):
-        try:
-            os.mkdir(d, mode)
-        except FileExistsError:
-            pass
-        fd = open_dir_nofollow(d, error_cls=SandboxCliSecurityError, label=label)
-        try:
-            if hasattr(os, "fchmod"):
-                os.fchmod(fd, mode)
-        finally:
-            os.close(fd)
-    fd = open_dir_nofollow(path, error_cls=SandboxCliSecurityError, label=label)
+    """Reuse `masked_mirror._ensure_dir_nofollow` and map security errors cleanly."""
     try:
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, mode)
-    finally:
-        os.close(fd)
+        _mirror_ensure_dir_nofollow(path, mode=mode, label=label)
+    except MirrorSecurityError as exc:
+        raise SandboxCliSecurityError(str(exc)) from exc
 
 
 def _dedupe_preserve_order(items: Sequence[str]) -> list[str]:
@@ -616,13 +767,21 @@ def _load_selected_mirrors(
 
 def _build_boundary_prompt(
     *,
+    cli: SandboxCliName,
     projects: Sequence[str],
     allow_edits: bool,
     allow_exec: bool,
     prefer_deterministic_tables: bool,
 ) -> str:
-    mode_label = "editable CoW mirror (edits stage for Review & Apply on exit)" if allow_edits else "read-only masked mirror"
-    exec_label = "sandboxed offline commands enabled" if allow_exec else "shell execution disabled"
+    mode_label = (
+        "editable CoW mirror (edits stage for Review & Apply on exit)"
+        if allow_edits
+        else "read-only masked mirror"
+    )
+    if cli == "codex":
+        exec_label = "offline mirror_only Seatbelt shell enabled"
+    else:
+        exec_label = "sandboxed offline commands enabled" if allow_exec else "shell execution disabled"
     table_hint = (
         " Use mcp__privacy_shield__analyze_table for spreadsheets/CSV/SQLite."
         if prefer_deterministic_tables
@@ -672,57 +831,80 @@ def _build_mcp_command(
 
 
 # ---------------------------------------------------------------------------
-# Claude Code Sandbox Config & PreToolUse Mirror Guard Generator
+# Claude Code Tool Policy, Sandbox Config & PreToolUse Mirror Guard Generator
 # ---------------------------------------------------------------------------
 
 
-def render_claude_mirror_guard_script(
+def _claude_tool_policy(
     *,
-    allowed_roots: Sequence[str],
     allow_edits: bool,
     allow_exec: bool,
-    prefer_deterministic_tables: bool,
-) -> str:
-    """Render a standalone stdlib-only `0500` Python PreToolUse hook enforcing mirror boundaries."""
-    resolved_roots = tuple(os.path.realpath(r) for r in allowed_roots)
-    return f"""#!/usr/bin/env python3
-\"\"\"Standalone fail-closed PreToolUse mirror guard for Privacy Shield Claude Code sandbox.\"\"\"
+) -> tuple[list[str], list[str], list[str]]:
+    """Single source of truth for Claude builtin tools, allow list, and base deny list."""
+    builtin_tools: list[str] = ["Read", "Grep", "Glob"]
+    if allow_edits:
+        builtin_tools.extend(["Edit", "Write"])
+    if allow_exec:
+        builtin_tools.append("Bash")
+
+    allow_tools: list[str] = list(builtin_tools)
+    allow_tools.extend(f"mcp__privacy_shield__{name}" for name in PRIVACY_MCP_TOOL_NAMES)
+
+    # Note: omit "MultiEdit" from Claude settings/CLI deny flags (prevents Claude typo warning);
+    # mirror_guard.py enforces a strict tool allowlist that blocks MultiEdit and all unknown tools.
+    deny_tools: list[str] = list(CLAUDE_ALWAYS_DENY_TOOLS)
+    if not allow_edits:
+        deny_tools.extend(["Edit", "Write"])
+    if not allow_exec:
+        deny_tools.append("Bash")
+
+    return builtin_tools, allow_tools, deny_tools
+
+
+_CLAUDE_MIRROR_GUARD_TEMPLATE = r'''#!/usr/bin/env python3
+"""Standalone fail-closed PreToolUse mirror guard for Privacy Shield Claude Code sandbox."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import stat
 import sys
 
-ALLOWED_ROOTS = {resolved_roots!r}
-ALLOW_EDITS = {bool(allow_edits)!r}
-ALLOW_EXEC = {bool(allow_exec)!r}
-PREFER_DETERMINISTIC_TABLES = {bool(prefer_deterministic_tables)!r}
+_POLICY = json.loads(__PRIVACY_SHIELD_POLICY_JSON__)
 
-PROTECTED_SEGMENTS = frozenset({PROTECTED_MIRROR_SEGMENTS!r})
-IMAGE_MEDIA_EXTS = {IMAGE_MEDIA_EXTENSIONS!r}
-DOCUMENT_ARCHIVE_EXTS = {DOCUMENT_ARCHIVE_EXTENSIONS!r}
-BINARY_TABULAR_EXTS = {BINARY_TABULAR_EXTENSIONS!r}
-TEXT_TABULAR_EXTS = {TEXT_TABULAR_EXTENSIONS!r}
-TABULAR_TYPES = frozenset(("csv", "tsv", "xlsx", "xls", "ods", "sqlite", "sqlite3", "db", "parquet"))
+ALLOWED_ROOTS = tuple(_POLICY["allowed_roots"])
+ALLOW_EDITS = bool(_POLICY["allow_edits"])
+ALLOW_EXEC = bool(_POLICY["allow_exec"])
+PREFER_DETERMINISTIC_TABLES = bool(_POLICY["prefer_deterministic_tables"])
 
-ALWAYS_DENIED_TOOLS = frozenset(("WebSearch", "WebFetch", "Agent", "Task", "NotebookEdit"))
-EDIT_TOOLS = frozenset(("Edit", "Write", "MultiEdit"))
-PATH_TOOLS = frozenset(("Read", "Edit", "Write", "MultiEdit", "Grep", "Glob"))
+PROTECTED_SEGMENTS = frozenset(_POLICY["protected_segments"])
+IMAGE_MEDIA_EXTS = frozenset(_POLICY["image_media_exts"])
+DOCUMENT_ARCHIVE_EXTS = frozenset(_POLICY["document_archive_exts"])
+BINARY_TABULAR_EXTS = frozenset(_POLICY["binary_tabular_exts"])
+TEXT_TABULAR_EXTS = frozenset(_POLICY["text_tabular_exts"])
+ALL_TABULAR_EXTS = BINARY_TABULAR_EXTS | TEXT_TABULAR_EXTS
+ALLOWED_MCP_TOOLS = frozenset(_POLICY["allowed_mcp_tools"])
+
+ALLOWED_BUILTIN_TOOLS = frozenset(
+    ["Read", "Grep", "Glob"]
+    + (["Edit", "Write"] if ALLOW_EDITS else [])
+    + (["Bash"] if ALLOW_EXEC else [])
+)
+DIRECT_FILE_TOOLS = frozenset(("Read", "Edit", "Write"))
+PATH_TOOLS = frozenset(("Read", "Edit", "Write", "Grep", "Glob"))
 
 _PROTECTED_GLOB_RE = re.compile(
-    r"(?:^|[/\\\\{{,])(?:\\.git|_live|\\.agents)(?:$|[/\\\\}},*])",
+    r"(?:^|[/\\{,])(?:\.git|_live|\.agents)(?:$|[/\\},*])",
     re.IGNORECASE,
 )
-_TABULAR_GLOB_RE = re.compile(
-    r"(?:\\.|[{{,])(?:csv|tsv|xlsx|xls|ods|sqlite3?|db|parquet)(?:$|[,}}])",
-    re.IGNORECASE,
-)
+_LITERAL_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,12}\Z")
+_MAX_GLOB_BRANCHES = 64
 
 
 def deny(reason: str) -> None:
-    sys.stderr.write(f"Privacy Shield mirror_guard blocked tool call: {{reason}}\\n")
+    sys.stderr.write(f"Privacy Shield mirror_guard blocked tool call: {reason}\n")
     sys.exit(2)
 
 
@@ -736,65 +918,174 @@ def _match_allowed_root(resolved_path: str) -> str | None:
 def _check_path_contained(raw_path: str, cwd: str) -> str:
     if not isinstance(raw_path, str) or not raw_path.strip():
         deny("Missing required path argument.")
-    if "\\x00" in raw_path:
+    if "\x00" in raw_path:
         deny("NUL byte in path is forbidden.")
-    abs_target = raw_path if os.path.isabs(raw_path) else os.path.join(cwd, raw_path)
+    if ".." in raw_path.replace("\\", "/").split("/"):
+        deny("Path traversal '..' is blocked inside masked mirrors.")
+
+    cleaned = raw_path.rstrip("/") or "/"
+    abs_target = cleaned if os.path.isabs(cleaned) else os.path.join(cwd, cleaned)
+    abs_target = abs_target.rstrip("/") or "/"
+
     if os.path.islink(abs_target):
         deny("Symlink path targets are blocked inside masked mirrors.")
+
     real_target = os.path.realpath(abs_target)
     matched_root = _match_allowed_root(real_target)
     if matched_root is None:
         deny("Path resolves outside mounted masked mirror roots.")
-    # Reject any symlink component inside the matched mirror root.
-    rel = os.path.relpath(real_target, matched_root)
-    if rel != ".":
-        parts = rel.split(os.sep)
-        for part in parts:
+
+    # Walk lexical path upward to locate the non-symlink ancestor resolving to matched_root
+    # (tolerates OS prefix aliases such as /var -> /private/var above matched_root while
+    # rejecting symlinks pointing into matched_root or anywhere inside matched_root).
+    norm_abs = os.path.normpath(abs_target)
+    cur = norm_abs
+    rel_parts_rev: list[str] = []
+    found_anchor = False
+    while True:
+        if not os.path.islink(cur) and os.path.realpath(cur) == matched_root:
+            found_anchor = True
+            break
+        parent, leaf = os.path.split(cur)
+        if not leaf or parent == cur:
+            break
+        rel_parts_rev.append(leaf)
+        cur = parent
+
+    if not found_anchor:
+        deny("Symlink indirection into masked mirror is blocked.")
+
+    rel_parts = list(reversed(rel_parts_rev))
+    walk = matched_root
+    missing_seen = False
+    for part in rel_parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            deny("Path traversal '..' is blocked inside masked mirrors.")
+        if part.lower() in PROTECTED_SEGMENTS:
+            deny(f"Access to protected mirror path segment {part!r} is blocked.")
+        walk = os.path.join(walk, part)
+        if not missing_seen:
+            try:
+                st = os.lstat(walk)
+            except FileNotFoundError:
+                missing_seen = True
+            except OSError:
+                deny("Unable to inspect intermediate path component safely.")
+            else:
+                if stat.S_ISLNK(st.st_mode):
+                    deny("Symlink component inside masked mirror is blocked.")
+
+    real_rel = os.path.relpath(real_target, matched_root)
+    if real_rel != ".":
+        for part in real_rel.split(os.sep):
             if part.lower() in PROTECTED_SEGMENTS:
-                deny(f"Access to protected mirror path segment {{part!r}} is blocked.")
+                deny(f"Access to protected mirror path segment {part!r} is blocked.")
     return real_target
 
 
+def _file_ext_lower(path_str: str) -> str:
+    base = os.path.basename(path_str).lower()
+    if "." not in base:
+        return ""
+    return "." + base.rsplit(".", 1)[1]
+
+
 def _is_tabular_file(path_str: str) -> bool:
-    low = os.path.basename(path_str).lower()
-    if low.endswith(BINARY_TABULAR_EXTS):
+    ext = _file_ext_lower(path_str)
+    if ext in BINARY_TABULAR_EXTS:
         return True
-    if PREFER_DETERMINISTIC_TABLES and low.endswith(TEXT_TABULAR_EXTS):
+    if PREFER_DETERMINISTIC_TABLES and ext in TEXT_TABULAR_EXTS:
         return True
     return False
 
 
-def _validate_glob_pattern(pattern: str, *, field_name: str) -> None:
-    if not isinstance(pattern, str) or not pattern:
-        return
-    if "\\x00" in pattern:
-        deny(f"NUL byte in {{field_name}} is forbidden.")
+def _is_blocked_media_or_doc(path_str: str) -> str | None:
+    ext = _file_ext_lower(path_str)
+    if ext in IMAGE_MEDIA_EXTS:
+        return "image/media"
+    if ext in DOCUMENT_ARCHIVE_EXTS:
+        return "document/archive"
+    return None
+
+
+def _expand_braces_bounded(pattern: str, *, field_name: str) -> list[str]:
+    branches: list[str] = [""]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "{":
+            close = pattern.find("}", i + 1)
+            if close == -1:
+                deny(f"Unbalanced braces in {field_name}.")
+            inner = pattern[i + 1 : close]
+            if "{" in inner or not inner:
+                deny(f"Nested or empty braces in {field_name} are blocked.")
+            opts = inner.split(",")
+            if any(not o for o in opts):
+                deny(f"Empty brace alternative in {field_name} is blocked.")
+            next_branches: list[str] = []
+            for prefix in branches:
+                for opt in opts:
+                    next_branches.append(prefix + opt)
+                    if len(next_branches) > _MAX_GLOB_BRANCHES:
+                        deny(f"Excessive brace expansion in {field_name} is blocked.")
+            branches = next_branches
+            i = close + 1
+        elif ch == "}":
+            deny(f"Unbalanced braces in {field_name}.")
+        elif ch == ",":
+            deny(f"Bare comma outside braces in {field_name} is blocked.")
+        else:
+            branches = [b + ch for b in branches]
+            i += 1
+    return branches
+
+
+def _validate_glob_pattern(
+    pattern: str,
+    *,
+    field_name: str,
+    block_media_doc: bool = False,
+) -> None:
+    if not isinstance(pattern, str) or not pattern.strip():
+        deny(f"Empty {field_name} is blocked.")
+    if "\x00" in pattern:
+        deny(f"NUL byte in {field_name} is forbidden.")
     if _PROTECTED_GLOB_RE.search(pattern):
-        deny(f"Protected mirror path (.git/_live/.agents) is blocked in {{field_name}}.")
+        deny(f"Protected mirror path (.git/_live/.agents) is blocked in {field_name}.")
+
     if not PREFER_DETERMINISTIC_TABLES:
+        ext_low = _file_ext_lower(pattern)
+        if ext_low in BINARY_TABULAR_EXTS:
+            deny(f"Binary tabular extension in {field_name} is blocked; use mcp__privacy_shield__analyze_table.")
         return
+
     if any(ch.isspace() for ch in pattern):
-        deny(f"Internal whitespace in {{field_name}} is blocked (tabular bypass guard).")
+        deny(f"Internal whitespace in {field_name} is blocked (tabular bypass guard).")
     if pattern.startswith("!"):
-        deny(f"Leading negation '!' in {{field_name}} is blocked (tabular bypass guard).")
-    if "[:" in pattern or ":]" in pattern:
-        deny(f"POSIX character class '[[:...]]' in {{field_name}} is blocked (tabular bypass guard).")
-    if "[^" in pattern or "[!" in pattern:
-        deny(f"Negated character class in {{field_name}} is blocked (tabular bypass guard).")
-    depth = 0
-    for ch in pattern:
-        if ch == "{{":
-            depth += 1
-        elif ch == "}}":
-            depth -= 1
-            if depth < 0:
-                deny(f"Unbalanced braces in {{field_name}}.")
-        elif ch == "," and depth == 0:
-            deny(f"Bare comma outside braces in {{field_name}} is blocked (tabular bypass guard).")
-    if depth != 0:
-        deny(f"Unbalanced braces in {{field_name}}.")
-    if _TABULAR_GLOB_RE.search(pattern):
-        deny(f"Tabular extension in {{field_name}} is blocked; use mcp__privacy_shield__analyze_table.")
+        deny(f"Leading negation '!' in {field_name} is blocked (tabular bypass guard).")
+    for forbidden_ch in ("?", "[", "]"):
+        if forbidden_ch in pattern:
+            deny(f"Wildcard/character-class {forbidden_ch!r} in {field_name} is blocked (tabular bypass guard).")
+
+    branches = _expand_braces_bounded(pattern, field_name=field_name)
+    for branch in branches:
+        if _PROTECTED_GLOB_RE.search(branch):
+            deny(f"Protected mirror path (.git/_live/.agents) is blocked in {field_name}.")
+        m = _LITERAL_EXT_RE.search(branch)
+        if m is None:
+            deny(
+                f"Pattern {field_name}={pattern!r} must end with a literal non-tabular file extension "
+                "(e.g. '*.md' or '**/*.{md,py}'); extension wildcards are blocked."
+            )
+        ext = m.group(0).lower()
+        if ext in ALL_TABULAR_EXTS:
+            deny(f"Tabular extension {ext!r} in {field_name} is blocked; use mcp__privacy_shield__analyze_table.")
+        if block_media_doc and (ext in IMAGE_MEDIA_EXTS or ext in DOCUMENT_ARCHIVE_EXTS):
+            deny(f"Media/document extension {ext!r} in {field_name} is blocked; use Privacy Shield Safe Tools.")
 
 
 def main() -> None:
@@ -811,23 +1102,20 @@ def main() -> None:
     tool_name = str(payload.get("tool_name") or "").strip()
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
-        tool_input = {{}}
+        tool_input = {}
     cwd = str(payload.get("cwd") or os.getcwd())
 
     if not tool_name:
         deny("Missing tool_name in PreToolUse hook payload.")
 
-    if tool_name.startswith("mcp__privacy_shield__"):
+    if tool_name in ALLOWED_MCP_TOOLS:
         sys.exit(0)
     if tool_name.startswith("mcp__"):
-        deny(f"Non-allowlisted MCP tool {{tool_name!r}} is blocked.")
-    if tool_name in ALWAYS_DENIED_TOOLS:
-        deny(f"Tool {{tool_name!r}} is disabled inside Privacy Shield sandbox.")
-    if tool_name in EDIT_TOOLS and not ALLOW_EDITS:
-        deny(f"Tool {{tool_name!r}} is blocked in read-only sandbox mode (re-run with --allow-edits).")
+        deny(f"Non-allowlisted MCP tool {tool_name!r} is blocked.")
+    if tool_name not in ALLOWED_BUILTIN_TOOLS:
+        deny(f"Tool {tool_name!r} is not allowlisted inside Privacy Shield sandbox.")
+
     if tool_name == "Bash":
-        if not ALLOW_EXEC:
-            deny("Bash is disabled inside Privacy Shield sandbox (re-run with --allow-exec).")
         if tool_input.get("dangerouslyDisableSandbox"):
             deny("dangerouslyDisableSandbox is permanently forbidden.")
         sys.exit(0)
@@ -838,44 +1126,87 @@ def main() -> None:
             or tool_input.get("path")
             or tool_input.get("notebook_path")
         )
-        if tool_name in ("Read", "Edit", "Write", "MultiEdit"):
+        if tool_name in DIRECT_FILE_TOOLS:
             real_target = _check_path_contained(raw_target, cwd)
-        else:
-            effective = raw_target if (isinstance(raw_target, str) and raw_target.strip()) else cwd
-            real_target = _check_path_contained(effective, cwd)
-
-        if tool_name == "Read":
-            low = os.path.basename(real_target).lower()
-            if low.endswith(IMAGE_MEDIA_EXTS):
-                deny("Direct Read on image/media files is blocked; use mcp__privacy_shield__read_image.")
-            if low.endswith(DOCUMENT_ARCHIVE_EXTS):
-                deny("Direct Read on documents/archives is blocked; use mcp__privacy_shield__read_document.")
+            blocked_kind = _is_blocked_media_or_doc(real_target)
+            if blocked_kind == "image/media":
+                deny(f"Direct {tool_name} on image/media files is blocked; use mcp__privacy_shield__read_image.")
+            if blocked_kind == "document/archive":
+                deny(f"Direct {tool_name} on documents/archives is blocked; use mcp__privacy_shield__read_document.")
             if _is_tabular_file(real_target):
-                deny("Direct Read on tabular files is blocked; use mcp__privacy_shield__analyze_table.")
+                deny(f"Direct {tool_name} on tabular files is blocked; use mcp__privacy_shield__analyze_table.")
+            sys.exit(0)
 
-        if tool_name in ("Grep", "Glob"):
-            if _is_tabular_file(real_target):
-                deny("Direct Grep/Glob targeting a tabular file is blocked; use mcp__privacy_shield__analyze_table.")
-            if tool_name == "Grep":
-                raw_glob = tool_input.get("glob")
-                if isinstance(raw_glob, str) and raw_glob:
-                    _validate_glob_pattern(raw_glob, field_name="glob")
-                raw_type = tool_input.get("type")
+        effective = raw_target if (isinstance(raw_target, str) and raw_target.strip()) else cwd
+        real_target = _check_path_contained(effective, cwd)
+        if _is_tabular_file(real_target):
+            deny("Direct Grep/Glob targeting a tabular file is blocked; use mcp__privacy_shield__analyze_table.")
+
+        if tool_name == "Grep":
+            if _is_blocked_media_or_doc(real_target):
+                deny("Direct Grep targeting a media/document file is blocked; use Privacy Shield Safe Tools.")
+            raw_type = tool_input.get("type")
+            raw_glob = tool_input.get("glob")
+            if PREFER_DETERMINISTIC_TABLES:
+                if raw_type is not None and str(raw_type).strip():
+                    deny("Grep 'type' filter is blocked when deterministic tables are enforced; pass an explicit non-tabular 'glob'.")
+                if not isinstance(raw_glob, str) or not raw_glob.strip():
+                    deny("Unfiltered Grep is blocked; pass an explicit non-tabular 'glob' (e.g. '*.md').")
+                _validate_glob_pattern(raw_glob, field_name="glob", block_media_doc=True)
+            else:
+                if isinstance(raw_glob, str) and raw_glob.strip():
+                    _validate_glob_pattern(raw_glob, field_name="glob", block_media_doc=False)
                 if isinstance(raw_type, str) and raw_type.strip():
                     t_low = raw_type.strip().lower()
-                    if PREFER_DETERMINISTIC_TABLES and (t_low in TABULAR_TYPES or any(ch.isspace() for ch in t_low)):
-                        deny("Tabular ripgrep type filter is blocked; use mcp__privacy_shield__analyze_table.")
-            else:
-                raw_pat = tool_input.get("pattern")
-                if isinstance(raw_pat, str) and raw_pat:
-                    _validate_glob_pattern(raw_pat, field_name="pattern")
+                    if (f".{t_low}" in BINARY_TABULAR_EXTS) or any(ch.isspace() for ch in t_low):
+                        deny("Binary tabular ripgrep type filter is blocked; use mcp__privacy_shield__analyze_table.")
+            sys.exit(0)
 
-    sys.exit(0)
+        if tool_name == "Glob":
+            raw_pat = tool_input.get("pattern")
+            if PREFER_DETERMINISTIC_TABLES:
+                if not isinstance(raw_pat, str) or not raw_pat.strip():
+                    deny("Glob requires an explicit non-tabular 'pattern' (e.g. '**/*.{md,py}').")
+                _validate_glob_pattern(raw_pat, field_name="pattern", block_media_doc=False)
+            elif isinstance(raw_pat, str) and raw_pat.strip():
+                _validate_glob_pattern(raw_pat, field_name="pattern", block_media_doc=False)
+            sys.exit(0)
+
+    deny(f"Unhandled tool {tool_name!r} blocked fail-closed.")
 
 
 if __name__ == "__main__":
     main()
-"""
+'''
+
+
+def render_claude_mirror_guard_script(
+    *,
+    allowed_roots: Sequence[str],
+    allow_edits: bool,
+    allow_exec: bool,
+    prefer_deterministic_tables: bool,
+) -> str:
+    """Render a standalone stdlib-only `0500` Python PreToolUse hook enforcing mirror boundaries."""
+    policy_payload = {
+        "allowed_roots": [os.path.realpath(r) for r in allowed_roots],
+        "allow_edits": bool(allow_edits),
+        "allow_exec": bool(allow_exec),
+        "prefer_deterministic_tables": bool(prefer_deterministic_tables),
+        "protected_segments": list(PROTECTED_MIRROR_SEGMENTS),
+        "image_media_exts": list(IMAGE_MEDIA_EXTENSIONS),
+        "document_archive_exts": list(DOCUMENT_ARCHIVE_EXTENSIONS),
+        "binary_tabular_exts": list(BINARY_TABULAR_EXTENSIONS),
+        "text_tabular_exts": list(TEXT_TABULAR_EXTENSIONS),
+        "allowed_mcp_tools": [f"mcp__privacy_shield__{name}" for name in PRIVACY_MCP_TOOL_NAMES],
+    }
+    policy_literal = repr(json.dumps(policy_payload, ensure_ascii=True, separators=(",", ":")))
+    return _CLAUDE_MIRROR_GUARD_TEMPLATE.replace("__PRIVACY_SHIELD_POLICY_JSON__", policy_literal, 1)
+
+
+def _blocked_mirror_extensions(*, prefer_deterministic_tables: bool) -> tuple[str, ...]:
+    tabular = ALL_TABULAR_EXTENSIONS if prefer_deterministic_tables else BINARY_TABULAR_EXTENSIONS
+    return tuple(_dedupe_preserve_order(list(IMAGE_MEDIA_EXTENSIONS) + list(DOCUMENT_ARCHIVE_EXTENSIONS) + list(tabular)))
 
 
 def build_claude_sandbox_artifacts(
@@ -890,6 +1221,7 @@ def build_claude_sandbox_artifacts(
     settings_path: Path | None,
     mcp_command: Sequence[str],
     guard_script_path: Path,
+    session_dir: Path | None = None,
     home_dir: Path | None = None,
     python_executable: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
@@ -898,45 +1230,74 @@ def build_claude_sandbox_artifacts(
     eff_home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
     home_raw = str(eff_home)
     home_real = os.path.realpath(home_raw)
+    eff_session_dir = session_dir if session_dir is not None else guard_script_path.parent
 
     resolved_mirrors = _dedupe_preserve_order(
         [os.path.realpath(m) for m in mounted_mirrors]
     )
 
-    allow_tools: list[str] = ["Read", "Grep", "Glob"]
-    if allow_edits:
-        allow_tools.extend(["Edit", "Write"])
-    if allow_exec:
-        allow_tools.append("Bash")
-    allow_tools.extend(f"mcp__privacy_shield__{name}" for name in PRIVACY_MCP_TOOL_NAMES)
+    _builtin_tools, allow_tools, base_deny_tools = _claude_tool_policy(
+        allow_edits=allow_edits,
+        allow_exec=allow_exec,
+    )
+    deny_tools: list[str] = list(base_deny_tools)
 
-    deny_tools: list[str] = list(CLAUDE_ALWAYS_DENY_TOOLS)
-    if not allow_edits:
-        deny_tools.extend(["Edit", "Write", "MultiEdit"])
-    if not allow_exec:
-        deny_tools.append("Bash")
+    # Path-scoped Read & Grep deny rules (both //abs and relative forms verified against Claude 2.1.358)
+    for seg in PROTECTED_MIRROR_SEGMENTS:
+        deny_tools.append(f"Read({seg}/**)")
+        deny_tools.append(f"Grep({seg}/**)")
+        for m in resolved_mirrors:
+            deny_tools.append(f"Read(/{m}/{seg}/**)")
+            deny_tools.append(f"Grep(/{m}/{seg}/**)")
 
+    tabular_exts = ALL_TABULAR_EXTENSIONS if prefer_deterministic_tables else BINARY_TABULAR_EXTENSIONS
+    for ext in tabular_exts:
+        for ext_var in _dedupe_preserve_order([ext.lower(), ext.upper()]):
+            deny_tools.append(f"Read(*{ext_var})")
+            deny_tools.append(f"Grep(*{ext_var})")
+            deny_tools.append(f"Read(**/*{ext_var})")
+            deny_tools.append(f"Grep(**/*{ext_var})")
+            for m in resolved_mirrors:
+                deny_tools.append(f"Read(/{m}/**/*{ext_var})")
+                deny_tools.append(f"Grep(/{m}/**/*{ext_var})")
+
+    deny_tools = _dedupe_preserve_order(deny_tools)
+
+    # Kernel Seatbelt denyRead (verified: denying /Users, /Volumes, /private/var/folders, /var/folders,
+    # session_dir, protected segments, and blocked extensions keeps Bash stdout redirection working).
     deny_read: list[str] = [
+        "/Users",
         home_raw,
         home_real,
         "/Volumes",
+        "/private/var/folders",
+        "/var/folders",
+        str(eff_session_dir),
+        os.path.realpath(str(eff_session_dir)),
         os.path.realpath(str(mirrors_root / "state")),
         os.path.realpath(str(proposals_dir)),
         os.path.realpath(str(audit_log_path.parent)),
     ]
     if settings_path is not None:
         deny_read.append(os.path.realpath(str(settings_path.parent)))
+
+    blocked_exts = _blocked_mirror_extensions(
+        prefer_deterministic_tables=prefer_deterministic_tables
+    )
     for m in resolved_mirrors:
-        deny_read.append(os.path.join(m, ".git"))
-        deny_read.append(os.path.join(m, ".agents"))
+        for seg in PROTECTED_MIRROR_SEGMENTS:
+            deny_read.append(os.path.join(m, seg))
+        for ext in blocked_exts:
+            for ext_var in _dedupe_preserve_order([ext.lower(), ext.upper()]):
+                deny_read.append(os.path.join(m, f"*{ext_var}"))
+                deny_read.append(os.path.join(m, f"**/*{ext_var}"))
 
     deny_write: list[str] = []
     if not allow_edits:
         deny_write.extend(resolved_mirrors)
     for m in resolved_mirrors:
-        deny_write.append(os.path.join(m, ".git"))
-        deny_write.append(os.path.join(m, "_live"))
-        deny_write.append(os.path.join(m, ".agents"))
+        for seg in PROTECTED_MIRROR_SEGMENTS:
+            deny_write.append(os.path.join(m, seg))
 
     guard_cmd = f"{shlex.quote(py)} {shlex.quote(str(guard_script_path))}"
 
@@ -1010,6 +1371,9 @@ def build_codex_config_toml(
         [os.path.realpath(m) for m in mounted_mirrors]
     )
     mirror_access = "write" if allow_edits else "read"
+    blocked_exts = _blocked_mirror_extensions(
+        prefer_deterministic_tables=prefer_deterministic_tables
+    )
 
     lines: list[str] = [
         'default_permissions = "mirror_only"',
@@ -1028,6 +1392,8 @@ def build_codex_config_toml(
         '":minimal" = "read"',
         '"/opt/homebrew" = "read"',
         '"/usr/local" = "read"',
+        '"/tmp" = "none"',
+        '"/private/tmp" = "none"',
     ])
 
     for mirror_dir in resolved_mirrors:
@@ -1039,13 +1405,10 @@ def build_codex_config_toml(
             '"_live" = "none"',
             '".agents" = "none"',
         ])
-        if prefer_deterministic_tables:
-            for ext in ALL_TABULAR_EXTENSIONS:
-                low_glob = f"**/*{ext.lower()}"
-                up_glob = f"**/*{ext.upper()}"
-                lines.append(f"{_toml_quote(low_glob)} = \"none\"")
-                if up_glob != low_glob:
-                    lines.append(f"{_toml_quote(up_glob)} = \"none\"")
+        for ext in blocked_exts:
+            for ext_var in _dedupe_preserve_order([ext.lower(), ext.upper()]):
+                lines.append(f'{_toml_quote(f"*{ext_var}")} = "none"')
+                lines.append(f'{_toml_quote(f"**/*{ext_var}")} = "none"')
 
     args_toml = ", ".join(_toml_quote(a) for a in mcp_command[1:])
     lines.extend([
@@ -1063,7 +1426,7 @@ def build_codex_config_toml(
 
 
 # ---------------------------------------------------------------------------
-# Plan Construction, Auth Handling & Live Execution
+# Plan Construction, Auth Handling, Session Sweep & Live Execution
 # ---------------------------------------------------------------------------
 
 
@@ -1083,12 +1446,8 @@ def _build_child_env(
     return env
 
 
-def _copy_codex_auth_if_present(
-    *,
-    source_home: Path,
-    dest_codex_home: Path,
-) -> bool:
-    """Atomically copy `~/.codex/auth.json` (`0600`, non-symlink, owner-verified) if present."""
+def _read_codex_auth_bytes(source_home: Path) -> bytes | None:
+    """Safely read `~/.codex/auth.json` (`O_NOFOLLOW`, regular file, owner-verified), or None if absent."""
     src_auth = source_home / ".codex" / "auth.json"
     try:
         raw, st = read_regular_file_stat_nofollow(
@@ -1098,11 +1457,23 @@ def _copy_codex_auth_if_present(
             label="codex auth.json",
         )
     except FileNotFoundError:
-        return False
+        return None
     if hasattr(os, "getuid") and st.st_uid != os.getuid():
         raise SandboxCliSecurityError(
-            "Refusing to copy codex auth.json not owned by current user."
+            "Refusing to read codex auth.json not owned by current user."
         )
+    return raw
+
+
+def _copy_codex_auth_if_present(
+    *,
+    source_home: Path,
+    dest_codex_home: Path,
+) -> bool:
+    """Atomically copy `~/.codex/auth.json` (`0600`, non-symlink, owner-verified) if present."""
+    raw = _read_codex_auth_bytes(source_home)
+    if raw is None:
+        return False
     atomic_write_nofollow(
         dest_codex_home / "auth.json",
         raw,
@@ -1115,17 +1486,141 @@ def _copy_codex_auth_if_present(
 
 
 def _check_codex_auth_present(source_home: Path) -> bool:
-    src_auth = source_home / ".codex" / "auth.json"
     try:
-        reject_symlinks(src_auth, error_cls=SandboxCliSecurityError, label="codex auth.json")
-        st = os.lstat(src_auth)
-    except (FileNotFoundError, SandboxCliSecurityError, OSError):
+        return _read_codex_auth_bytes(source_home) is not None
+    except SandboxCliSecurityError:
         return False
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+
+
+def _is_pid_dead(pid: int) -> bool:
+    if pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
         return False
-    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+    except OSError:
         return False
-    return True
+    return False
+
+
+def sweep_stale_sandbox_sessions(
+    base_dir: Path | str,
+    *,
+    max_age_seconds: float = DEFAULT_STALE_SESSION_MAX_AGE_SECONDS,
+) -> int:
+    """Safely remove orphaned `claude-*`/`codex-*` session dirs (`O_NOFOLLOW`, uid-owned, dead PID or expired)."""
+    base = Path(base_dir).expanduser()
+    reject_symlinks(base, error_cls=SandboxCliSecurityError, label="sandbox cli base dir")
+    if not base.exists():
+        return 0
+
+    base_real = Path(os.path.realpath(str(base)))
+    base_fd = open_dir_nofollow(base_real, error_cls=SandboxCliSecurityError, label="sandbox cli base dir")
+    removed = 0
+    now = time.time()
+    cur_uid = os.getuid() if hasattr(os, "getuid") else None
+    stale_names: list[str] = []
+    try:
+        base_st = os.fstat(base_fd)
+        if cur_uid is not None and base_st.st_uid != cur_uid:
+            return 0
+        for name in sorted(os.listdir(base_fd)):
+            if not (name.startswith("claude-") or name.startswith("codex-")):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=base_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                continue
+            if cur_uid is not None and st.st_uid != cur_uid:
+                continue
+
+            entry_path = base_real / name
+            pid_path = entry_path / _SESSION_PID_FILENAME
+            is_stale = False
+            try:
+                pid_raw, pid_st = read_regular_file_stat_nofollow(
+                    pid_path,
+                    max_bytes=64,
+                    error_cls=SandboxCliSecurityError,
+                    label="session pid file",
+                )
+                if cur_uid is not None and pid_st.st_uid != cur_uid:
+                    continue
+                pid_val = int(pid_raw.decode("ascii", errors="strict").strip())
+                if _is_pid_dead(pid_val):
+                    is_stale = True
+            except FileNotFoundError:
+                if (now - st.st_mtime) >= float(max_age_seconds):
+                    is_stale = True
+            except (ValueError, UnicodeDecodeError, SandboxCliSecurityError, OSError):
+                if (now - st.st_mtime) >= float(max_age_seconds):
+                    is_stale = True
+
+            if is_stale:
+                stale_names.append(name)
+    finally:
+        os.close(base_fd)
+
+    for name in stale_names:
+        try:
+            if _safe_rmtree_nofollow(base_real / name, allowed_parent=base_real):
+                removed += 1
+        except (OSError, MirrorSecurityError):
+            continue
+    return removed
+
+
+def _snapshot_cow_tree(root: Path) -> dict[str, tuple[int, bytes]]:
+    """Capture a symlink-safe `{rel_posix: (mode, sha256)}` snapshot of regular files in a CoW mirror."""
+    snapshot: dict[str, tuple[int, bytes]] = {}
+    root_real = Path(os.path.realpath(str(root)))
+
+    def _walk(cur_dir: Path, rel_prefix: str) -> None:
+        with os.scandir(cur_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            name = entry.name
+            if name in _SNAPSHOT_SKIP_DIRS:
+                continue
+            if entry.is_symlink():
+                continue
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if entry.is_dir(follow_symlinks=False):
+                _walk(Path(entry.path), rel)
+            elif entry.is_file(follow_symlinks=False):
+                if name.endswith((".pyc", ".pyo")):
+                    continue
+                try:
+                    raw, st = read_regular_file_stat_nofollow(
+                        Path(entry.path),
+                        max_bytes=64 * 1024 * 1024,
+                        error_cls=SandboxCliSecurityError,
+                        label=f"cow file {rel}",
+                    )
+                except (FileNotFoundError, SandboxCliSecurityError, OSError):
+                    continue
+                mode = stat.S_IMODE(st.st_mode) & 0o0755
+                snapshot[rel] = (mode, hashlib.sha256(raw).digest())
+
+    _walk(root_real, "")
+    return snapshot
+
+
+def _diff_cow_snapshots(
+    before: Mapping[str, tuple[int, bytes]],
+    after: Mapping[str, tuple[int, bytes]],
+) -> list[str]:
+    changed: list[str] = []
+    all_keys = set(before.keys()) | set(after.keys())
+    for key in sorted(all_keys):
+        if before.get(key) != after.get(key):
+            changed.append(key)
+    return changed
 
 
 def _build_claude_argv(
@@ -1141,17 +1636,10 @@ def _build_claude_argv(
     effort: str | None,
     extra_args: Sequence[str],
 ) -> tuple[str, ...]:
-    builtin_tools: list[str] = ["Read", "Grep", "Glob"]
-    if allow_edits:
-        builtin_tools.extend(["Edit", "Write"])
-    if allow_exec:
-        builtin_tools.append("Bash")
-
-    disallowed: list[str] = list(CLAUDE_ALWAYS_DENY_TOOLS)
-    if not allow_edits:
-        disallowed.extend(["Edit", "Write", "MultiEdit"])
-    if not allow_exec:
-        disallowed.append("Bash")
+    builtin_tools, _allow_tools, disallowed = _claude_tool_policy(
+        allow_edits=allow_edits,
+        allow_exec=allow_exec,
+    )
 
     argv: list[str] = [
         cli_binary,
@@ -1185,10 +1673,12 @@ def _build_codex_argv(
     *,
     cli_binary: str,
     primary_mirror: str,
-    allow_exec: bool,
     model: str | None,
     extra_args: Sequence[str],
 ) -> tuple[str, ...]:
+    # Keep `shell_tool` enabled inside Codex's kernel `mirror_only` Seatbelt sandbox:
+    # Codex has no separate Read/Grep/Glob/Edit tools, so disabling `shell_tool` would
+    # leave the session unable to read or edit mirror files.
     argv: list[str] = [
         cli_binary,
         "--strict-config",
@@ -1198,8 +1688,6 @@ def _build_codex_argv(
     ]
     for feat in CODEX_DISABLED_FEATURES:
         argv.extend(["--disable", feat])
-    if not allow_exec:
-        argv.extend(["--disable", "shell_tool"])
     if model:
         argv.extend(["-m", model])
     argv.extend(extra_args)
@@ -1262,6 +1750,7 @@ def _build_plan_for_mounts(
     primary_mirror = resolved_mounts[0]
 
     boundary_prompt = _build_boundary_prompt(
+        cli=config.cli,
         projects=project_ids,
         allow_edits=config.allow_edits,
         allow_exec=config.allow_exec,
@@ -1292,6 +1781,7 @@ def _build_plan_for_mounts(
             settings_path=config.settings_path,
             mcp_command=mcp_cmd,
             guard_script_path=guard_file,
+            session_dir=session_dir,
             home_dir=home_dir,
             python_executable=python_executable,
         )
@@ -1338,7 +1828,6 @@ def _build_plan_for_mounts(
     argv = _build_codex_argv(
         cli_binary=cli_binary,
         primary_mirror=primary_mirror,
-        allow_exec=config.allow_exec,
         model=config.model,
         extra_args=config.extra_args,
     )
@@ -1405,27 +1894,31 @@ def build_sandbox_cli_plan(
 def _stage_cow_edits(
     entries: Sequence[MirrorProjectEntry],
     cow_paths: Mapping[str, Path],
+    pre_snapshots: Mapping[str, Mapping[str, tuple[int, bytes]]],
     *,
     proposals_dir: Path,
     keystore: MirrorKeyStore | None = None,
 ) -> StagedProposal | None:
-    cow_configs: dict[str, ProjectMirrorConfig] = {}
-    encrypted_state_dir: Path | None = None
+    session_edited_files: dict[str, list[str]] = {}
     for entry in entries:
         cow_root = cow_paths[entry.project_id]
+        post_snap = _snapshot_cow_tree(cow_root)
+        edited = _diff_cow_snapshots(pre_snapshots.get(entry.project_id, {}), post_snap)
+        if edited:
+            session_edited_files[entry.project_id] = edited
+
+    if not session_edited_files:
+        return None
+
+    sorted_entries = sorted(entries, key=lambda e: e.project_id)
+    cow_configs: dict[str, ProjectMirrorConfig] = {}
+    encrypted_state_dir: Path | None = None
+    for entry in sorted_entries:
+        if entry.project_id not in session_edited_files:
+            continue
+        cow_root = cow_paths[entry.project_id]
         base_cfg = entry.to_config()
-        cow_configs[entry.project_id] = ProjectMirrorConfig(
-            project_id=base_cfg.project_id,
-            source_root=base_cfg.source_root,
-            mirror_root=cow_root,
-            state_dir=base_cfg.state_dir,
-            profile=base_cfg.profile,
-            mode=base_cfg.mode,
-            exclude_strict=base_cfg.exclude_strict,
-            custom_strip_terms=base_cfg.custom_strip_terms,
-            inherit_workspace_rules=base_cfg.inherit_workspace_rules,
-            seed_entities=base_cfg.seed_entities,
-        )
+        cow_configs[entry.project_id] = dataclasses.replace(base_cfg, mirror_root=cow_root)
         if encrypted_state_dir is None:
             enc_file = base_cfg.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
             try:
@@ -1440,7 +1933,90 @@ def _stage_cow_edits(
         eff_keystore = resolve_default_keystore(state_dir=encrypted_state_dir)
 
     store = StagedProposalStore(proposals_dir)
-    return stage_mirror_diff_as_proposal(cow_configs, store=store, keystore=eff_keystore)
+    with contextlib.ExitStack() as lock_stack:
+        for entry in sorted_entries:
+            if entry.project_id in cow_configs:
+                lock_stack.enter_context(_mirror_sync_lock(Path(entry.state_dir)))
+        return stage_mirror_diff_as_proposal(
+            cow_configs,
+            store=store,
+            session_edited_files=session_edited_files,
+            keystore=eff_keystore,
+        )
+
+
+def _run_child_with_signal_cleanup(
+    argv: Sequence[str],
+    *,
+    cwd: str,
+    env: Mapping[str, str],
+    runner: Callable[..., Any] | None = None,
+) -> int:
+    """Execute child CLI while trapping SIGTERM/SIGHUP cleanly so caller `finally` always cleans up."""
+    active_proc: list[subprocess.Popen[Any] | None] = [None]
+    prev_handlers: dict[int, Any] = {}
+    can_install_signals = threading.current_thread() is threading.main_thread()
+
+    def _handle_term(signum: int, _frame: Any) -> None:
+        proc = active_proc[0]
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        raise _SandboxSignalTermination(signum)
+
+    if can_install_signals:
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            sig_num = getattr(signal, sig_name, None)
+            if sig_num is None:
+                continue
+            try:
+                prev_handlers[sig_num] = signal.getsignal(sig_num)
+                signal.signal(sig_num, _handle_term)
+            except (OSError, ValueError):
+                continue
+
+    try:
+        if runner is not None:
+            proc_res = runner(
+                list(argv),
+                cwd=cwd,
+                env=dict(env),
+                check=False,
+                shell=False,
+            )
+            return int(getattr(proc_res, "returncode", 0))
+
+        proc = subprocess.Popen(
+            list(argv),
+            cwd=cwd,
+            env=dict(env),
+            shell=False,
+        )
+        active_proc[0] = proc
+        return int(proc.wait())
+    except _SandboxSignalTermination as exc:
+        proc = active_proc[0]
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except OSError:
+                    pass
+            except OSError:
+                pass
+        return 128 + int(exc.signum)
+    finally:
+        for sig_num, old_handler in prev_handlers.items():
+            try:
+                signal.signal(sig_num, old_handler)
+            except (OSError, ValueError):
+                pass
 
 
 def launch_sandbox_cli(
@@ -1473,7 +2049,6 @@ def launch_sandbox_cli(
     eff_which = which_fn or shutil.which
     eff_py = python_executable or sys.executable
     eff_env = os.environ if env is None else env
-    eff_runner = runner or subprocess.run
 
     seatbelt_ok, settings, entries = _validate_policy_and_load_inputs(
         config,
@@ -1493,8 +2068,18 @@ def launch_sandbox_cli(
 
     _ensure_dir_nofollow(base_dir, mode=0o700, label="sandbox cli base dir")
     base_real = Path(os.path.realpath(str(base_dir)))
+    sweep_stale_sandbox_sessions(base_real)
+
     session_dir = base_real / f"{config.cli}-{secrets.token_hex(8)}"
     _ensure_dir_nofollow(session_dir, mode=0o700, label="sandbox cli session dir")
+    atomic_write_nofollow(
+        session_dir / _SESSION_PID_FILENAME,
+        f"{os.getpid()}\n".encode("ascii"),
+        file_mode=0o600,
+        dir_mode=0o700,
+        error_cls=SandboxCliSecurityError,
+        label="session pid file",
+    )
 
     staged: StagedProposal | None = None
     returncode = 1
@@ -1503,19 +2088,22 @@ def launch_sandbox_cli(
     try:
         with contextlib.ExitStack() as stack:
             cow_paths: dict[str, Path] = {}
+            pre_snapshots: dict[str, dict[str, tuple[int, bytes]]] = {}
             mounted_mirrors: list[str] = []
 
             if config.allow_edits:
                 cow_base = session_dir / "cow"
                 _ensure_dir_nofollow(cow_base, mode=0o700, label="cow base dir")
                 for entry in entries:
-                    cow_clone = stack.enter_context(
-                        create_cow_mirror_clone(
-                            entry.mirror_root,
-                            clone_base_dir=cow_base,
-                            prefix=f"{entry.project_id}-",
+                    with _mirror_sync_lock(Path(entry.state_dir)):
+                        cow_clone = stack.enter_context(
+                            create_cow_mirror_clone(
+                                entry.mirror_root,
+                                clone_base_dir=cow_base,
+                                prefix=f"{entry.project_id}-",
+                            )
                         )
-                    )
+                        pre_snapshots[entry.project_id] = _snapshot_cow_tree(cow_clone)
                     cow_paths[entry.project_id] = cow_clone
                     mounted_mirrors.append(str(cow_clone))
             else:
@@ -1587,19 +2175,18 @@ def launch_sandbox_cli(
                     isolated_home=isolated_home,
                 )
 
-            proc = eff_runner(
-                list(plan.argv),
+            returncode = _run_child_with_signal_cleanup(
+                plan.argv,
                 cwd=plan.cwd,
                 env=child_env,
-                check=False,
-                shell=False,
+                runner=runner,
             )
-            returncode = int(getattr(proc, "returncode", 0))
 
             if config.allow_edits and cow_paths:
                 staged = _stage_cow_edits(
                     entries,
                     cow_paths,
+                    pre_snapshots,
                     proposals_dir=config.proposals_dir,
                     keystore=keystore,
                 )
@@ -1631,12 +2218,17 @@ def format_sandbox_cli_summary(result: SandboxCliRunResult) -> str:
     """Format a concise plain-text summary for dry-run preview or post-session staged edits."""
     plan = result.plan
     if result.dry_run:
+        exec_summary = (
+            "offline mirror_only Seatbelt shell"
+            if plan.cli == "codex"
+            else ("enabled (offline)" if plan.allow_exec else "disabled")
+        )
         lines = [
             f"Privacy Shield Full-Seatbelt Sandbox Dry-Run ({plan.cli})",
             f"  Seatbelt:  {'available' if plan.seatbelt_available else 'unavailable (non-macOS — live launch will fail closed)'}",
             f"  CLI:       {plan.cli_binary} ({'found' if plan.cli_available else 'not found on PATH'})",
             f"  Mode:      {'editable CoW -> Review & Apply' if plan.allow_edits else 'read-only masked mirror'}"
-            f" | exec={'enabled (offline)' if plan.allow_exec else 'disabled'}",
+            f" | exec={exec_summary}",
             f"  Projects:  {', '.join(plan.projects)}",
             f"  CWD:       {plan.cwd}",
             f"  Command:   {' '.join(shlex.quote(a) for a in plan.argv)}",
@@ -1657,15 +2249,22 @@ def format_sandbox_cli_summary(result: SandboxCliRunResult) -> str:
 __all__ = [
     "ALL_TABULAR_EXTENSIONS",
     "BINARY_TABULAR_EXTENSIONS",
+    "CLAUDE_ALLOWED_BOOL_EXTRA_FLAGS",
+    "CLAUDE_ALLOWED_EXTRA_FLAGS",
+    "CLAUDE_ALLOWED_VALUE_EXTRA_FLAGS",
     "CLAUDE_ALWAYS_DENY_TOOLS",
     "CLAUDE_EFFORT_LEVELS",
     "CLAUDE_FORBIDDEN_EXTRA_FLAGS",
+    "CLAUDE_SUBCOMMANDS",
+    "CODEX_ALLOWED_EXTRA_FLAGS",
     "CODEX_DISABLED_FEATURES",
     "CODEX_EFFORT_LEVELS",
     "CODEX_FORBIDDEN_EXTRA_FLAGS",
+    "CODEX_SUBCOMMANDS",
     "DEFAULT_DASHBOARD_HOST",
     "DEFAULT_DASHBOARD_PORT",
     "DEFAULT_SANDBOX_EXEC_PATH",
+    "DEFAULT_STALE_SESSION_MAX_AGE_SECONDS",
     "DOCUMENT_ARCHIVE_EXTENSIONS",
     "IMAGE_MEDIA_EXTENSIONS",
     "PROTECTED_MIRROR_SEGMENTS",
@@ -1686,6 +2285,7 @@ __all__ = [
     "is_seatbelt_available",
     "launch_sandbox_cli",
     "render_claude_mirror_guard_script",
+    "sweep_stale_sandbox_sessions",
     "validate_cli_effort",
     "validate_cli_model",
     "validate_extra_args",

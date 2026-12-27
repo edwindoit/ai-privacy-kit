@@ -4477,6 +4477,16 @@ def _release_mirror_sync_lock(lock_fd: int | None) -> None:
             pass
 
 
+@contextlib.contextmanager
+def _mirror_sync_lock(state_dir: Path) -> Iterator[None]:
+    """Context manager holding the exclusive `state_dir/sync.lock` advisory `flock`."""
+    lock_fd = _acquire_mirror_sync_lock(state_dir)
+    try:
+        yield
+    finally:
+        _release_mirror_sync_lock(lock_fd)
+
+
 def _probe_mirror_sync_lock_held(state_dir: Path) -> bool | None:
     """Return True if `sync.lock` is held, False if present and unlocked, None if absent/unsupported."""
     if fcntl is None:

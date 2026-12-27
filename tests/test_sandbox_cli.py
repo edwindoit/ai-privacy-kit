@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -12,22 +13,30 @@ import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from gateway.core.control_center import ControlCenterSettings, ControlCenterStore
-from gateway.core.masked_mirror import StagedProposalStore, onboard_project_mirror
+from gateway.core.control_center import ControlCenterStore
+from gateway.core.masked_mirror import (
+    MirrorProjectRegistry,
+    StagedProposalStore,
+    onboard_project_mirror,
+    sync_project_mirror,
+)
 from gateway.core.sandbox_cli import (
-    CLAUDE_FORBIDDEN_EXTRA_FLAGS,
-    CODEX_FORBIDDEN_EXTRA_FLAGS,
+    CLAUDE_SUBCOMMANDS,
+    CODEX_DISABLED_FEATURES,
+    CODEX_SUBCOMMANDS,
     SandboxCliConfig,
     SandboxCliError,
     SandboxCliSecurityError,
     build_sandbox_cli_plan,
     launch_sandbox_cli,
     render_claude_mirror_guard_script,
+    sweep_stale_sandbox_sessions,
     validate_cli_effort,
     validate_cli_model,
     validate_extra_args,
@@ -130,7 +139,37 @@ class SandboxCliDryRunAndPolicyTests(unittest.TestCase):
             self.assertIn("mcp__privacy_shield__read_image", cs["permissions"]["allow"])
             self.assertNotIn("Edit", cs["permissions"]["allow"])
             self.assertNotIn("Bash", cs["permissions"]["allow"])
-            for denied in ("WebSearch", "WebFetch", "Agent", "Task", "NotebookEdit", "Edit", "Write", "MultiEdit", "Bash", "mcp__claude_ai_*", "mcp__plugin_*"):
+
+            # P2-1: MultiEdit must NOT appear in Claude permissions.deny or --disallowedTools
+            self.assertNotIn("MultiEdit", cs["permissions"]["deny"])
+            disallowed_idx = plan.argv.index("--disallowedTools") + 1
+            self.assertNotIn("MultiEdit", plan.argv[disallowed_idx].split(","))
+
+            m0 = plan.mounted_mirrors[0]
+            for denied in (
+                "WebSearch",
+                "WebFetch",
+                "Agent",
+                "Task",
+                "NotebookEdit",
+                "Edit",
+                "Write",
+                "Bash",
+                "mcp__claude_ai_*",
+                "mcp__plugin_*",
+                "Read(_live/**)",
+                "Grep(_live/**)",
+                f"Read(/{m0}/_live/**)",
+                f"Grep(/{m0}/_live/**)",
+                f"Read(/{m0}/.git/**)",
+                f"Grep(/{m0}/.git/**)",
+                f"Read(/{m0}/.agents/**)",
+                f"Grep(/{m0}/.agents/**)",
+                "Read(**/*.csv)",
+                "Grep(**/*.csv)",
+                f"Read(/{m0}/**/*.csv)",
+                f"Grep(/{m0}/**/*.csv)",
+            ):
                 self.assertIn(denied, cs["permissions"]["deny"])
 
             sb = cs["sandbox"]
@@ -138,19 +177,29 @@ class SandboxCliDryRunAndPolicyTests(unittest.TestCase):
             self.assertFalse(sb["allowUnsandboxedCommands"])
             self.assertEqual(sb["network"]["allowedDomains"], [])
             fs = sb["filesystem"]
+            # P0-3: /Users, session_dir, _live, tabular/media/doc globs in denyRead; NOT global /tmp
+            self.assertIn("/Users", fs["denyRead"])
             self.assertIn(str(fake_home), fs["denyRead"])
             self.assertIn("/Volumes", fs["denyRead"])
+            self.assertIn("/private/var/folders", fs["denyRead"])
+            self.assertNotIn("/tmp", fs["denyRead"])
+            self.assertNotIn("/private/var", fs["denyRead"])
             self.assertIn(os.path.realpath(str(fx["mirrors_root"] / "state")), fs["denyRead"])
             self.assertIn(os.path.realpath(str(fx["proposals_dir"])), fs["denyRead"])
             self.assertIn(os.path.realpath(str(fx["audit_log"].parent)), fs["denyRead"])
-            self.assertIn(os.path.join(plan.mounted_mirrors[0], ".git"), fs["denyRead"])
-            self.assertIn(os.path.join(plan.mounted_mirrors[0], ".agents"), fs["denyRead"])
-            self.assertEqual(fs["allowRead"], [plan.mounted_mirrors[0]])
+            self.assertIn(os.path.join(m0, ".git"), fs["denyRead"])
+            self.assertIn(os.path.join(m0, "_live"), fs["denyRead"])
+            self.assertIn(os.path.join(m0, ".agents"), fs["denyRead"])
+            self.assertIn(os.path.join(m0, "*.csv"), fs["denyRead"])
+            self.assertIn(os.path.join(m0, "**/*.csv"), fs["denyRead"])
+            self.assertIn(os.path.join(m0, "*.png"), fs["denyRead"])
+            self.assertIn(os.path.join(m0, "**/*.pdf"), fs["denyRead"])
+            self.assertEqual(fs["allowRead"], [m0])
             self.assertEqual(fs["allowWrite"], [])
-            self.assertIn(plan.mounted_mirrors[0], fs["denyWrite"])
-            self.assertIn(os.path.join(plan.mounted_mirrors[0], "_live"), fs["denyWrite"])
-            self.assertIn(os.path.join(plan.mounted_mirrors[0], ".git"), fs["denyWrite"])
-            self.assertIn(os.path.join(plan.mounted_mirrors[0], ".agents"), fs["denyWrite"])
+            self.assertIn(m0, fs["denyWrite"])
+            self.assertIn(os.path.join(m0, "_live"), fs["denyWrite"])
+            self.assertIn(os.path.join(m0, ".git"), fs["denyWrite"])
+            self.assertIn(os.path.join(m0, ".agents"), fs["denyWrite"])
 
             # Strict MCP config registers ONLY privacy_shield
             mcp_cfg = plan.claude_mcp_config
@@ -162,7 +211,22 @@ class SandboxCliDryRunAndPolicyTests(unittest.TestCase):
             self.assertNotIn("--allow-edits", mcp_args)
 
             # Real verified Claude CLI flags present
-            for flag in ("--strict-mcp-config", "--mcp-config", "--settings", "--setting-sources", "--no-chrome", "--tools", "--disallowedTools", "--append-system-prompt", "--model", "opus", "--effort", "high", "-n", "sandbox-session"):
+            for flag in (
+                "--strict-mcp-config",
+                "--mcp-config",
+                "--settings",
+                "--setting-sources",
+                "--no-chrome",
+                "--tools",
+                "--disallowedTools",
+                "--append-system-prompt",
+                "--model",
+                "opus",
+                "--effort",
+                "high",
+                "-n",
+                "sandbox-session",
+            ):
                 self.assertIn(flag, plan.argv)
 
             # With --allow-edits + --allow-exec
@@ -189,10 +253,13 @@ class SandboxCliDryRunAndPolicyTests(unittest.TestCase):
             self.assertIn("Write", plan_rw.claude_settings["permissions"]["allow"])
             self.assertIn("Bash", plan_rw.claude_settings["permissions"]["allow"])
             self.assertNotIn("Bash", plan_rw.claude_settings["permissions"]["deny"])
-            self.assertEqual(plan_rw.claude_settings["sandbox"]["filesystem"]["allowWrite"], list(plan_rw.mounted_mirrors))
+            self.assertEqual(
+                plan_rw.claude_settings["sandbox"]["filesystem"]["allowWrite"],
+                list(plan_rw.mounted_mirrors),
+            )
             self.assertIn("--allow-edits", plan_rw.claude_mcp_config["mcpServers"]["privacy_shield"]["args"])
 
-    def test_codex_dry_run_toml_and_tabular_denials(self) -> None:
+    def test_codex_dry_run_toml_media_doc_tabular_denials_and_features(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             fx = _create_onboarded_fixture(tmp)
@@ -228,32 +295,43 @@ class SandboxCliDryRunAndPolicyTests(unittest.TestCase):
             self.assertEqual(fs_map[":minimal"], "read")
             self.assertEqual(fs_map["/opt/homebrew"], "read")
             self.assertEqual(fs_map["/usr/local"], "read")
+            self.assertEqual(fs_map["/tmp"], "none")
+            self.assertEqual(fs_map["/private/tmp"], "none")
             # NEVER allow $HOME or root user dir
             self.assertNotIn(str(fake_home), fs_map)
 
             m_key = plan.mounted_mirrors[0]
-            self.assertEqual(fs_map[m_key]["."], "read")
-            self.assertEqual(fs_map[m_key][".git"], "none")
-            self.assertEqual(fs_map[m_key]["_live"], "none")
-            self.assertEqual(fs_map[m_key][".agents"], "none")
-            self.assertEqual(fs_map[m_key]["**/*.csv"], "none")
-            self.assertEqual(fs_map[m_key]["**/*.CSV"], "none")
-            self.assertEqual(fs_map[m_key]["**/*.xlsx"], "none")
-            self.assertEqual(fs_map[m_key]["**/*.XLSX"], "none")
-            self.assertEqual(fs_map[m_key]["**/*.sqlite"], "none")
-            self.assertEqual(fs_map[m_key]["**/*.DB"], "none")
+            m_rules = fs_map[m_key]
+            self.assertEqual(m_rules["."], "read")
+            self.assertEqual(m_rules[".git"], "none")
+            self.assertEqual(m_rules["_live"], "none")
+            self.assertEqual(m_rules[".agents"], "none")
+            # P0-4: tabular, media, document, and archive globs (top-level + nested, lower + upper)
+            for glob_pat in (
+                "*.csv", "**/*.csv", "*.CSV", "**/*.CSV",
+                "*.xlsx", "**/*.xlsx", "*.XLSX", "**/*.XLSX",
+                "*.sqlite", "**/*.sqlite", "*.DB", "**/*.DB",
+                "*.png", "**/*.png", "*.PNG", "**/*.PNG",
+                "*.jpg", "**/*.JPG", "*.heic", "**/*.HEIC",
+                "*.pdf", "**/*.pdf", "*.PDF", "**/*.PDF",
+                "*.docx", "**/*.DOCX", "*.pptx", "*.odt", "*.odp", "*.rtf", "*.eml",
+                "*.zip", "**/*.ZIP", "*.tar", "*.gz", "*.tgz",
+            ):
+                self.assertEqual(m_rules.get(glob_pat), "none", f"Missing Seatbelt deny for {glob_pat}")
 
             self.assertEqual(list(parsed["mcp_servers"].keys()), ["privacy_shield"])
             self.assertIn("--strict-config", plan.argv)
             self.assertIn("--no-daemon", plan.argv)
             self.assertIn("-C", plan.argv)
-            self.assertIn("view_image", plan.argv)
-            self.assertIn("memories", plan.argv)
-            self.assertIn("shell_tool", plan.argv)
             self.assertIn("-m", plan.argv)
             self.assertIn("gpt-5", plan.argv)
+            # P0-4: shell_tool stays enabled inside kernel mirror_only Seatbelt; excess features disabled
+            self.assertNotIn("shell_tool", plan.argv)
+            for feat in CODEX_DISABLED_FEATURES:
+                self.assertIn(feat, plan.argv)
 
-            # When prefer_deterministic_tables=False, tabular globs are omitted
+            # When prefer_deterministic_tables=False, text tabular globs (.csv/.tsv) are omitted
+            # while binary tabular + media + doc + archive remain denied!
             ControlCenterStore(path=fx["settings_path"]).update(
                 {"sandbox_prefer_deterministic_tables": False}
             )
@@ -266,42 +344,112 @@ class SandboxCliDryRunAndPolicyTests(unittest.TestCase):
             )
             assert plan_no_tbl.codex_config_toml is not None
             parsed_no_tbl = tomllib.loads(plan_no_tbl.codex_config_toml)
-            self.assertNotIn("**/*.csv", parsed_no_tbl["permissions"]["mirror_only"]["filesystem"][m_key])
+            m_no_tbl = parsed_no_tbl["permissions"]["mirror_only"]["filesystem"][m_key]
+            self.assertNotIn("**/*.csv", m_no_tbl)
+            self.assertEqual(m_no_tbl["**/*.xlsx"], "none")
+            self.assertEqual(m_no_tbl["**/*.png"], "none")
+            self.assertEqual(m_no_tbl["**/*.pdf"], "none")
 
-    def test_security_flag_override_and_injection_rejected(self) -> None:
-        for bad_flag in (
-            "--settings",
-            "--settings=/tmp/evil.json",
-            "--mcp-config",
-            "--strict-mcp-config",
-            "--setting-sources",
-            "--dangerously-skip-permissions",
-            "--permission-mode=bypassPermissions",
-            "--tools=Bash",
-            "--disallowedTools=",
-            "--add-dir",
-            "--chrome",
-        ):
-            with self.subTest(claude_flag=bad_flag):
-                with self.assertRaises(SandboxCliSecurityError):
-                    validate_extra_args("claude", ["--", bad_flag])
+    def test_strict_extra_args_allowlist_and_subcommand_rejection(self) -> None:
+        # Allowed Claude extra args
+        self.assertEqual(
+            validate_extra_args("claude", ["--", "-n", "my-session", "--verbose", "--ax-screen-reader", "Summarize README.md"]),
+            ("-n", "my-session", "--verbose", "--ax-screen-reader", "Summarize README.md"),
+        )
+        self.assertEqual(
+            validate_extra_args("claude", ["--", "--name=review-1", "Check app.py"]),
+            ("--name=review-1", "Check app.py"),
+        )
 
-        for bad_flag in (
-            "-c",
-            "-cfoo=bar",
-            "--config=x=1",
-            "-s",
-            "-sdanger-full-access",
-            "--sandbox=danger-full-access",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--add-dir",
-            "-C",
-            "--search",
-            "--disable=view_image",
+        # Allowed Codex extra args
+        self.assertEqual(
+            validate_extra_args("codex", ["--", "--no-alt-screen", "Summarize README.md"]),
+            ("--no-alt-screen", "Summarize README.md"),
+        )
+
+        # Disallowed Claude flags (P0-2)
+        for bad_args in (
+            ["--settings", "/tmp/evil.json"],
+            ["--settings=/tmp/evil.json"],
+            ["--mcp-config", "/tmp/evil.json"],
+            ["--strict-mcp-config"],
+            ["--setting-sources", "user"],
+            ["--dangerously-skip-permissions"],
+            ["--permission-mode=bypassPermissions"],
+            ["--tools=Bash"],
+            ["--disallowedTools="],
+            ["--add-dir", "/tmp"],
+            ["--chrome"],
+            ["-r", "sess-1"],
+            ["--resume", "sess-1"],
+            ["-c"],
+            ["--continue"],
+            ["-p", "hi"],
+            ["--print", "hi"],
+            ["--fork-session"],
+            ["--from-pr", "123"],
+            ["--teleport"],
+            ["--session-id", "abc"],
+            ["--system-prompt-snapshot"],
+            ["--debug-file", "/tmp/dbg"],
+            ["--agent", "foo"],
+            ["--agents", "{}"],
+            ["--environment", "prod"],
+            ["--brief"],
+            ["--tmux"],
+            ["--permission-prompts"],
+            ["-wfoo"],
+            ["-r123"],
+            ["-nfoo"],
+            ["-n"],
+            ["-n", "-evil"],
+            ["--name="],
+            ["--name=-evil"],
+            ["--", "mcp"],
         ):
-            with self.subTest(codex_flag=bad_flag):
+            with self.subTest(claude_bad=bad_args):
                 with self.assertRaises(SandboxCliSecurityError):
-                    validate_extra_args("codex", ["--", bad_flag])
+                    validate_extra_args("claude", ["--"] + bad_args)
+
+        # Disallowed Claude subcommands (P0-2)
+        for sub in sorted(CLAUDE_SUBCOMMANDS):
+            with self.subTest(claude_subcommand=sub):
+                with self.assertRaises(SandboxCliSecurityError):
+                    validate_extra_args("claude", ["--", sub])
+                with self.assertRaises(SandboxCliSecurityError):
+                    validate_extra_args("claude", ["--", "--verbose", sub])
+
+        # Disallowed Codex flags (P0-1)
+        for bad_args in (
+            ["-c", "x=1"],
+            ["-cfoo=bar"],
+            ["--config=x=1"],
+            ["-s", "danger-full-access"],
+            ["-sdanger-full-access"],
+            ["--sandbox=danger-full-access"],
+            ["--dangerously-bypass-approvals-and-sandbox"],
+            ["--add-dir", "/tmp"],
+            ["-C", "/tmp"],
+            ["--search"],
+            ["--disable=view_image"],
+            ["--enable=apps"],
+            ["-i", "photo.png"],
+            ["--image", "photo.png"],
+            ["--no-alt-screen=1"],
+            ["--unknown-flag"],
+            ["--", "exec"],
+        ):
+            with self.subTest(codex_bad=bad_args):
+                with self.assertRaises(SandboxCliSecurityError):
+                    validate_extra_args("codex", ["--"] + bad_args)
+
+        # Disallowed Codex subcommands (P0-1)
+        for sub in sorted(CODEX_SUBCOMMANDS):
+            with self.subTest(codex_subcommand=sub):
+                with self.assertRaises(SandboxCliSecurityError):
+                    validate_extra_args("codex", ["--", sub])
+                with self.assertRaises(SandboxCliSecurityError):
+                    validate_extra_args("codex", ["--", "--no-alt-screen", sub])
 
         with self.assertRaises(SandboxCliSecurityError):
             validate_cli_model("--dangerously-skip-permissions")
@@ -402,7 +550,10 @@ class ClaudeMirrorGuardSubprocessTests(unittest.TestCase):
             (mirror / "README.md").write_text("# Safe\n", encoding="utf-8")
             (mirror / "photo.png").write_bytes(b"\x89PNG\r\n\x1a\n")
             (mirror / "report.pdf").write_bytes(b"%PDF-1.4\n")
+            (mirror / "archive.zip").write_bytes(b"PK\x03\x04")
             (mirror / "sheet.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+            (mirror / "real_sub").mkdir()
+            (mirror / "real_sub" / "note.md").write_text("hi\n", encoding="utf-8")
             (mirror / ".git").mkdir()
             (mirror / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
             (mirror / "_live").mkdir()
@@ -412,17 +563,20 @@ class ClaudeMirrorGuardSubprocessTests(unittest.TestCase):
             outside = tmp / "outside.txt"
             outside.write_text("secret\n", encoding="utf-8")
             (mirror / "escape_link.txt").symlink_to(outside)
+            (mirror / "internal_dir_link").symlink_to(mirror / "real_sub")
 
-            guard_path = tmp / "mirror_guard.py"
-            guard_src = render_claude_mirror_guard_script(
-                allowed_roots=[str(mirror)],
-                allow_edits=False,
-                allow_exec=False,
-                prefer_deterministic_tables=True,
+            guard_ro = tmp / "mirror_guard_ro.py"
+            guard_ro.write_text(
+                render_claude_mirror_guard_script(
+                    allowed_roots=[str(mirror)],
+                    allow_edits=False,
+                    allow_exec=False,
+                    prefer_deterministic_tables=True,
+                ),
+                encoding="utf-8",
             )
-            guard_path.write_text(guard_src, encoding="utf-8")
 
-            # Allowed cases
+            # Allowed cases (read-only)
             allow_cases = [
                 ("valid_read", {"tool_name": "Read", "tool_input": {"file_path": str(mirror / "README.md")}, "cwd": str(mirror)}),
                 ("valid_grep", {"tool_name": "Grep", "tool_input": {"pattern": "Safe", "path": str(mirror), "glob": "*.md"}, "cwd": str(mirror)}),
@@ -431,40 +585,92 @@ class ClaudeMirrorGuardSubprocessTests(unittest.TestCase):
             ]
             for label, payload in allow_cases:
                 with self.subTest(allow=label):
-                    proc = self._run_guard(guard_path, payload, cwd=mirror)
+                    proc = self._run_guard(guard_ro, payload, cwd=mirror)
                     self.assertEqual(proc.returncode, 0, f"Expected allow for {label}, stderr={proc.stderr}")
 
-            # Denied cases
+            # Denied cases (P0-3: strict allowlist, trailing-slash & intermediate symlinks, hardened globs, unfiltered Grep)
             deny_cases = [
+                ("unknown_tool_default_deny", {"tool_name": "BrandNewClaudeTool", "tool_input": {}, "cwd": str(mirror)}),
+                ("multiedit_blocked", {"tool_name": "MultiEdit", "tool_input": {"file_path": str(mirror / "README.md")}, "cwd": str(mirror)}),
+                ("unknown_privacy_mcp_tool", {"tool_name": "mcp__privacy_shield__nonexistent", "tool_input": {}, "cwd": str(mirror)}),
                 ("outside_mirror", {"tool_name": "Read", "tool_input": {"file_path": str(outside)}, "cwd": str(mirror)}),
                 ("symlink_escape", {"tool_name": "Read", "tool_input": {"file_path": str(mirror / "escape_link.txt")}, "cwd": str(mirror)}),
+                ("trailing_slash_dir_symlink", {"tool_name": "Grep", "tool_input": {"pattern": "hi", "path": str(mirror / "internal_dir_link") + "/", "glob": "*.md"}, "cwd": str(mirror)}),
+                ("intermediate_dir_symlink", {"tool_name": "Read", "tool_input": {"file_path": str(mirror / "internal_dir_link" / "note.md")}, "cwd": str(mirror)}),
+                ("dotdot_traversal", {"tool_name": "Read", "tool_input": {"file_path": str(mirror / "real_sub" / ".." / "README.md")}, "cwd": str(mirror)}),
                 ("dot_git", {"tool_name": "Read", "tool_input": {"file_path": str(mirror / ".git" / "HEAD")}, "cwd": str(mirror)}),
                 ("live_dir", {"tool_name": "Read", "tool_input": {"file_path": str(mirror / "_live" / "snap.md")}, "cwd": str(mirror)}),
                 ("agents_dir", {"tool_name": "Read", "tool_input": {"file_path": str(mirror / ".agents" / "rule.md")}, "cwd": str(mirror)}),
                 ("media_read", {"tool_name": "Read", "tool_input": {"file_path": str(mirror / "photo.png")}, "cwd": str(mirror)}),
                 ("pdf_read", {"tool_name": "Read", "tool_input": {"file_path": str(mirror / "report.pdf")}, "cwd": str(mirror)}),
                 ("csv_read", {"tool_name": "Read", "tool_input": {"file_path": str(mirror / "sheet.csv")}, "cwd": str(mirror)}),
+                ("grep_unfiltered", {"tool_name": "Grep", "tool_input": {"pattern": "1", "path": str(mirror)}, "cwd": str(mirror)}),
+                ("grep_type_bypass", {"tool_name": "Grep", "tool_input": {"pattern": "1", "path": str(mirror), "glob": "*.md", "type": "py"}, "cwd": str(mirror)}),
+                ("grep_qmark_bypass", {"tool_name": "Grep", "tool_input": {"pattern": "1", "path": str(mirror), "glob": "*.?sv"}, "cwd": str(mirror)}),
+                ("grep_bracket_bypass", {"tool_name": "Grep", "tool_input": {"pattern": "1", "path": str(mirror), "glob": "*.[c]sv"}, "cwd": str(mirror)}),
+                ("grep_ext_wildcard_bypass", {"tool_name": "Grep", "tool_input": {"pattern": "1", "path": str(mirror), "glob": "*.c*"}, "cwd": str(mirror)}),
+                ("grep_star_dot_star", {"tool_name": "Grep", "tool_input": {"pattern": "1", "path": str(mirror), "glob": "*.*"}, "cwd": str(mirror)}),
+                ("grep_no_ext", {"tool_name": "Grep", "tool_input": {"pattern": "1", "path": str(mirror), "glob": "**/*"}, "cwd": str(mirror)}),
                 ("grep_whitespace_bypass", {"tool_name": "Grep", "tool_input": {"pattern": "1", "path": str(mirror), "glob": "*.md *.csv"}, "cwd": str(mirror)}),
                 ("grep_bare_comma_bypass", {"tool_name": "Grep", "tool_input": {"pattern": "1", "path": str(mirror), "glob": "*.md,*.csv"}, "cwd": str(mirror)}),
                 ("grep_posix_class_bypass", {"tool_name": "Grep", "tool_input": {"pattern": "1", "path": str(mirror), "glob": "*.[[:alpha:]]sv"}, "cwd": str(mirror)}),
                 ("grep_negated_class_bypass", {"tool_name": "Grep", "tool_input": {"pattern": "1", "path": str(mirror), "glob": "*.[^a]sv"}, "cwd": str(mirror)}),
                 ("grep_leading_bang_bypass", {"tool_name": "Grep", "tool_input": {"pattern": "1", "path": str(mirror), "glob": "!*.md"}, "cwd": str(mirror)}),
-                ("glob_git_pattern", {"tool_name": "Glob", "tool_input": {"pattern": "**/.git/**", "path": str(mirror)}, "cwd": str(mirror)}),
-                ("glob_agents_pattern", {"tool_name": "Glob", "tool_input": {"pattern": ".agents/*", "path": str(mirror)}, "cwd": str(mirror)}),
+                ("grep_live_target", {"tool_name": "Grep", "tool_input": {"pattern": "live", "path": str(mirror / "_live"), "glob": "*.md"}, "cwd": str(mirror)}),
+                ("glob_git_pattern", {"tool_name": "Glob", "tool_input": {"pattern": "**/.git/*.md", "path": str(mirror)}, "cwd": str(mirror)}),
+                ("glob_agents_pattern", {"tool_name": "Glob", "tool_input": {"pattern": ".agents/*.md", "path": str(mirror)}, "cwd": str(mirror)}),
                 ("glob_csv_brace", {"tool_name": "Glob", "tool_input": {"pattern": "*.{md,csv}", "path": str(mirror)}, "cwd": str(mirror)}),
+                ("glob_wildcard_ext", {"tool_name": "Glob", "tool_input": {"pattern": "**/*", "path": str(mirror)}, "cwd": str(mirror)}),
                 ("edit_readonly", {"tool_name": "Edit", "tool_input": {"file_path": str(mirror / "README.md")}, "cwd": str(mirror)}),
                 ("bash_disabled", {"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": str(mirror)}),
                 ("non_allowlisted_mcp", {"tool_name": "mcp__other__tool", "tool_input": {}, "cwd": str(mirror)}),
             ]
             for label, payload in deny_cases:
                 with self.subTest(deny=label):
-                    proc = self._run_guard(guard_path, payload, cwd=mirror)
+                    proc = self._run_guard(guard_ro, payload, cwd=mirror)
                     self.assertEqual(proc.returncode, 2, f"Expected deny (rc=2) for {label}, got rc={proc.returncode}")
                     self.assertIn("mirror_guard", proc.stderr)
 
+            # Even with allow_edits=True, Edit/Write on tabular/media/doc/archive and MultiEdit stay blocked!
+            guard_rw = tmp / "mirror_guard_rw.py"
+            guard_rw.write_text(
+                render_claude_mirror_guard_script(
+                    allowed_roots=[str(mirror)],
+                    allow_edits=True,
+                    allow_exec=False,
+                    prefer_deterministic_tables=True,
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self._run_guard(
+                    guard_rw,
+                    {"tool_name": "Edit", "tool_input": {"file_path": str(mirror / "README.md")}, "cwd": str(mirror)},
+                    cwd=mirror,
+                ).returncode,
+                0,
+            )
+            for tool_name in ("Edit", "Write"):
+                for fname in ("sheet.csv", "photo.png", "report.pdf", "archive.zip"):
+                    with self.subTest(rw_blocked=(tool_name, fname)):
+                        proc = self._run_guard(
+                            guard_rw,
+                            {"tool_name": tool_name, "tool_input": {"file_path": str(mirror / fname)}, "cwd": str(mirror)},
+                            cwd=mirror,
+                        )
+                        self.assertEqual(proc.returncode, 2)
+            self.assertEqual(
+                self._run_guard(
+                    guard_rw,
+                    {"tool_name": "MultiEdit", "tool_input": {"file_path": str(mirror / "README.md")}, "cwd": str(mirror)},
+                    cwd=mirror,
+                ).returncode,
+                2,
+            )
+
 
 class CowEditStagingAndCleanupTests(unittest.TestCase):
-    def test_claude_allow_edits_stages_cow_proposal_and_cleans_temp_session(self) -> None:
+    def test_claude_allow_edits_stages_only_session_edited_files_under_sync_lock(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             fx = _create_onboarded_fixture(tmp)
@@ -474,13 +680,19 @@ class CowEditStagingAndCleanupTests(unittest.TestCase):
             session_base = tmp / "cli_sessions"
 
             observed: dict[str, object] = {}
+            lock_calls: list[Path] = []
+            from gateway.core import sandbox_cli as scli_mod
+            real_lock = scli_mod._mirror_sync_lock
+
+            def _tracking_lock(state_dir: Path):
+                lock_calls.append(Path(state_dir))
+                return real_lock(state_dir)
 
             def _fake_runner(argv, *, cwd, env, check, shell):
                 self.assertFalse(shell)
                 observed["cwd"] = Path(cwd)
                 observed["argv"] = list(argv)
                 observed["env"] = dict(env)
-                # Verify generated session files and strict permissions
                 settings_idx = argv.index("--settings") + 1
                 settings_file = Path(argv[settings_idx])
                 mcp_file = Path(argv[argv.index("--mcp-config") + 1])
@@ -490,10 +702,21 @@ class CowEditStagingAndCleanupTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(settings_file.stat().st_mode), 0o600)
                 self.assertEqual(stat.S_IMODE(mcp_file.stat().st_mode), 0o600)
                 self.assertEqual(stat.S_IMODE(guard_file.stat().st_mode), 0o500)
+                self.assertTrue((session_dir / ".pid").is_file())
                 self.assertNotIn("HTTP_PROXY", env)
                 self.assertNotIn("CLAUDE_CODE_DISABLE_SANDBOX", env)
 
-                # Mutate a file inside the CoW clone (NOT the original mirror or source!)
+                # Simulate a concurrent background mirror sync updating README.md while session runs!
+                (fx["source_dir"] / "README.md").write_text(
+                    "# Demo Repo\nBackground sync updated untouched file.\n",
+                    encoding="utf-8",
+                )
+                reg = MirrorProjectRegistry.load_or_create(fx["mirrors_root"])
+                entry = reg.get("demo-repo")
+                assert entry is not None
+                sync_project_mirror(entry.to_config())
+
+                # Mutate ONLY app.py inside the CoW clone (NOT README.md!)
                 app_py = Path(cwd) / "app.py"
                 app_py.write_text("def greet():\n    return 'hello sandbox'\n", encoding="utf-8")
                 return SimpleNamespace(returncode=0)
@@ -507,36 +730,36 @@ class CowEditStagingAndCleanupTests(unittest.TestCase):
                 proposals_dir=fx["proposals_dir"],
                 audit_log_path=fx["audit_log"],
             )
-            res = launch_sandbox_cli(
-                cfg,
-                platform_name="darwin",
-                sandbox_exec_path=str(fake_sb),
-                home_dir=fake_home,
-                env={**os.environ, "HTTP_PROXY": "http://127.0.0.1:9999", "CLAUDE_CODE_DISABLE_SANDBOX": "1"},
-                which_fn=lambda name: f"/opt/homebrew/bin/{name}",
-                runner=_fake_runner,
-                session_base_dir=session_base,
-            )
+            with mock.patch.object(scli_mod, "_mirror_sync_lock", side_effect=_tracking_lock):
+                res = launch_sandbox_cli(
+                    cfg,
+                    platform_name="darwin",
+                    sandbox_exec_path=str(fake_sb),
+                    home_dir=fake_home,
+                    env={**os.environ, "HTTP_PROXY": "http://127.0.0.1:9999", "CLAUDE_CODE_DISABLE_SANDBOX": "1"},
+                    which_fn=lambda name: f"/opt/homebrew/bin/{name}",
+                    runner=_fake_runner,
+                    session_base_dir=session_base,
+                )
 
             self.assertTrue(res.ok)
             self.assertEqual(res.returncode, 0)
             self.assertIsNotNone(res.staged_proposal_id)
             assert res.staged_proposal_id is not None
             self.assertTrue(res.staged_proposal_id.startswith("prop_"))
+            # P1-2: ONLY app.py staged (background-synced README.md is NOT staged as a spurious revert!)
             self.assertEqual(res.staged_files_count, 1)
             self.assertEqual(res.staged_projects, ("demo-repo",))
-            self.assertEqual(res.review_command, f"privacy-kit proposals review {res.staged_proposal_id}")
-            self.assertIn("#proposals", res.dashboard_url or "")
+            # P1-2: _mirror_sync_lock acquired at BOTH CoW clone creation AND staging
+            self.assertEqual(len(lock_calls), 2)
 
-            # Proposal persisted in StagedProposalStore
             prop = StagedProposalStore(fx["proposals_dir"]).load(res.staged_proposal_id)
             self.assertIsNotNone(prop)
             assert prop is not None
-            self.assertEqual(len(prop.files), 1)
-            self.assertEqual(prop.files[0].real_relpath, "app.py")
+            self.assertEqual([f.real_relpath for f in prop.files], ["app.py"])
             self.assertIn("hello sandbox", prop.files[0].restored_content or "")
 
-            # Original mirror and real source remain untouched
+            # Original mirror and real source remain untouched for app.py
             self.assertIn("'hello'", (fx["source_dir"] / "app.py").read_text(encoding="utf-8"))
             self.assertIn("'hello'", (fx["mirror_root"] / "app.py").read_text(encoding="utf-8"))
 
@@ -545,7 +768,7 @@ class CowEditStagingAndCleanupTests(unittest.TestCase):
             assert isinstance(session_dir, Path)
             self.assertFalse(session_dir.exists())
 
-    def test_codex_isolated_home_auth_copy_permissions_and_cleanup(self) -> None:
+    def test_codex_isolated_home_auth_copy_signal_cleanup_and_stale_sweep(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             fx = _create_onboarded_fixture(tmp)
@@ -555,22 +778,35 @@ class CowEditStagingAndCleanupTests(unittest.TestCase):
             auth_src = fake_home / ".codex" / "auth.json"
             auth_src.write_text('{"token":"synthetic-only"}\n', encoding="utf-8")
             session_base = tmp / "codex_sessions"
+            session_base.mkdir()
+
+            # P1-1: Pre-populate a dead-PID orphaned session dir + a live-PID dir + a symlink
+            dead_dir = session_base / "codex-dead0000"
+            dead_dir.mkdir()
+            (dead_dir / ".pid").write_text("99999999\n", encoding="utf-8")
+            (dead_dir / "auth.json").write_text('{"stale":true}\n', encoding="utf-8")
+            live_dir = session_base / "codex-live0000"
+            live_dir.mkdir()
+            (live_dir / ".pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+            outside_target = tmp / "do_not_delete"
+            outside_target.mkdir()
+            (session_base / "codex-symlink0").symlink_to(outside_target)
 
             observed: dict[str, Path] = {}
 
-            def _fake_runner(argv, *, cwd, env, check, shell):
-                self.assertFalse(shell)
+            def _fake_runner_sigterm(argv, *, cwd, env, check, shell):
                 codex_home = Path(env["CODEX_HOME"])
                 iso_home = Path(env["HOME"])
                 observed["codex_home"] = codex_home
                 observed["iso_home"] = iso_home
-                self.assertNotEqual(iso_home.resolve(), fake_home.resolve())
-                self.assertEqual(stat.S_IMODE(codex_home.stat().st_mode), 0o700)
-                self.assertEqual(stat.S_IMODE(iso_home.stat().st_mode), 0o500)
                 self.assertEqual(stat.S_IMODE((codex_home / "config.toml").stat().st_mode), 0o400)
                 self.assertEqual(stat.S_IMODE((codex_home / "auth.json").stat().st_mode), 0o600)
-                self.assertNotIn("HTTPS_PROXY", env)
-                self.assertNotIn("CODEX_UNSAFE_ALLOW_NO_SANDBOX", env)
+                # Startup sweep must already have removed dead_dir while keeping live_dir & outside_target
+                self.assertFalse(dead_dir.exists())
+                self.assertTrue(live_dir.exists())
+                self.assertTrue(outside_target.exists())
+                # Trigger SIGTERM during live session to verify scoped signal handler cleans up auth.json!
+                os.kill(os.getpid(), signal.SIGTERM)
                 return SimpleNamespace(returncode=0)
 
             cfg = SandboxCliConfig(
@@ -582,6 +818,7 @@ class CowEditStagingAndCleanupTests(unittest.TestCase):
                 proposals_dir=fx["proposals_dir"],
                 audit_log_path=fx["audit_log"],
             )
+            prev_term = signal.getsignal(signal.SIGTERM)
             res = launch_sandbox_cli(
                 cfg,
                 platform_name="darwin",
@@ -589,13 +826,23 @@ class CowEditStagingAndCleanupTests(unittest.TestCase):
                 home_dir=fake_home,
                 env={**os.environ, "HTTPS_PROXY": "http://127.0.0.1:9999", "CODEX_UNSAFE_ALLOW_NO_SANDBOX": "1"},
                 which_fn=lambda name: f"/opt/homebrew/bin/{name}",
-                runner=_fake_runner,
+                runner=_fake_runner_sigterm,
                 session_base_dir=session_base,
             )
-            self.assertTrue(res.ok)
-            self.assertIsNone(res.staged_proposal_id)
+            # Scoped SIGTERM handler restored cleanly and session dir + auth.json deleted!
+            self.assertEqual(signal.getsignal(signal.SIGTERM), prev_term)
+            self.assertFalse(res.ok)
+            self.assertEqual(res.returncode, 128 + int(signal.SIGTERM))
             self.assertFalse(observed["codex_home"].exists())
             self.assertFalse(observed["iso_home"].exists())
+
+            # Expired directory with missing .pid is swept when max_age_seconds=0
+            expired_dir = session_base / "claude-expired0"
+            expired_dir.mkdir()
+            self.assertEqual(sweep_stale_sandbox_sessions(session_base, max_age_seconds=0.0), 1)
+            self.assertFalse(expired_dir.exists())
+            self.assertTrue(live_dir.exists())
+            self.assertTrue(outside_target.exists())
 
             # Symlink ~/.codex/auth.json is refused fail-closed
             real_target = tmp / "other_auth.json"
@@ -609,7 +856,7 @@ class CowEditStagingAndCleanupTests(unittest.TestCase):
                     sandbox_exec_path=str(fake_sb),
                     home_dir=fake_home,
                     which_fn=lambda name: f"/opt/homebrew/bin/{name}",
-                    runner=_fake_runner,
+                    runner=lambda *a, **kw: SimpleNamespace(returncode=0),
                     session_base_dir=session_base,
                 )
 

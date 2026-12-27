@@ -126,6 +126,7 @@ privacy-kit service status
 privacy-kit mirror onboard /path/to/your-repo-or-vault
 
 # 4. Launch a 1-command Full-Seatbelt sandboxed chat (macOS; read-only by default, --allow-edits stages proposals)
+#    Claude disables Bash unless --allow-exec is passed; Codex uses its offline mirror_only Seatbelt shell for mirror reads/edits.
 privacy-kit claude
 privacy-kit codex --allow-edits
 
