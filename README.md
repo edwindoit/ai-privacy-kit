@@ -12,11 +12,13 @@ Privacy Shield runs on your own device. It gives the agent a masked copy of your
 
 ### Path 1 — Paste 1 Prompt Into Your AI Agent (Recommended)
 
-Paste this prompt into **T3 Code**, **Claude Code**, **Codex**, or **OpenCode** and answer a few simple questions:
+Paste this prompt into **T3 Code**, **Claude Code**, **Codex**, or **OpenCode**:
 
-> Help me install and set up Privacy Shield using `https://github.com/edwindoit/ai-privacy-kit/blob/main/llms-install.md`. Walk me through it one step at a time in plain English (no jargon), explain what you did, and ask before each change.
+> Install and start Privacy Shield using `https://github.com/edwindoit/ai-privacy-kit/blob/main/llms-install.md`. Explain how it works in plain English, show me one quick checklist of the folders, models, and AI apps you can set up for me, and wait for my choices before downloading anything or changing my setup.
 
-Your agent installs Privacy Shield, helps you pick folders, shows you how to make your AI accounts keep less, and connects your AI app. You approve each step.
+1. **Installed & running:** your agent installs Privacy Shield, runs the safety checks, and starts it on your own computer.
+2. **Pick what to download & wire:** you get one checklist with folders, Sensitive files, local helpers, and AI apps. Reply "go" for the recommended choices, or change any line.
+3. **Fine-tune in the Dashboard:** large folders sync in the background with a live progress bar, so you can start right away.
 
 ### Path 2 — Run 1 Command in Terminal (Interactive Wizard → Browser Handoff)
 
@@ -85,7 +87,7 @@ Full 3-Wall Sandbox protection is **macOS-only today** because Wall 3 uses macOS
 | Term | What it is | Command / Code |
 |---|---|---|
 | **Privacy Shield** | The local gateway on your device that masks and leak-checks prompts and tool outputs. | `privacy-kit serve`, `privacy-kit setup` |
-| **Masked Mirror (Wall 1)** | A masked copy of approved folders. Hard Safety Floor removes secrets, IBANs, cards, national IDs, and excludes `sensitivity: strict` Private Files. | `privacy-kit mirror onboard <dir>`, `mirror sync` |
+| **Masked Mirror (Wall 1)** | A masked copy of approved folders. Hard Safety Floor removes secrets, IBANs, cards, national IDs, and excludes `sensitivity: strict` Sensitive files. | `privacy-kit mirror onboard <dir>`, `mirror sync` |
 | **Safe Tools & Airlock (Wall 2)** | 12 read-only / staged MCP tools (`search_comms`, `get_calendar`, `web_search`, `analyze_table`, `read_image`, `sandbox_exec`, `propose_action`, etc.) that mask and leak-check every output. | `privacy-kit mcp` |
 | **Offline Sandbox (Wall 3)** | Default-deny macOS Seatbelt sandbox around the Masked Mirror (`allow_network=False`, no `$HOME` access). | `privacy-kit mcp`, `privacy-kit doctor` |
 | **Review & Apply** | Restores real values locally, runs deterministic diff risk checks + optional local AI review, and applies only edits you approve. | `privacy-kit proposals` |
@@ -102,7 +104,7 @@ flowchart TB
         Review["Review & Apply<br/>restores real details locally"]
         Mirror -- "staged edits" --> Review
         Review -- "approved edits only" --> Files
-        Private["Private Files (health, tax, HR)"] -. "Local only by default" .-> Local
+        Sensitive["Sensitive files (health, tax, banking)"] -. "Never regular cloud AI" .-> Local
     end
     Agent["Cloud AI agent<br/>sees stand-ins only"]
     Agent <--> Mirror
@@ -140,13 +142,15 @@ privacy-kit proposals apply <proposal_id>
 
 ## Private Cloud AI (TEE)
 
-When local hardware is not strong enough for a task, you can opt into **Private Cloud AI (TEE)** (`default_engine=tee_or_zdr` or `private_files_mode=tee_or_zdr`). Privacy Shield distinguishes verified local E2EE proxies from provider-declared TEE:
+**Private Cloud AI (TEE)** is the recommended choice for **Sensitive files** such as health, tax, and banking: strong enough to keep full quality, encrypted on your Mac first, and `$0/mo` pay-as-you-go through Tinfoil's verified E2EE enclave. Turn it on with `private_files_mode=tee_or_zdr` (or `default_engine=tee_or_zdr` for all work). Choose **Local AI only** (`local_only`, the default until you choose) to keep Sensitive files strictly on your Mac.
+
+Privacy Shield distinguishes verified local E2EE proxies from provider-declared TEE:
 
 | Provider (`tee_provider`) | Trust level (`tee_trust_level`) | Pricing | Setup |
 |---|---|---|---|
 | **Tinfoil (`tinfoil`) — Recommended** | **`verified_e2ee_proxy`** (`Verified E2EE` — your Mac verifies attestation and encrypts prompts locally) | Pay-as-you-go (`$0/mo`) | Install via `curl -fsSL https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh \| sh`, run `tinfoil-proxy` (`http://127.0.0.1:3301/v1`), save key `0600` at `~/.config/tinfoil/api-key` |
 | **Maple (`maple`) — Alternative** | **`verified_e2ee_proxy`** (`Verified E2EE`) | `$20/mo` Pro plan | Run `maple-proxy` on `http://127.0.0.1:8080/v1`, save key `0600` at `~/.config/maple/api-key` |
-| **OpenRouter `:tee` (`openrouter_tee`) — Fallback** | **`provider_declared_tee`** (`:tee`) / **`policy_zdr`** (non-`:tee`) | Pay-as-you-go | Save key `0600` at `~/.config/openrouter/api-key`. **Honest warning:** OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave. Keep Private (`STRICT`) files on **Local AI** or **Verified E2EE (`Tinfoil` / `Maple`)**. |
+| **OpenRouter `:tee` (`openrouter_tee`) — Fallback** | **`provider_declared_tee`** (`:tee`) / **`policy_zdr`** (non-`:tee`) | Pay-as-you-go | Save key `0600` at `~/.config/openrouter/api-key`. **Honest warning:** OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave. Keep Sensitive files (`STRICT`) on **Verified E2EE (`Tinfoil` / `Maple`)** or **Local AI**. |
 
 If a configured local TEE proxy is stopped, Privacy Shield fails closed (HTTP 503 with the startup command) and never silently falls back to regular cloud. Custom host adapters can also integrate **NEAR AI Cloud** (`cloud.near.ai`, E2EE v4 SDK) without adding core runtime dependencies.
 
@@ -186,7 +190,7 @@ python3 -W error -m gateway.privacy_bench.span_eval --json
 
 ## Repository Guide
 
-- **[llms-install.md](llms-install.md)** — Step-by-step setup conversation, safety rules, and technical reference for AI agents
+- **[llms-install.md](llms-install.md)** — One-pass setup for AI agents: one checklist, safety rules, and technical reference
 - **[AGENT-GUIDE.md](AGENT-GUIDE.md)** — Honest assessment rubric for AI agents evaluating fit
 - **[docs/custom-tools.md](docs/custom-tools.md)** — How to build your own safe tool or MCP plugin (with ~40-line Python template)
 - **[docs/01-is-this-for-you.md](docs/01-is-this-for-you.md)** — Trade-off decision tree (Local AI, Verified E2EE TEE, Policy ZDR, Masked Frontier)

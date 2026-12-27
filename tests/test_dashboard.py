@@ -261,6 +261,14 @@ class PrivacyDashboardAnalyticsTests(unittest.TestCase):
                 export_dashboard_html(entries, sym_dir / "out.html")
 
 
+# The one prompt that the README and the dashboard share, word for word.
+AGENT_PROMPT = (
+    f"Install and start Privacy Shield using `{PROJECT_URL}/blob/main/llms-install.md`. Explain how it works in plain English, "
+    "show me one quick checklist of the folders, models, and AI apps you can set up for me, and wait for my choices before "
+    "downloading anything or changing my setup."
+)
+
+
 def _page_payload(html_doc: str) -> dict:
     match = re.search(r'<script id="dashboard-data" type="application/json">(.*?)</script>', html_doc, re.S)
     assert match is not None
@@ -335,7 +343,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "function toast(text) { said.push(text); } function render() {} function draw() {} function set(patch) { Object.assign(U, patch); } function focusOn() {} function openGuide() {}",
             "let answer = () => ({});",
             "var fetch = (path, opts) => { const s = { path, body: opts.body ? JSON.parse(opts.body) : null }, a = answer(path, s.body); s.ok = !a.refuse; sent.push(s);"
-            " return Promise.resolve({ ok: s.ok, status: s.ok ? 200 : 400, json: () => Promise.resolve(a.refuse ? { error: { message: a.refuse, code: 'invalid' } } : a.body || state()) }); };",
+            " return Promise.resolve({ ok: s.ok, status: a.status || (s.ok ? 200 : 400), json: () => Promise.resolve(a.refuse ? { error: { message: a.refuse, code: 'invalid' } } : a.body || state()) }); };",
             "const settled = () => new Promise(done => setTimeout(done, 5));",
             "(async () => {",
             *asserts,
@@ -414,7 +422,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             self.demo,
             "const html = clean('setup', setupRows());",
             "const titles = [...html.matchAll(/<h3 id=\"sr-(\\d)\">([^<]+)</g)].map(m => m[2]);",
-            "assert.deepStrictEqual(titles, ['Smart Name Masking', 'Folders &amp; Private File Handling', 'Safe Tools', 'Safety Checks', 'Connect your agent']);",
+            "assert.deepStrictEqual(titles, ['Smart Name Masking', 'Folders &amp; Sensitive File Handling', 'Safe Tools', 'Safety Checks', 'Connect your agent']);",
             "assert.strictEqual(html.split('class=\"sr-l\"').length, 6); assert.strictEqual(html.split('class=\"sr-r\"').length, 6);",
             # One step is the next one. Safe Tools is one decision, not five switches.
             "assert.strictEqual(html.split('Do this next').length, 2);",
@@ -426,7 +434,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "const before = html; C.settings.newmean_pii_enabled = false; C.settings.gliner_auto_learn_enabled = false;",
             "const after = setupRows(); assert.notStrictEqual(before, after);",
             "assert.ok(after.includes('Turn on newmean-pii') && after.includes('class=\"leak\">Jordan Vale'));",
-            "C.settings.private_files_mode = 'tee_or_zdr'; assert.ok(setupRows().includes('Private files stay blocked from cloud until you connect'));",
+            "C.settings.private_files_mode = 'tee_or_zdr'; assert.ok(setupRows().includes('Sensitive files stay blocked from cloud until you connect'));",
             "U.tee = 'ok|' + teeKey(); assert.ok(setupRows().includes('only a Tinfoil enclave can read them'));",
         )
         foot = _js_block('draw("setup-foot"', ";\n")
@@ -454,7 +462,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             f"assert.ok({json.dumps(readme)}.includes(AGENT_PROMPT), 'the README does not hold this prompt');",
             "assert.ok(AGENT_PROMPT.includes(REPO) && AGENT_PROMPT.includes('llms-install.md'));",
             # One short, human request. The commands are in the guide, not in the prompt.
-            "assert.ok(/one step at a time in plain English/.test(AGENT_PROMPT) && /ask before each change\\.$/.test(AGENT_PROMPT) && AGENT_PROMPT.length < 300);",
+            f"assert.strictEqual(AGENT_PROMPT, {json.dumps(AGENT_PROMPT)});",
             "assert.ok(!/--|privacy-kit (setup|init|doctor|selftest)|\\[recommended\\]/.test(AGENT_PROMPT));",
         )
 
@@ -519,7 +527,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
                 "assert.ok(!s1.includes('Run on the host Mac running Privacy Shield'));",
                 "C.settings.private_files_mode = 'tee_or_zdr'; C.settings.tee_provider = 'tinfoil'; U.tee = 'ok|' + teeKey();",
                 "const localS2 = stage2(); const localSetup = setupRows();",
-                "assert.ok(localS2.includes('This Mac encrypts private files'), 'local stage2 TEE should say This Mac');",
+                "assert.ok(localS2.includes('This Mac encrypts sensitive files first'), 'local stage2 TEE should say This Mac');",
                 "assert.ok(localSetup.includes('This Mac encrypts them first'), 'local setup TEE should say This Mac');",
             )
 
@@ -538,7 +546,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "const remoteS2 = stage2(); const setupHtml = setupRows();",
             "assert.ok(setupHtml.includes('on the host Mac') && !setupHtml.includes('on this Mac'));",
             "assert.ok(activityRail().includes('kept on the host Mac') && !activityRail().includes('on this Mac'));",
-            "assert.ok(remoteS2.includes('The host Mac encrypts private files') && !remoteS2.includes('This Mac encrypts'), 'remote stage2 TEE should say The host Mac');",
+            "assert.ok(remoteS2.includes('The host Mac encrypts sensitive files first') && !remoteS2.includes('This Mac encrypts'), 'remote stage2 TEE should say The host Mac');",
             "assert.ok(setupHtml.includes('The host Mac encrypts them first') && !setupHtml.includes('This Mac encrypts'), 'remote setup TEE should say The host Mac');",
         )
 
@@ -583,6 +591,9 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         )
         self.assertRegex(_DASHBOARD_CSS, r"\.num \{[^}]*background: var\(--accent-soft\); color: var\(--accent\);")
         self.assertRegex(_DASHBOARD_CSS, r"\.num\.now,[^{]*\{ background: var\(--accent\); color: var\(--accent-ink\); \}")
+        # In the stage bar the active stage is a solid pill, so its number is inverted.
+        self.assertIn('.stage-nav a[aria-current="true"] { background: var(--accent); color: var(--accent-ink); }', _DASHBOARD_CSS)
+        self.assertIn('.stage-nav a[aria-current="true"] .num { background: var(--accent-ink); color: var(--accent); }', _DASHBOARD_CSS)
 
     def test_palette_is_readable_in_both_themes_and_each_hue_has_one_meaning(self) -> None:
         def tokens(selector: str) -> dict[str, str]:
@@ -601,18 +612,21 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
         light = tokens(":root")
         dark = {**light, **tokens(':root[data-theme="dark"]')}
-        self.assertEqual((light["--accent"], light["--good"], light["--info"], light["--ask"]), ("#58489c", "#17996a", "#5e658a", "#8a5b1c"))
-        self.assertEqual((dark["--accent"], dark["--good"], dark["--info"], dark["--ask"]), ("#b8adf2", "#45c08a", "#9fa6c9", "#d9ae74"))
+        self.assertEqual((light["--accent"], light["--good"], light["--info"], light["--ask"]), ("#3b1782", "#085e40", "#2f2b52", "#653803"))
+        self.assertEqual((dark["--accent"], dark["--good"], dark["--info"], dark["--ask"]), ("#d1bcff", "#5ee6a9", "#d0cce3", "#ffd08a"))
         for theme in (light, dark):
             pairs = [(ink, paper) for ink in ("--text", "--muted", "--accent") for paper in ("--bg", "--surface", "--surface-2", "--accent-soft")]
             pairs += [(ink, paper) for ink in ("--good-ink", "--info", "--ask", "--danger") for paper in ("--bg", "--surface")]
-            pairs += [("--good-ink", "--good-soft"), ("--info", "--info-soft"), ("--info", "--surface-2"), ("--ask", "--ask-soft"), ("--ask", "--surface-2"), ("--accent-ink", "--accent"), ("--surface", "--danger"), ("--tape-ink", "--tape")]
+            pairs += [("--info", "--info-soft"), ("--info", "--surface-2"), ("--ask", "--ask-soft"), ("--ask", "--surface-2"), ("--accent-ink", "--accent"), ("--accent-ink", "--accent-hover"), ("--surface", "--danger"), ("--tape-ink", "--tape")]
             for ink, paper in pairs:
-                self.assertGreaterEqual(contrast(rgb(theme[ink]), rgb(theme[paper])), 4.5, f"{theme[ink]} {ink} on {paper}")
-            for mark in ("--good", "--off"):  # Dots, icons and switches are not text.
+                self.assertGreaterEqual(contrast(rgb(theme[ink]), rgb(theme[paper])), 7.0, f"{theme[ink]} {ink} on {paper}")  # AAA
+            self.assertGreaterEqual(contrast(rgb(theme["--good-ink"]), rgb(theme["--good-soft"])), 4.5)  # A green badge is AA.
+            self.assertGreaterEqual(contrast(rgb(theme["--knob"]), rgb(theme["--off"])), 3.0)
+            self.assertGreaterEqual(contrast(rgb(theme["--knob"]), rgb(theme["--accent"])), 3.0)
+            for mark in ("--good", "--off", "--edge", "--wire", "--frame"):  # Dots, icons, switches and map lines are not text.
                 self.assertGreaterEqual(contrast(rgb(theme[mark]), rgb(theme["--surface"])), 3.0, mark)
             tint = [0.1 * d + 0.9 * s for d, s in zip(rgb(theme["--danger"]), rgb(theme["--surface"]))]  # `.b-bad`
-            self.assertGreaterEqual(contrast(rgb(theme["--danger"]), tint), 4.5)
+            self.assertGreaterEqual(contrast(rgb(theme["--danger"]), tint), 7.0)
         # Red is only for a failed check and a button that you cannot undo. Green text always uses the readable green.
         rules = re.findall(r"([^{}]+)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", _DASHBOARD_CSS, flags=re.S))
         self.assertEqual({s.strip() for s, body in rules if "var(--danger)" in body}, {".b-bad", ".checks .bad .i", ".btn-danger, .btn-danger:hover"})
@@ -655,14 +669,14 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "assert.ok(setup.includes('Installed. This also turns on auto-mask.') && !/emails/.test(setup.slice(0, setup.indexOf('data-step=\"2\"'))));",
         )
 
-    def test_folders_show_a_plain_private_count_until_a_model_is_ready(self) -> None:
+    def test_folders_show_a_plain_sensitive_count_until_a_model_is_ready(self) -> None:
         self._views(
             self.demo,
             "folders.items = D.demo_lists.mirrors;",
-            "const label = () => /Private <b>9<\\/b>([^<]*)</.exec(folderBlock(folders.items[0]))[1];",
+            "const label = () => /Sensitive <b>9<\\/b>([^<]*)</.exec(folderBlock(folders.items[0]))[1];",
             "assert.strictEqual(label(), ' · Local AI');",
             "C.model_health.local_chat.status = 'offline'; assert.strictEqual(label(), '');",
-            "assert.ok(stage2().includes('Private files stay blocked from cloud until you connect Local AI or Private Cloud AI (TEE).'));",
+            "assert.ok(stage2().includes('Sensitive files stay blocked from cloud until you connect Private Cloud AI (TEE) or Local AI.'));",
             "C.settings.private_files_mode = 'tee_or_zdr'; assert.strictEqual(label(), '');",
             "U.tee = 'ok|' + teeKey(); assert.strictEqual(label(), ' · Private Cloud AI');",
             # The old OpenRouter choice is never called verified, whatever Doctor says.
@@ -680,13 +694,149 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "C.settings.mirror_strict_allowlist = ['inbox/ideas.md']; assert.strictEqual(now('inbox/ideas.md'), 'sensitive', 'Sensitive wins a tie');",
             "C.settings.mirror_strict_additions = []; assert.strictEqual(markedAs({ path: 'inbox/ideas.md', is_sensitive: true }), 'normal');",
             "assert.strictEqual(now('toString'), 'normal'); assert.ok(explorer(m).includes('file:demo-notes\\ninbox/ideas.md'));",
-            # The gateway lists the private files too, also when the first page of files does not hold them.
+            # The gateway lists the sensitive files too, also when the first page of files does not hold them.
             "assert.ok(explorer(m).includes('health/annual-blood-panel.md'));",
         )
         mark = _js_block("function markFile(id, path, to) {", "\n  }\n")
         self.assertIn("save({ mirror_strict_additions: add, mirror_strict_allowlist: ok }", mark)
         self.assertIn('BASE + "/mirrors/files?limit=200&project=" + encodeURIComponent(id)', _DASHBOARD_JS)
-        self.assertIn('{ source_path: path, profile: "auto" }', _DASHBOARD_JS)
+        self.assertIn('{ source_path: path, profile: "auto", background: true }', _DASHBOARD_JS)
+
+    # ---- Sensitive files and background sync ----
+
+    # A timer of two seconds is a poll. The test keeps it in `timers`, so nothing waits and each open timer is visible.
+    SYNC_JS = (
+        "const real = setTimeout, timers = []; global.setTimeout = (fn, ms) => ms === 2000 ? timers.push(fn) : real(fn, ms); global.clearTimeout = id => { if (typeof id === 'number' && id) timers[id - 1] = null; };",
+        "const open = () => timers.filter(Boolean).length, tick = async () => { const at = timers.findIndex(Boolean), fn = timers[at]; timers[at] = null; fn(); await settled(); };",
+        "const busy = (done, total, more) => Object.assign({ schema_version: 'mirror_sync_progress.v1', state: 'syncing', phase: total ? 'masking' : 'scanning', processed_files: done, total_files: total, percent: total ? Math.floor(done * 100 / total) : 0, elapsed_s: 12.4, error_code: '' }, more);",
+        "const notes = more => Object.assign({ project_id: 'notes', tracked_files: 214, strict_excluded_count: 9, locked_secret_files_count: 3, last_sync_at: '2026-01-02T03:04:05Z' }, more);",
+        "let mirrors = [notes()]; const folderList = () => ({ body: JSON.parse(JSON.stringify({ configured: true, mirrors })) }), gets = () => sent.filter(s => s.path === '/v1/control/mirrors').length;",
+    )
+
+    def _live(self, **state: object) -> str:
+        return render_dashboard_html([], **self.LIVE, control_state={"settings": control_center.ControlCenterSettings().to_dict(), **state})
+
+    def test_the_words_are_sensitive_files_and_the_api_keys_stay_the_same(self) -> None:
+        for name in ("gateway/core/dashboard.py", "README.md", "llms-install.md"):
+            text = (REPO_ROOT / name).read_text(encoding="utf-8")
+            self.assertIsNone(re.search(r"private[ -]files?\b", text, re.IGNORECASE), name)
+            self.assertRegex(text, r"Sensitive files", name)
+            self.assertIn("Private Cloud AI", text, name)  # The name of the engine does not change.
+        self.assertIn('private_files_mode: v === "tee" ? "tee_or_zdr" : "local_only"', _DASHBOARD_JS)
+        self._views(
+            self.demo,
+            "folders.items = D.demo_lists.mirrors; files['demo-notes'] = { show: 'all', q: '', state: 'ready', files: [] }; const html = every();",
+            "for (const t of ['Sensitive file handling', 'Folders &amp; Sensitive File Handling', '>Sensitive files</text>', 'Sensitive <b>9</b>', 'data-v=\"private\" aria-pressed=\"false\">Sensitive<']) assert.ok(html.includes(t), t);",
+            "assert.ok(configRail().includes('Folders') && STAGES[2].title === 'Folders & Sensitive Files' && !/may (AI )?read (those )?/i.test(html));",
+        )
+
+    def test_private_cloud_ai_is_the_recommended_place_for_sensitive_files(self) -> None:
+        self._views(
+            self.demo,
+            "for (const where of ['s2', 'setup']) {",
+            " const html = privList(where), [tee, local] = html.split('<div class=\"route').slice(-2);",
+            " assert.ok(tee.includes('Private Cloud AI (TEE)') && tee.includes('>Recommended</span>') && tee.includes('keep full quality') && tee.includes('only a Tinfoil enclave can read them. $0/mo, pay as you go.'), tee);",
+            " assert.ok(local.includes('Local AI only') && !local.includes('Recommended') && local.includes('Sensitive files stay strictly on this Mac.'), local); }",
+            # A recommendation is not a choice: the default stays on this Mac.
+            "assert.ok(/ on\"><button[^>]*aria-checked=\"true\"[^>]*data-v=\"local\"/.test(privList('s2')));",
+            "C.settings.tee_provider = 'maple'; assert.ok(privList('s2').includes('Maple Pro') && !privList('s2').includes('$0/mo'));",
+            "C.settings.tee_provider = 'custom_tee_proxy'; assert.ok(privList('s2').includes('only your own enclave can read them.<') && !/\\$\\d/.test(privList('s2')));",
+            "C.settings.tee_provider = 'openrouter_tee'; assert.ok(!privList('s2').includes('Recommended') && privList('s2').includes('OpenRouter can read the text first.'));",
+        )
+
+    def test_a_folder_that_syncs_shows_a_progress_bar_in_its_own_row(self) -> None:
+        self._actions(
+            self._live(),
+            *self.SYNC_JS,
+            "const rows = m => { folders = { state: 'ready', items: [m, notes({ project_id: 'other' })], error: '' }; return { fold: folderBlock(m), dirs: setupRows().split('<ul class=\"dirs\">')[1].split('</ul>')[0], page: every() }; };",
+            "const bar = html => /<div class=\"(bar[^\"]*)\" role=\"progressbar\" aria-label=\"Sync of notes\" aria-valuemin=\"0\" aria-valuemax=\"100\" aria-valuenow=\"(\\d+)\" aria-valuetext=\"([^\"]*)\"><i( style=\"width:\\d+%\")?><\\/i><\\/div>/.exec(html);",
+            "const shown = (m, cls, now, text, style) => { const r = rows(m); for (const html of [r.fold, r.dirs]) { const b = bar(html); assert.ok(b, html); assert.deepStrictEqual(b.slice(1), [cls, now, text, style]); assert.ok(html.includes('>' + text + '</span>'), html); assert.strictEqual(html.split('role=\"progressbar\"').length, 2); } return r; };",
+            "let r = shown(notes({ sync_progress: busy(620, 2064) }), 'bar at', '30', 'Syncing\u2026 620 / 2,064 \u00b7 30%', ' style=\"width:30%\"');",
+            # The rest of the row and of the page stays usable. Only this folder waits.
+            "assert.ok(r.fold.includes('Sensitive <b>9</b>') && !/resync|unsync|disabled/.test(r.fold) && folderBlock(folders.items[1]).includes('>Resync</button>') && !/disabled/.test(folderBlock(folders.items[1])) && !/disabled/.test(addFolder('dash')));",
+            "assert.ok(r.page.includes('You can go on with the next step.'));",
+            "shown(notes({ sync_progress: busy(0, 0) }), 'bar', '0', 'Scanning folder\u2026', undefined);",
+            "shown(notes({ sync_progress: busy(2064, 2064, { phase: 'committing', percent: 99 }) }), 'bar at', '99', 'Finishing\u2026 2,064 / 2,064 \u00b7 99%', ' style=\"width:99%\"');",
+            # Numbers outside the range never break the bar.
+            "shown(notes({ sync_progress: busy(9e9, 10, { percent: 5000 }) }), 'bar at', '100', 'Syncing\u2026 10 / 10 \u00b7 100%', ' style=\"width:100%\"');",
+            "shown(notes({ sync_progress: busy('<b>', 10, { percent: -5 }) }), 'bar at', '0', 'Syncing\u2026 0 / 10 \u00b7 0%', ' style=\"width:0%\"');",
+            # A new folder has no numbers yet. A folder at rest has no bar and no note.
+            "assert.ok(!rows(notes({ last_sync_at: '', sync_progress: busy(1, 10) })).fold.includes('class=\"cnts\"'));",
+            "for (const p of [undefined, null, 'syncing', [], {}, busy(5, 5, { state: 'idle', phase: 'done', percent: 100 }), { state: '<img>' }]) { const r = rows(notes({ sync_progress: p })); assert.ok(!/progressbar|Retry|sync-t/.test(r.fold + r.dirs) && r.fold.includes('>Resync</button>'), JSON.stringify(p)); }",
+            # An error is calm: one line in the same row, with a button that syncs again.
+            "r = rows(notes({ sync_progress: busy(8, 10, { state: 'error', phase: 'error', error_code: 'mirror_onboard_io_error' }) }));",
+            "for (const html of [r.fold, r.dirs]) assert.ok(html.includes('The sync stopped before it was done.') && html.includes('<code>mirror_onboard_io_error</code>') && html.includes('data-act=\"resync\" data-v=\"notes\">Retry</button>') && !/progressbar|>Resync</.test(html), html);",
+            "r = rows(notes({ sync_progress: { state: 'error', error_code: '<img src=x onerror=alert(1)>' } })); assert.ok(!/<img/.test(r.page) && r.fold.includes('&#60;img'));",
+            # The short list in the setup never hides a folder that syncs.
+            "folders.items = [1, 2, 3, 4, 5, 6, 7].map(n => notes({ project_id: 'f' + n })); folders.items[6].sync_progress = busy(1, 2); assert.ok(setupRows().includes('Sync of f7') && setupRows().includes('and 1 more'));",
+        )
+
+    def test_the_page_asks_again_only_while_a_folder_syncs(self) -> None:
+        self._actions(
+            self._live(),
+            *self.SYNC_JS,
+            "answer = folderList;",
+            "await loadFolders(); assert.strictEqual(open(), 0, 'nothing syncs, so nothing polls');",
+            "mirrors = [notes({ sync_progress: busy(620, 2064) }), notes({ project_id: 'other', sync_progress: busy(0, 0) })]; await loadFolders(); assert.strictEqual(open(), 1);",
+            # Several loads at once still leave one timer.
+            "await Promise.all([loadFolders(), loadFolders(), loadFolders()]); assert.strictEqual(open(), 1);",
+            "mirrors = [notes(), notes({ project_id: 'other', sync_progress: busy(3, 9) })]; const n = gets(); await tick(); assert.strictEqual(gets(), n + 1); assert.strictEqual(open(), 1);",
+            "assert.deepStrictEqual(said, ['**notes**: 214 files masked, 9 sensitive files found']);",
+            # The last folder is done or stopped: no timer stays behind. A stopped sync is not reported as done.
+            "mirrors = [notes(), notes({ project_id: 'other', sync_progress: busy(3, 9, { state: 'error' }) })]; await tick(); assert.strictEqual(open(), 0); assert.strictEqual(said.length, 1);",
+            # A tab that you do not see waits, and it goes on when you look again.
+            "mirrors = [notes({ sync_progress: busy(1, 9) })]; document.hidden = true; await loadFolders(); assert.strictEqual(open(), 0); document.hidden = false; poll(); assert.strictEqual(open(), 1);",
+            # One lost answer does not stop it. A page that is out of date and a gateway without folder sync do.
+            "answer = () => ({ refuse: 'busy' }); await tick(); assert.strictEqual(open(), 1); assert.strictEqual(folders.error, 'busy');",
+            "U.notice = 'Reload'; await tick(); assert.strictEqual(open(), 0); U.notice = ''; poll(); assert.strictEqual(open(), 1);",
+            "answer = () => ({ refuse: 'off', status: 503 }); await tick(); assert.strictEqual(folders.state, 'off'); assert.strictEqual(open(), 0);",
+        )
+        listeners = _js_block("// ---- Listeners", "// ---- Start ----")
+        self.assertIn('document.addEventListener("visibilitychange", function () { poll();', listeners)
+
+    def test_an_older_folder_answer_never_undoes_a_new_sync(self) -> None:
+        self._actions(
+            self._live(),
+            *self.SYNC_JS,
+            "answer = path => path.endsWith('/sync') ? { status: 202, body: { ok: true, sync_progress: busy(0, 0) } } : folderList();",
+            "await loadFolders(); const old = loadFolders(); assert.ok(goesOn({ accepted: true, sync_progress: busy(4, 8) }, 'notes')); assert.strictEqual(await old, false);",
+            "assert.ok(syncing(folderBy('notes'))); assert.strictEqual(open(), 1); assert.deepStrictEqual(said, []);",
+        )
+
+    def test_add_and_resync_run_in_the_background_and_accept_both_answers(self) -> None:
+        self._actions(
+            self._live(),
+            *self.SYNC_JS,
+            "const input = { value: '~/notes' }; let reply; answer = path => /onboard|sync$/.test(path) ? reply : folderList();",
+            # 202: the row shows the count at once, and the page asks again later.
+            "mirrors = []; reply = { status: 202, body: { ok: true, project: { project_id: 'notes' }, sync_progress: busy(0, 0) } }; addNewFolder('~/notes', input); await settled();",
+            "assert.deepStrictEqual(sent[0], { path: '/v1/control/mirrors/onboard', body: { source_path: '~/notes', profile: 'auto', background: true }, ok: true });",
+            "assert.strictEqual(input.value, ''); assert.ok(!U.busy.onboard && folderBlock(folderBy('notes')).includes('Scanning folder')); assert.strictEqual(open(), 1);",
+            "assert.deepStrictEqual(said, ['**notes** syncs in the background. You can keep working.']);",
+            "mirrors = [notes()]; await tick(); assert.strictEqual(said[1], '**notes**: 214 files masked, 9 sensitive files found'); assert.strictEqual(open(), 0);",
+            # The same answer without a name or without a count.
+            "said.length = 0; mirrors = [notes(), notes({ project_id: 'new', sync_progress: busy(0, 0) })]; reply = { status: 202, body: {} }; addNewFolder('~/new', input); await settled();",
+            "assert.deepStrictEqual(said, ['Your folder syncs in the background. You can keep working.']); assert.ok(syncing(folderBy('new'))); assert.strictEqual(open(), 1);",
+            "mirrors = [notes()]; await tick(); assert.strictEqual(open(), 0);",
+            # Resync, 202 and then 200.
+            "said.length = 0; sent.length = 0; reply = { status: 202, body: { ok: true, sync_progress: busy(5, 9) } }; ACTS.resync('notes'); assert.strictEqual(work.notes, 'sync'); await settled();",
+            "assert.deepStrictEqual(sent, [{ path: '/v1/control/mirrors/sync', body: { project_id: 'notes', background: true }, ok: true }]); assert.ok(!work.notes && syncing(folderBy('notes'))); assert.strictEqual(open(), 1); assert.deepStrictEqual(said, []);",
+            "await tick(); assert.strictEqual(open(), 0); said.length = 0;",
+            "reply = { body: { ok: true, sync_progress: busy(9, 9, { state: 'idle', phase: 'done' }) } }; ACTS.resync('notes'); await settled(); assert.deepStrictEqual(said, ['**notes** is in sync']); assert.strictEqual(open(), 0);",
+            "said.length = 0; mirrors = [notes(), notes({ project_id: 'more', tracked_files: 1, strict_excluded_count: 1 })]; reply = { body: { ok: true, project: { project_id: 'more' } } }; addNewFolder('~/more', input); await settled();",
+            "assert.deepStrictEqual(said, ['**more**: 1 file masked, 1 sensitive file found']); assert.strictEqual(open(), 0);",
+            "reply = { refuse: 'Not this folder' }; ACTS.resync('notes'); await settled(); assert.strictEqual(U.errors['folder:notes'], 'Not this folder'); assert.ok(!work.notes); assert.strictEqual(open(), 0);",
+        )
+
+    def test_a_preview_never_shows_or_polls_a_sync(self) -> None:
+        self.assertNotIn("sync_progress", json.dumps(_page_payload(self.demo)))
+        for page in (self.demo, render_dashboard_html([])):
+            self._actions(
+                page,
+                *self.SYNC_JS,
+                "await loadFolders(); assert.ok(!/progressbar|sync-t|class=\"bar/.test(every())); U.busy.onboard = true; assert.ok(!/progressbar|class=\"bar/.test(every())); delete U.busy.onboard;",
+                "folders.items = [notes({ sync_progress: busy(1, 2) })]; poll(); await loadFolders(); assert.strictEqual(open(), 0); assert.strictEqual(sent.length, 0);",
+            )
 
     def test_every_reason_code_has_plain_words(self) -> None:
         block = _js_block("var REASONS = Object.assign(Object.create(null), {", "\n  });")
@@ -774,7 +924,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "const check = async (...checks) => { answer = () => ({ body: { ok: true, passed: 1, failed: 0, checks } }); ACTS.teecheck(); await settled(); return U.errors.tee; };",
             # Doctor skips the proxy while private files stay on this Mac. That says nothing about the proxy.
             "assert.strictEqual(cfg('private_files_mode'), 'local_only');",
-            "assert.strictEqual(await check(other, null), 'Switch Private file handling to Private Cloud AI (TEE) first, then click Check connection.');",
+            "assert.strictEqual(await check(other, null), 'Switch Sensitive file handling to Private Cloud AI (TEE) first, then click Check connection.');",
             "assert.ok(!U.tee && !ready('tee')); assert.strictEqual(sent[0].path, '/v1/diagnostics/doctor');",
             "truth.private_files_mode = 'tee_or_zdr'; settle();",
             "assert.ok(/^Doctor did not check the proxy/.test(await check(other)));",
@@ -1165,6 +1315,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "(async () => {",
             "next = answer(200, { a: 1 }); assert.deepStrictEqual(await request('/v1/control/mirrors'), { a: 1 });",
             "assert.deepStrictEqual(seen[0][1].headers, { 'X-Privacy-Control-Token': 'tok' }); assert.strictEqual(seen[0][1].method, 'GET');",
+            # 202 is a success too: the work goes on in the background.
+            "next = answer(202, { ok: true }); assert.deepStrictEqual(await request('/x', {}), { ok: true, accepted: true }); seen.pop(); next = answer(200, {});",
             "await request('/v1/control/settings', { lockdown: true });",
             "assert.deepStrictEqual(seen[1][1].headers, { 'X-Privacy-Control-Token': 'tok', 'Content-Type': 'application/json' }); assert.strictEqual(seen[1][1].body, '{\"lockdown\":true}');",
             "next = answer(400, { error: { message: 'Bad value', code: 'invalid' } }); await assert.rejects(request('/x', {}), { message: 'Bad value', code: 'invalid' });",
@@ -1234,6 +1386,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             render_dashboard_html([], control_state=state, **self.LIVE),
             f"const bad = {json.dumps(bad)};",
             "folders = { state: 'error', error: bad, items: [{ project_id: bad, tracked_files: bad, strict_excluded_count: 1, strict_excluded_files: [bad], strict_reasons: { [bad]: bad }, last_sync_at: bad }] };",
+            "for (const [n, state] of ['syncing', 'error', bad].entries()) folders.items.push({ project_id: bad + n, sync_progress: { schema_version: bad, state, phase: bad, processed_files: bad, total_files: n ? bad : 7, percent: bad, started_at: bad, updated_at: bad, elapsed_s: bad, error_code: bad } });",
             "files[bad] = { show: 'all', q: bad, state: 'ready', files: [{ path: bad + '2', is_sensitive: true, reason: bad }] };",
             "feed = { state: 'error', error: bad, threads: [{ thread_key: bad, label: bad, last_at: bad, products: [bad], permanently_removed: { [bad]: 2 }, thread_url: 'https://example.com/' + bad, tool_calls: [{ tool_name: bad, blocked: true, kept_local_summary: bad }], events: [{ hidden_items: [{ label: bad, placeholder: bad, action: bad }] }] }] };",
             "for (const k of ['folder', 'gliner', 'encrypt', 'endpoints', 'selftest', 'doctor', 'bug', 'tee', 'local_chat', 'local_vision', 'custom_strip_terms', 'retention', 'folder:' + bad]) U.errors[k] = bad;",
@@ -2362,7 +2515,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
         self.assertEqual(demo_payload["control_state"]["settings"]["sandbox_harness_mode"], "portable")
         self.assertEqual(demo_payload["control_state"]["settings"]["mirror_strict_allowlist"], [])
         for label in (
-            "Private file handling",
+            "Sensitive file handling",
             "Local AI only",
             "Private Cloud AI (TEE)",
             "Frontier (Masked)",

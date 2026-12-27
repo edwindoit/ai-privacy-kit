@@ -1771,27 +1771,26 @@ def _escape_json_for_script_tag(payload: Any) -> str:
 
 
 _DASHBOARD_CSS = """
-/* Swiss Violet. Violet marks what is active. Green marks live protection. Amber marks what needs you. Red marks an error. */
+/* Ink & Plum: high contrast. Plum marks what is active. Green marks live protection. Amber marks what needs you. Red marks an error. */
 :root {
-  --bg: #f9f9fb; --surface: #ffffff; --surface-2: #f3f2f7; --border: #e4e3ec; --text: #1a1924; --muted: #616070;
-  --accent: #58489c; --accent-ink: #ffffff; --accent-soft: #efedf9;
-  /* `--good` is for dots and icons. Green text uses `--good-ink`, which stays readable on a tint. */
-  --good: #17996a; --good-ink: #11704e; --good-soft: #e8f5ef; --info: #5e658a; --info-soft: #eceef5;
-  --ask: #8a5b1c; --ask-soft: #f8f1e4; --warn: var(--ask); --warn-soft: var(--ask-soft); --danger: #a63d37;
-  --line: color-mix(in srgb, var(--border) 75%, var(--surface)); --edge: color-mix(in srgb, var(--accent) 45%, var(--border));
-  --off: #8b8998; --knob: #ffffff; --tape: #1a1924; --tape-ink: #ffffff;
-  --float: 0 10px 32px rgba(26,25,36,.16); --deep: 0 24px 70px rgba(26,25,36,.26); --scrim: rgba(26,25,36,.42);
+  --bg: #f7f5fc; --surface: #ffffff; --surface-2: #eeeaf8; --border: #bfbad4; --line: var(--border); --text: #08070d; --muted: #2d2a3a;
+  --accent: #3b1782; --accent-hover: #2b0f63; --accent-ink: #ffffff; --accent-soft: #e3dbf6; --edge: #6f51ae;
+  /* `--good` is for dots and icons. Green text uses `--good-ink`, which must stay readable on a tint. */
+  --good: #085e40; --good-ink: #085e40; --good-soft: #d5eee2; --info: #2f2b52; --info-soft: #eeeaf8;
+  --ask: #653803; --ask-soft: #fae7c8; --warn: var(--ask); --warn-soft: var(--ask-soft); --danger: #940d1b;
+  --off: #5a5570; --knob: #ffffff; --wire: #45415a; --frame: #7a63b0; --tape: #08070d; --tape-ink: #ffffff;
+  --float: 0 10px 32px rgba(8,7,13,.2); --deep: 0 24px 70px rgba(8,7,13,.32); --scrim: rgba(8,7,13,.5);
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
   color-scheme: light;
 }
 :root[data-theme="dark"] {
-  --bg: #111217; --surface: #181920; --surface-2: #22232d; --border: #2d2f3c; --text: #ececf2; --muted: #9c9db0;
-  --accent: #b8adf2; --accent-ink: #1b1733; --accent-soft: #252238;
-  --good: #45c08a; --good-ink: #45c08a; --good-soft: #1a2d28; --info: #9fa6c9; --info-soft: #232737;
-  --ask: #d9ae74; --ask-soft: #2e2820; --danger: #e59a92;
-  --off: #6f6f82; --knob: #1b1733; --tape: #ececf2; --tape-ink: #111217;
-  --float: 0 12px 36px rgba(0,0,0,.5); --deep: 0 24px 80px rgba(0,0,0,.65); --scrim: rgba(5,5,9,.64); color-scheme: dark;
+  --bg: #08070d; --surface: #13111c; --surface-2: #231f33; --border: #423d59; --text: #ffffff; --muted: #d0cce3;
+  --accent: #d1bcff; --accent-hover: #e2d5ff; --accent-ink: #0f0626; --accent-soft: #33274f; --edge: #9a83cf;
+  --good: #5ee6a9; --good-ink: #5ee6a9; --good-soft: #103528; --info: #d0cce3; --info-soft: #231f33;
+  --ask: #ffd08a; --ask-soft: #3a2c14; --danger: #ff9d96;
+  --off: #928dad; --knob: #0f0626; --wire: #b9b4d0; --frame: #8672b6; --tape: #ffffff; --tape-ink: #08070d;
+  --float: 0 12px 36px rgba(0,0,0,.6); --deep: 0 24px 80px rgba(0,0,0,.75); --scrim: rgba(0,0,0,.68); color-scheme: dark;
 }
 * { box-sizing: border-box; min-width: 0; }
 [hidden] { display: none !important; }
@@ -1820,8 +1819,8 @@ header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
 .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; flex: none; }
 .btn, .btn-primary, .btn-quiet { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 34px; padding: 4px 13px; border-radius: 8px; font-size: 13.5px; font-weight: 600; white-space: nowrap; text-decoration: none; border: 1px solid var(--border); background: var(--surface); color: var(--text); transition: background .15s, border-color .15s, color .15s; }
 .btn:hover { border-color: var(--edge); background: var(--surface-2); }
-.btn-primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; } .btn-primary:hover { filter: brightness(1.08); } .btn-primary:disabled, .btn:disabled { opacity: .6; filter: none; }
-.btn-quiet { border-color: transparent; background: none; color: var(--accent); padding: 4px 9px; } .btn-quiet:hover { background: var(--accent-soft); }
+.btn-primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; } .btn-primary:not(:disabled):hover { background: var(--accent-hover); } .btn-primary:disabled, .btn:disabled { opacity: .6; }
+.btn-quiet { border-color: transparent; background: none; color: var(--accent); padding: 4px 9px; } .btn-quiet:hover { background: var(--accent-soft); color: var(--accent-hover); }
 .btn .i, .btn-primary .i, .btn-quiet .i { width: 15px; height: 15px; }
 .btn.sm { min-height: 29px; padding: 2px 10px; font-size: 12.5px; border-radius: 7px; }
 .btn.sm.go { color: var(--accent); } .btn.sm.go:hover { background: var(--accent-soft); }
@@ -1830,11 +1829,11 @@ header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
 .icon-btn { display: inline-grid; place-items: center; flex: none; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 9px; background: none; color: var(--muted); }
 .icon-btn:hover { color: var(--accent); background: var(--accent-soft); }
 .link-btn { min-height: 24px; border: 0; background: none; padding: 0; color: var(--accent); font-weight: 600; font-size: 13px; text-align: left; text-decoration: none; }
-.link-btn:hover { text-decoration: underline; text-underline-offset: 3px; }
+.link-btn:hover { color: var(--accent-hover); text-decoration: underline; text-underline-offset: 3px; }
 .tab-nav { display: flex; align-items: center; gap: 4px; height: 46px; margin-bottom: 8px; }
 .tab-btn { flex: 1 1 auto; min-height: 34px; padding: 3px 14px; border: 0; border-radius: 8px; background: none; color: var(--muted); font-size: 14.5px; font-weight: 600; white-space: nowrap; transition: background .15s, color .15s; }
 .tab-btn:hover, .stage-nav a:hover, .filters button:hover { background: var(--surface-2); color: var(--text); }
-.tab-btn[aria-selected="true"], .stage-nav a[aria-current="true"], .filters button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+.tab-btn[aria-selected="true"], .filters button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 .tab-btn:focus-visible { outline-offset: -3px; }
 .banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 10px; padding: 9px 14px; border-radius: 10px; background: var(--ask-soft); color: var(--ask); font-size: 13.5px; } .banner > span { flex: 1 1 260px; }
 
@@ -1851,17 +1850,17 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .arch text { fill: var(--text); pointer-events: none; }
 .arch .h { font-weight: 650; font-size: 13px; } .arch .s, .arch .e { fill: var(--muted); }
 .arch .j { fill: var(--info); font-weight: 650; font-size: 13px; } .arch .x { fill: var(--muted); }
-.arch .n { fill: var(--accent); font-weight: 700; font-size: 11.5px; } .nb { fill: var(--accent-soft); stroke: color-mix(in srgb, var(--accent) 28%, var(--border)); }
-.frame { fill: var(--surface-2); stroke: color-mix(in srgb, var(--accent) 24%, var(--border)); stroke-width: 1.35; }
+.arch .n { fill: var(--accent); font-weight: 700; font-size: 11.5px; } .nb { fill: var(--accent-soft); stroke: var(--frame); }
+.frame { fill: var(--surface-2); stroke: var(--frame); stroke-width: 1.35; }
 .tag { fill: var(--surface); }
 .bx { fill: var(--surface); stroke: var(--border); stroke-width: 1.35; transition: stroke .15s, fill .15s; } .bx.dim { stroke-dasharray: 4 4; fill: none; }
-.jail { fill: color-mix(in srgb, var(--info) 7%, transparent); stroke: color-mix(in srgb, var(--info) 85%, var(--border)); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.jail { fill: color-mix(in srgb, var(--info) 7%, transparent); stroke: var(--info); stroke-width: 1.5; stroke-dasharray: 5 4; }
 .sp { fill: var(--accent-soft); }
 .g { fill: none; stroke: var(--muted); stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
-.g.m { stroke: var(--accent); } .g.b { stroke: var(--info); } .g.o { opacity: .4; } .g.w { stroke: var(--accent); stroke-width: 2.2; }
-.ln { fill: none; stroke: color-mix(in srgb, var(--muted) 65%, var(--surface)); stroke-width: 1.35; } .wire { pointer-events: none; }
+.g.m { stroke: var(--accent); } .g.b { stroke: var(--info); } .g.o { opacity: .6; } .g.w { stroke: var(--accent); stroke-width: 2.2; }
+.ln { fill: none; stroke: var(--wire); stroke-width: 1.35; } .wire { pointer-events: none; }
 .wire.now .ln { stroke: var(--accent); stroke-width: 1.75; } .arch .wire.now .e { fill: var(--accent); }
-.mk-dim { fill: color-mix(in srgb, var(--muted) 65%, var(--surface)); } .mk-now { fill: var(--accent); }
+.mk-dim { fill: var(--wire); } .mk-now { fill: var(--accent); }
 .node { cursor: pointer; outline: none; }
 .node:hover .bx, .node:hover .frame { stroke: var(--edge); }
 /* Only the active stage has a solid badge. */
@@ -1875,12 +1874,14 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 /* On a phone the links wrap to two rows, so nothing hides behind a sideways scroll. */
 .stage-nav { display: flex; flex-wrap: wrap; gap: 4px; }
 .stage-nav a { flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 34px; padding: 3px 10px 3px 8px; border-radius: 8px; color: var(--muted); font-size: 13px; font-weight: 600; text-decoration: none; white-space: nowrap; transition: background .15s, color .15s; }
+/* The active stage is a solid pill, and its number is inverted. */
+.stage-nav a[aria-current="true"] { background: var(--accent); color: var(--accent-ink); } .stage-nav a[aria-current="true"]:hover { background: var(--accent-hover); }
 
 .stage, .card { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 9px 18px 4px; }
 .stage + .stage { margin-top: 10px; } .card { padding-top: 0; }
 .stage-head { display: flex; align-items: center; gap: 9px; min-height: 34px; margin-bottom: 5px; }
 .num { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-size: 13px; font-weight: 700; transition: background .15s, color .15s; }
-.num.now, .stage-nav a[aria-current="true"] .num, .sr.next .num { background: var(--accent); color: var(--accent-ink); } .stage-nav .num { width: 20px; height: 20px; font-size: 11.5px; }
+.num.now, .sr.next .num { background: var(--accent); color: var(--accent-ink); } .stage-nav a[aria-current="true"] .num { background: var(--accent-ink); color: var(--accent); } .stage-nav .num { width: 20px; height: 20px; font-size: 11.5px; }
 
 /* One setting is one row. */
 .row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 18px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
@@ -1904,7 +1905,7 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 
 /* Model status */
 .eng { display: inline-flex; align-items: center; gap: 7px; min-height: 30px; max-width: 100%; padding: 2px 10px 2px 4px; border: 0; border-radius: 8px; background: var(--surface-2); color: var(--text); font-size: 13px; font-weight: 600; line-height: 1.2; white-space: nowrap; transition: background .15s, opacity .15s; }
-.route.on .eng { background: var(--surface); } .eng:hover, .eng[aria-expanded="true"], .route.on .eng:hover { background: var(--accent-soft); }
+.route.on .eng, .route.on .b-main { background: var(--surface); } .eng:hover, .eng[aria-expanded="true"] { background: var(--accent-soft); } .route.on .eng:hover { background: var(--surface-2); }
 .tile { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: var(--accent-soft); color: var(--accent); } .eng .tile { background: var(--surface); } .tile .i { width: 14px; height: 14px; }
 .nm { overflow: hidden; text-overflow: ellipsis; } .nm.m { font-family: var(--mono); font-size: 12.3px; letter-spacing: -.01em; }
 .st { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--good-ink); } .st .dot { color: var(--good); } .st.ask, .st.ask .dot { color: var(--ask); } .st.idle, .st.idle .dot { color: var(--muted); }
@@ -1914,14 +1915,14 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .seg button { flex: 1 1 auto; min-height: 28px; padding: 2px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 13px; font-weight: 600; line-height: 1.2; white-space: nowrap; transition: background .15s, color .15s; }
 .seg button:not([aria-pressed="true"]):not(:disabled):hover { color: var(--text); }
 .seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
-/* Off is quiet, "ask first" is a soft violet, and on is solid. */
+/* Off is quiet, "ask first" is a soft plum, and on is solid. */
 .seg button[data-tone="off"][aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: 0 0 0 1px var(--border); } .seg button[data-tone="ask"][aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); box-shadow: inset 0 0 0 1px var(--edge); }
 .seg button:disabled, .switch:disabled { opacity: .55; }
 .seg.sm { padding: 2px; } .seg.sm button { min-height: 24px; padding: 1px 9px; font-size: 12.5px; }
 .switch { flex: none; position: relative; width: 42px; height: 25px; padding: 0; border: 0; border-radius: 99px; background: var(--off); transition: background .18s; }
 .switch::before { content: ""; position: absolute; inset: -9px; }
-.switch::after { content: ""; position: absolute; top: 3.5px; left: 3.5px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: transform .18s; }
-.switch[aria-checked="true"] { background: var(--accent); } .switch[aria-checked="true"]::after { background: var(--knob); transform: translateX(17px); }
+.switch::after { content: ""; position: absolute; top: 3.5px; left: 3.5px; width: 18px; height: 18px; border-radius: 50%; background: var(--knob); transition: transform .18s; }
+.switch[aria-checked="true"] { background: var(--accent); } .switch[aria-checked="true"]::after { transform: translateX(17px); }
 
 .radio { flex: none; display: block; width: 16px; height: 16px; border: 1.5px solid var(--off); border-radius: 50%; background: var(--surface); }
 [aria-checked="true"] > .radio { border: 5px solid var(--accent); }
@@ -1929,7 +1930,7 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .routes { margin-inline: -10px; } .route, .ag { position: relative; padding-inline: 10px; border-radius: 8px; }
 .route + .route::before, .ag + .ag::before { content: ""; position: absolute; inset: 0 10px auto; border-top: 1px solid var(--line); }
 .route { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 3px 10px; transition: background .15s; }
-.route:not(.static):hover { background: color-mix(in srgb, var(--surface-2) 60%, transparent); } .route.on, .route.on:hover { background: color-mix(in srgb, var(--accent-soft) 60%, transparent); }
+.route:not(.static):hover { background: var(--surface-2); } .route.on, .route.on:hover { background: var(--accent-soft); }
 .route.on::before, .route.on + .route::before { border-color: transparent; }
 .route-b { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: center; gap: 10px; min-height: 42px; padding: 6px 0; border: 0; background: none; text-align: left; }
 .route-s { display: grid; grid-template-columns: 22px minmax(0, 1fr); align-items: center; gap: 10px; min-height: 42px; padding: 6px 0; } .route.off .tile { background: var(--surface-2); color: var(--muted); }
@@ -1951,8 +1952,8 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .fold-n { min-height: 26px; padding: 0; border: 0; background: none; font-size: 14px; font-weight: 650; text-align: left; overflow-wrap: anywhere; } .fold-n:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
 .fold-h .icon-btn { width: 28px; height: 28px; } .fold-h .icon-btn .i { width: 14px; height: 14px; }
 .cnts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 7px; }
-.cnt { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 4px 11px; border: 0; border-radius: 8px; background: color-mix(in srgb, var(--surface-2) 70%, transparent); font-size: 13px; color: var(--muted); text-align: left; transition: background .15s; } .cnt b { font-weight: 650; color: var(--text); font-variant-numeric: tabular-nums; } .cnt .line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cnt:hover { background: var(--surface-2); } .cnt[aria-expanded="true"] { background: var(--accent-soft); } .cnt .ch { width: 11px; height: 11px; margin-left: auto; stroke-width: 2.6; transition: transform .15s; } .cnt[aria-expanded="true"] .ch { transform: rotate(90deg); }
+.cnt { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 4px 11px; border: 0; border-radius: 8px; background: var(--surface-2); font-size: 13px; color: var(--muted); text-align: left; transition: background .15s; } .cnt b { font-weight: 650; color: var(--text); font-variant-numeric: tabular-nums; } .cnt .line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cnt:hover, .cnt[aria-expanded="true"] { background: var(--accent-soft); } .cnt .ch { width: 11px; height: 11px; margin-left: auto; stroke-width: 2.6; transition: transform .15s; } .cnt[aria-expanded="true"] .ch { transform: rotate(90deg); }
 .cnt .dot { color: var(--off); } .cnt.private .dot { color: var(--accent); } .cnt.blocked .dot { color: var(--text); }
 .explorer { margin: 6px 0 2px; padding: 8px 12px 4px; border-radius: 9px; background: color-mix(in srgb, var(--surface-2) 60%, transparent); }
 .ex-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 4px; } .ex-bar .seg { background: var(--surface); } .ex-bar form { flex: 1 1 180px; display: flex; gap: 6px; }
@@ -1977,10 +1978,13 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .need-s { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 5px 8px; }
 .steps { display: grid; gap: 5px; } .steps > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-height: 32px; }
 .bar { grid-column: 1 / -1; height: 5px; border-radius: 99px; background: var(--surface-2); overflow: hidden; } .bar i { display: block; height: 100%; width: 38%; border-radius: 99px; background: var(--accent); animation: slide 1.1s ease-in-out infinite; }
+/* The gateway knows how far it is: a still bar that grows. */
+.bar.at i { width: 0; min-width: 5px; animation: none; transition: width .6s ease-out; } .fold-c > .bar { margin: 7px 0 2px; } .sync-t, .dirs .sync-t { color: var(--accent); font-weight: 600; font-variant-numeric: tabular-nums; }
+.sync-e { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 5px; font-size: 13px; color: var(--ask); } .sync-e > .i { width: 15px; height: 15px; color: var(--ask); } .sync-e > span { flex: 1 1 200px; } .sync-e code { color: var(--muted); }
 @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(270%); } }
 .prompt { margin: 8px 0 0; padding: 10px 13px; max-height: 340px; overflow: auto; border: 1px solid var(--border); border-radius: 9px; background: var(--bg); font-family: var(--mono); font-size: 12.3px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
 
-/* Cloud provider privacy: one short checklist for each AI provider, and one line when it is done. Violet is your own tick, green is a check by Privacy Shield, amber needs you. */
+/* Cloud provider privacy: one short checklist for each AI provider, and one line when it is done. Plum is your own tick, green is a check by Privacy Shield, amber needs you. */
 .ret { padding: 9px 0 8px; } .ret + .ret { border-top: 1px solid var(--line); } .ret h4 { font-size: 14px; font-weight: 650; }
 .cks { margin: 1px 0 0; padding: 0; list-style: none; font-size: 13.5px; } .cks > li { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0 10px; } .cks .ck { margin-top: 7.5px; } .ck-t, .ck-b > span + span { padding: 6px 0; line-height: 20px; } .cks .btn { margin-top: 1.5px; } .cks .d { white-space: nowrap; } .cks .hint { display: block; white-space: normal; overflow-wrap: anywhere; }
 .ck { flex: none; display: grid; place-items: center; width: 17px; height: 17px; border: 1.5px solid var(--off); border-radius: 5px; background: var(--surface); color: transparent; transition: background .15s, border-color .15s; } .ck .i { width: 11px; height: 11px; stroke-width: 3.2; }
@@ -2042,7 +2046,7 @@ summary::-webkit-details-marker { display: none; } summary .ch { width: 11px; he
 .do { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 8px 0 2px; }
 .mini { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 7px; margin: 12px 0 4px; font-size: 13px; } .mini b { font-weight: 650; } .mini span:not(.badge) { color: var(--muted); } .sr-h + .mini { margin-top: 0; }
 .tl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 14px; margin: 0 0 4px; padding: 0; list-style: none; font-size: 13.5px; } .tl li { display: flex; align-items: center; gap: 8px; } .tl .i { width: 16px; height: 16px; color: var(--accent); }
-.dirs { display: grid; margin: 0 0 8px; padding: 0; list-style: none; } .dirs li { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 9px; min-height: 34px; padding: 3px 0; font-size: 13.5px; } .dirs li + li { border-top: 1px solid var(--line); } .dirs .i { width: 15px; height: 15px; color: var(--accent); } .dirs .d { margin-left: auto; }
+.dirs { display: grid; margin: 0 0 8px; padding: 0; list-style: none; } .dirs li { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 9px; min-height: 34px; padding: 3px 0; font-size: 13.5px; } .dirs li + li { border-top: 1px solid var(--line); } .dirs .i { width: 15px; height: 15px; color: var(--accent); } .dirs .d { margin-left: auto; } .dirs .i.ask { color: var(--ask); } .dirs .bar { flex: 1 1 100%; margin-bottom: 4px; } .dirs .sync-e { flex: 1 1 100%; margin: 0 0 4px 24px; } .dirs .sync-e > .i { display: none; } .dirs + .d { margin: -2px 0 8px; }
 /* The proof line: a small worked example that follows your choices. */
 .proof { margin-top: 8px; padding: 6px 12px; border-radius: 8px; background: var(--surface); font-size: 12.8px; line-height: 1.75; }
 .ex { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 0 10px; } .ex dt { color: var(--muted); }
@@ -2085,7 +2089,7 @@ dialog.askbox { width: min(460px, calc(100vw - 28px)); padding: 18px 20px 16px; 
   .guide-r .btn-primary { flex: 1 1 100%; min-height: 38px; } .fold-h .end { flex-basis: 100%; margin-left: 0; }
 }
 @media (max-width: 600px) { html { scroll-padding-top: 84px; } }  /* The stage bar has two rows. */
-@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } .bar:not(.at) i { width: 100%; opacity: .6; } }
 """
 
 _DASHBOARD_JS = r"""
@@ -2115,7 +2119,7 @@ _DASHBOARD_JS = r"""
 
   // The project page comes from the installed package. A checkout that is not installed has none, so the text then stays general.
   var REPO = /^https:/.test(safeUrl(D.repo_url)) ? safeUrl(D.repo_url).replace(/\/$/, "") : "";
-  var AGENT_PROMPT = "Help me install and set up Privacy Shield using `" + (REPO ? REPO + "/blob/main/llms-install.md`" : "llms-install.md` in the `ai-privacy-kit` folder") + ". Walk me through it one step at a time in plain English (no jargon), explain what you did, and ask before each change.";
+  var AGENT_PROMPT = "Install and start Privacy Shield using `" + (REPO ? REPO + "/blob/main/llms-install.md`" : "llms-install.md` in the `ai-privacy-kit` folder") + ". Explain how it works in plain English, show me one quick checklist of the folders, models, and AI apps you can set up for me, and wait for my choices before downloading anything or changing my setup.";
   var HOSTNAME = (typeof location !== "undefined" && location && typeof location.hostname === "string") ? location.hostname.toLowerCase() : "";
   var REMOTE = Boolean(HOSTNAME && HOSTNAME !== "127.0.0.1" && HOSTNAME !== "localhost" && HOSTNAME !== "::1" && HOSTNAME !== "[::1]");
   var THIS_MAC = REMOTE ? "the host Mac" : "this Mac";
@@ -2264,7 +2268,7 @@ _DASHBOARD_JS = r"""
   var GUIDES = {
     newmean: function () { return ["Install newmean-pii", "One small download (11 MB). It runs " + ON_HOST + ". Use one of these commands, then restart Privacy Shield." + INSTALL_AT, cmdBox(installCmd("uv tool install", "recommended")) + cmdBox(installCmd("pip install", "recommended")) + recheck("newmean")]; },
     gliner: function () { return ["Install GLiNER", "Optional, about 1 GB. It learns new names from your notes, " + ON_HOST + ". Run this, then restart Privacy Shield." + INSTALL_AT, cmdBox(installCmd("uv tool install", "recommended,gliner")) + recheck("gliner")]; },
-    chat: function () { return ["Local AI model", "Reads private files " + ON_HOST + ", and scans edits before you apply them.", endpointForm("chat")]; },
+    chat: function () { return ["Local AI model", "Reads sensitive files " + ON_HOST + ", and scans edits before you apply them.", endpointForm("chat")]; },
     vision: function () { return ["Local vision model", "Looks at images, screenshots, websites, and apps " + ON_HOST + ".", endpointForm("vision")]; },
     browser: function () { return ["Browser driver", "Opens websites in a separate browser " + ON_HOST + ". Run this, then check again." + RUN_ON_HOST, cmdBox(cap("browser_driver").install_command || "npm install -g playwright && playwright install chromium") + recheck("browser")]; },
     perm: function () {
@@ -2275,7 +2279,7 @@ _DASHBOARD_JS = r"""
     },
     tee: function () {
       var id = teeId(), t = TEES[id], opts = [["tinfoil", "Tinfoil"], ["maple", "Maple"], ["custom_tee_proxy", "Custom proxy"]].concat(legacyTee() ? [["openrouter_tee", "OpenRouter", "ask"]] : []);
-      return ["Private Cloud AI (TEE)", legacyTee() ? "OpenRouter can read the text before it reaches the enclave. Pick Tinfoil or Maple for private files." : t.d, '<div class="full">' + seg("Private Cloud AI provider", "provider", id, opts, "sm") + (t.cmds.length ? '<div class="cmds gap">' + t.cmds.map(cmdBox).join("") + "</div>" : "") +
+      return ["Private Cloud AI (TEE)", legacyTee() ? "OpenRouter can read the text before it reaches the enclave. Pick Tinfoil or Maple for sensitive files." : t.d, '<div class="full">' + seg("Private Cloud AI provider", "provider", id, opts, "sm") + (t.cmds.length ? '<div class="cmds gap">' + t.cmds.map(cmdBox).join("") + "</div>" : "") +
         (id === "custom_tee_proxy" ? '<form class="add-form gap" data-form="teeurl"><input class="line-in" type="text" name="q" value="' + escHtml(cfg("tee_proxy_url") || "") + '" placeholder="http://127.0.0.1:3301/v1" aria-label="Proxy address" autocomplete="off" spellcheck="false"><button type="submit" class="btn sm">Save</button></form>' : "") + errorOf("tee") + '</div><span class="st ' + teeState()[0] + '" role="status"><span class="dot"></span>' + escHtml(teeState()[1]) + "</span>" +
         (legacyTee() ? "" : '<button type="button" class="btn-primary end"' + act("teecheck") + (U.busy.doctor ? " disabled" : "") + ">" + (U.busy.doctor ? "Checking\u2026" : "Check connection") + "</button>")];
     }
@@ -2321,7 +2325,7 @@ _DASHBOARD_JS = r"""
   // ---- Folders and the live file explorer ----
   var REASONS = Object.assign(Object.create(null), {
     blood_dosage: "Medical", clinical_terms: "Medical", iban: "Bank account", national_id: "National ID", payment_card: "Payment card", tax_finance: "Tax and finance", legal_hr: "Legal and HR",
-    personal_note: "Personal diary", strict_folder: "Sensitive folder", explicit_strict_tag: "Tagged as private", manual_sensitive: "Marked by you", sensitive_content: "Sensitive content"
+    personal_note: "Personal diary", strict_folder: "Sensitive folder", explicit_strict_tag: "Tagged as sensitive", manual_sensitive: "Marked by you", sensitive_content: "Sensitive content"
   });
   function reasonText(code) { return REASONS[code] || REASONS.sensitive_content; }
   function privMode() { return cfg("private_files_mode") === "tee_or_zdr" ? "tee" : "local"; }
@@ -2330,6 +2334,26 @@ _DASHBOARD_JS = r"""
   function counts(m) { return { normal: num(m.tracked_files), private: num(m.strict_excluded_count), blocked: num(m.locked_secret_files_count) }; }
   function totalPrivate() { return folders.items.reduce(function (n, m) { return n + num(m.strict_excluded_count); }, 0); }
   function folderBy(id) { return folders.items.filter(function (m) { return m.project_id === id; })[0]; }
+
+  // Background sync: the gateway counts the files, and the row of that folder shows the count. Nothing else on the page waits for it.
+  function progress(m) { return obj(obj(m).sync_progress); }
+  function syncing(m) { return progress(m).state === "syncing"; }
+  function stopped(m) { return progress(m).state === "error"; }
+  function syncDone(p) { return num(p.total_files) ? Math.min(100, num(p.percent)) : 0; }
+  function syncText(p) {
+    var total = num(p.total_files);
+    return !total ? "Scanning folder\u2026" : (p.phase === "committing" ? "Finishing\u2026 " : "Syncing\u2026 ") + Math.min(num(p.processed_files), total).toLocaleString("en-US") + " / " + total.toLocaleString("en-US") + " \u00b7 " + syncDone(p) + "%";
+  }
+  function syncBar(m) {
+    var p = progress(m), done = syncDone(p), counted = num(p.total_files) > 0;
+    return '<div class="bar' + (counted ? " at" : "") + '" role="progressbar" aria-label="Sync of ' + escHtml(m.project_id) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + done + '" aria-valuetext="' + escHtml(syncText(p)) + '"><i' + (counted ? ' style="width:' + done + '%"' : "") + "></i></div>";
+  }
+  function retry(id) { return '<button type="button" class="btn sm"' + act("resync", id) + (work[id] ? " disabled" : "") + ">Retry</button>"; }
+  function syncError(m) {
+    var code = progress(m).error_code;
+    return '<div class="sync-e" role="status">' + ic("warn") + "<span>The sync stopped before it was done. Your own files did not change." + (typeof code === "string" && code ? " <code>" + escHtml(clip(code, 60)) + "</code>" : "") + "</span>" + retry(m.project_id) + "</div>";
+  }
+  function foundText(m) { return "**" + m.project_id + "**: " + plural(num(m.tracked_files), "file", "files") + " masked, " + plural(num(m.strict_excluded_count), "sensitive file", "sensitive files") + " found"; }
 
   // Your own choice for one exact file wins over a pattern, and a pattern wins over the scan.
   function markedAs(f) {
@@ -2340,7 +2364,7 @@ _DASHBOARD_JS = r"""
   function fileRows(m, x) {
     var known = Object.create(null), rows = [];
     list(x.files).forEach(function (f) { if (f && typeof f.path === "string" && !known[f.path]) { known[f.path] = true; rows.push(f); } });
-    // The gateway lists at most 200 files at a time, but it always knows every private file.
+    // The gateway lists at most 200 files at a time, but it always knows every sensitive file.
     var why = obj(m.strict_reasons), q = (x.q || "").toLowerCase();
     list(m.strict_excluded_files).forEach(function (p) {
       if (typeof p !== "string" || known[p] || why[p] === "hard_secret" || why[p] === "hard_floor_secret_blocked" || (q && p.toLowerCase().indexOf(q) < 0)) return;
@@ -2353,7 +2377,7 @@ _DASHBOARD_JS = r"""
     var id = m.project_id;
     if (x.show === "blocked") return '<div class="explorer">' + note("", "lock", "Files with passwords, keys, and recovery codes are always blocked. No AI reads them, so they are not listed here.") + "</div>";
     var rows = fileRows(m, x), shown = rows.slice(0, 200);
-    return '<div class="explorer" data-folder="' + escHtml(id) + '"><div class="ex-bar">' + seg("Show files", "show:" + id, x.show, [["private", "Private"], ["normal", "Normal"], ["all", "All"]], "sm") + '<form data-form="find:' + escHtml(id) + '"><input class="line-in" type="search" name="q" maxlength="120" placeholder="Find a file" aria-label="Find a file in ' + escHtml(id) + '" autocomplete="off" spellcheck="false"><button type="submit" class="btn sm">Find</button></form></div>' +
+    return '<div class="explorer" data-folder="' + escHtml(id) + '"><div class="ex-bar">' + seg("Show files", "show:" + id, x.show, [["private", "Sensitive"], ["normal", "Normal"], ["all", "All"]], "sm") + '<form data-form="find:' + escHtml(id) + '"><input class="line-in" type="search" name="q" maxlength="120" placeholder="Find a file" aria-label="Find a file in ' + escHtml(id) + '" autocomplete="off" spellcheck="false"><button type="submit" class="btn sm">Find</button></form></div>' +
       (x.state === "loading" && !rows.length ? '<div class="note">Reading the file list\u2026</div>' : x.state === "error" ? note("ask", "warn", x.error) : !rows.length ? '<div class="note">' + (x.q ? "No file matches." : "No files here.") + "</div>" :
         '<ul class="files">' + shown.map(function (f) {
           var to = markedAs(f);
@@ -2361,12 +2385,16 @@ _DASHBOARD_JS = r"""
         }).join("") + "</ul>") + (rows.length >= 200 ? '<div class="d gap">Showing 200 files. Use Find to see others.</div>' : "") + '<div class="d gap">A change here applies to files with the same path in every folder, after a short sync.</div></div>';
   }
   function folderBlock(m) {
-    var id = m.project_id, c = counts(m), x = files[id], show = x && x.show, w = work[id], name = { normal: "Normal", private: "Private", blocked: "Blocked" };
+    var id = m.project_id, c = counts(m), x = files[id], show = x && x.show, w = work[id], live = syncing(m), off = w ? " disabled" : "", name = { normal: "Normal", private: "Sensitive", blocked: "Blocked" };
     var to = { normal: "masked copy", private: privReady() ? privName() : "", blocked: "never read by AI" };
-    return '<div class="fold-c" data-key="f-' + escHtml(id) + '"><div class="fold-h">' + ic("folder") + '<button type="button" class="fold-n"' + act("explore", id + "\nall") + ' title="Show the files">' + escHtml(id) + "</button>" + (m.encrypted ? badge("good", "Encrypted", "lock") : "") + '<span class="end">' + escHtml(w === "sync" ? "Syncing\u2026" : m.last_sync_at ? "Synced " + ago(m.last_sync_at) : "Not synced yet") +
-      '<button type="button" class="btn sm"' + act("resync", id) + (w ? " disabled" : "") + '>Resync</button><button type="button" class="icon-btn"' + act("unsync", id) + (w ? " disabled" : "") + ' aria-label="Stop syncing ' + escHtml(id) + '" title="Stop syncing">' + ic("close") + '</button></span></div><div class="cnts">' + ["normal", "private", "blocked"].map(function (k) {
+    var state = live ? '<span class="sync-t">' + escHtml(syncText(progress(m))) + "</span>" : escHtml(w === "sync" ? "Syncing\u2026" : m.last_sync_at ? "Synced " + ago(m.last_sync_at) : "Not synced yet");
+    return '<div class="fold-c" data-key="f-' + escHtml(id) + '"><div class="fold-h">' + ic("folder") + '<button type="button" class="fold-n"' + act("explore", id + "\nall") + ' title="Show the files">' + escHtml(id) + "</button>" + (m.encrypted ? badge("good", "Encrypted", "lock") : "") + '<span class="end">' + state +
+      // While a folder syncs, its row shows only the count. The buttons come back after that.
+      (live || stopped(m) ? "" : '<button type="button" class="btn sm"' + act("resync", id) + off + ">Resync</button>") + (live ? "" : '<button type="button" class="icon-btn"' + act("unsync", id) + off + ' aria-label="Stop syncing ' + escHtml(id) + '" title="Stop syncing">' + ic("close") + "</button>") + "</span></div>" + (live ? syncBar(m) : stopped(m) ? syncError(m) : "") +
+      // A folder that is new has no numbers yet.
+      ((live || stopped(m)) && !m.last_sync_at ? "" : '<div class="cnts">' + ["normal", "private", "blocked"].map(function (k) {
         return '<button type="button" class="cnt ' + k + '" aria-expanded="' + (show === k) + '"' + act("explore", id + "\n" + k) + '><span class="dot"></span><span class="line">' + name[k] + " <b>" + c[k].toLocaleString("en-US") + "</b>" + (to[k] ? " \u00b7 " + to[k] : "") + "</span>" + ic("right", "ch") + "</button>";
-      }).join("") + "</div>" + errorOf("folder:" + id) + explorer(m) + "</div>";
+      }).join("") + "</div>") + errorOf("folder:" + id) + explorer(m) + "</div>";
   }
   function addFolder(where) {
     if (U.adding !== where) return '<button type="button" class="btn-quiet"' + act("adding", where) + ">" + ic("plus") + "Add folder</button>";
@@ -2378,21 +2406,23 @@ _DASHBOARD_JS = r"""
     if (folders.state === "error") return '<div class="fold-c">' + note("ask", "warn", folders.error) + "</div>";
     return folders.items.length ? "" : '<div class="fold-c d">' + (LIVE || D.is_demo ? "No folders yet. Your AI sees no files until you add one." : "A shared copy does not show folders.") + "</div>";
   }
-  var PRIV_BLOCKED = "Private files stay blocked from cloud until you connect Local AI or Private Cloud AI (TEE).";
+  var PRIV_BLOCKED = "Sensitive files stay blocked from cloud until you connect Private Cloud AI (TEE) or Local AI.";
+  // Private Cloud AI comes first: it is strong enough for good answers, and it stays encrypted. The default is still Local AI until you choose.
+  var TEE_COST = { tinfoil: " $0/mo, pay as you go.", maple: " Included in Maple Pro ($20/mo)." };
   function privList(where) {
     var mode = privMode(), off = held("private_files_mode") ? " disabled" : "";
-    return '<div class="routes gap" role="radiogroup" aria-label="Private file handling">' + [
-      ["local", "Local AI only", "Private files stay " + ON_HOST + ".", "chat"],
-      ["tee", "Private Cloud AI (TEE)", legacyTee() ? "OpenRouter can read the text first. Pick Tinfoil or Maple." : (REMOTE ? "The host Mac" : "This Mac") + " encrypts private files for " + TEES[teeId()].box + ". Stronger answers, no heavy local RAM.", "tee"]
+    return '<div class="routes gap" role="radiogroup" aria-label="Sensitive file handling">' + [
+      ["tee", "Private Cloud AI (TEE)", legacyTee() ? "OpenRouter can read the text first. Pick Tinfoil or Maple." : "Strong enough to keep full quality. " + (REMOTE ? "The host Mac" : "This Mac") + " encrypts sensitive files first, and only " + TEES[teeId()].box + " can read them." + lookup(TEE_COST, teeId(), ""), "tee"],
+      ["local", "Local AI only", "Sensitive files stay strictly " + ON_HOST + ". Quality depends on your local model.", "chat"]
     ].map(function (r) {
       var on = mode === r[0];
-      return '<div class="route' + (on ? " on" : "") + '"><button type="button" class="route-b" role="radio" aria-checked="' + on + '"' + act("priv:" + where, r[0]) + off + '><span class="radio"></span><span class="route-t"><b>' + r[1] + "</b><span>" + escHtml(r[2]) + "</span></span></button>" + pill(r[3], where) + guide(r[3], where) + "</div>";
+      return '<div class="route' + (on ? " on" : "") + '"><button type="button" class="route-b" role="radio" aria-checked="' + on + '"' + act("priv:" + where, r[0]) + off + '><span class="radio"></span><span class="route-t"><b>' + r[1] + "</b>" + (r[0] === "tee" && !legacyTee() ? badge("main", "Recommended") : "") + "<span>" + escHtml(r[2]) + "</span></span></button>" + pill(r[3], where) + guide(r[3], where) + "</div>";
     }).join("") + "</div>" + (legacyTee() && mode === "tee" ? note("ask", "warn", "**Not verified E2EE.** OpenRouter only declares its enclave; " + THIS_MAC + " cannot check it. Pick Tinfoil or Maple.") : "");
   }
   function stage2() {
     return '<div class="row"><div><div class="ttl">' + ic("folder") + '<h3>Synced folders</h3></div><div class="d">Your AI works on a masked copy. Select a folder to see its files.</div></div>' + (U.adding === "dash" ? "" : addFolder("dash")) + (U.adding === "dash" ? '<div class="full">' + addFolder("dash") + "</div>" : "") + (U.modal ? "" : '<div class="full">' + errorOf("folder") + "</div>") + "</div>" +
       folderNote() + folders.items.map(folderBlock).join("") +
-      row({ ico: "filelock", t: "Private file handling", b: badge("main", plural(totalPrivate(), "private file", "private files")), d: privReady() ? "Medical, legal, tax, and credential files never go to regular cloud AI, not even masked." : PRIV_BLOCKED, full: privList("s2") });
+      row({ ico: "filelock", t: "Sensitive file handling", b: badge("main", plural(totalPrivate(), "sensitive file", "sensitive files")), d: privReady() ? "Health, tax, banking, and legal files never go to regular cloud AI, not even masked." : PRIV_BLOCKED, full: privList("s2") });
   }
 
   // ---- Safe Tools: five rows with the same shape ----
@@ -2527,7 +2557,7 @@ _DASHBOARD_JS = r"""
   // ---- The flow map ----
   var STAGES = [null,
     { short: "Masking", title: "Masking", info: "Stand-ins look like `PERSON_1`. Your real names come back " + ON_HOST + " when the answer returns." },
-    { short: "Folders", title: "Folders & Private Files", info: "Your AI works on a masked copy of each folder. Private and blocked files are never in that copy." },
+    { short: "Folders", title: "Folders & Sensitive Files", info: "Your AI works on a masked copy of each folder. Sensitive and blocked files are never in that copy." },
     { short: "Safe Tools", title: "Safe Tools", info: "Each tool runs " + ON_HOST + " or logged-out. Results are masked before cloud AI sees them." },
     { short: "Agents & Guard", title: "Agents & Final Guard", info: "Every agent works in the same offline sandbox. The Final Outbound Guard checks each request one last time." },
     { short: "Review & Apply", title: "Review & Apply", info: "Edits are made in the safe copy. Real names are restored only when you approve." }
@@ -2561,11 +2591,11 @@ _DASHBOARD_JS = r"""
     if (lane === "local") out = B(tee ? right : wide, "cloud", tee ? "Regular cloud AI: off" : "Cloud AI: off", ["prompts stay " + ON_HOST], 0, "dim");
     else if (lane === "tee") out = B(wide, "tee", "Private Cloud AI (TEE)", [ready("tee") ? "all prompts, encrypted " + ON_HOST : legacyTee() ? "all prompts, not verified by " + THIS_MAC : "not checked yet"], 0);
     else front = spot(4, act("retention"), "Go to Cloud provider privacy in stage 4. Frontier (Masked) sees stand-ins only." + (cloud ? " Cloud privacy: " + cloud + "." : ""), B(tee ? right : wide, "cloud", "Frontier (Masked)", ["sees stand-ins only"].concat(cloud ? "cloud privacy: " + cloud : []), 0) + G("right", 376, 609, 13));
-    if (tee && lane !== "tee") { out += B(small, "tee", "Private Cloud (TEE)", ["private files, encrypted"], 0); wires += wire("enclave", "M190 544V595", [181, 575, "private files", "end"], null, 1); }
+    if (tee && lane !== "tee") { out += B(small, "tee", "Private Cloud (TEE)", ["sensitive files, encrypted"], 0); wires += wire("enclave", "M190 544V595", [181, 575, "sensitive files", "end"], null, 1); }
     if (lane !== "local") wires += wire("cloud", "M300 544V595", [311, 575, lane === "tee" ? "masked" : "stand-ins only"], null, 1);
     return '<svg class="arch" viewBox="0 0 420 ' + (606 + tall) + '" role="group" aria-label="Privacy Shield flow with five stages"><defs>' + ["dim", "now"].map(function (k) { return '<marker id="mk-' + k + '" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="mk-' + k + '" d="M0 0L10 5L0 10z"></path></marker>'; }).join("") + "</defs>" +
       node(1, "Secrets always blocked, " + words + " on your blocklist", R([11, 11, 398, 508], "frame", 14) + G("shield", 26, 19, 18, "m") + T(50, 33, "h", "Privacy Shield \u00b7 " + ON_HOST) + R([24, 41, 34 + head.length * 6.15, 23], "tag", 11) + G("lock", 31, 45, 14, "m") + T(50, 57, "s", head) + N(1, [11, 11])) +
-      node(2, dirs + ". Private files: " + where, B([20, 74, 204, 104], "folder", "Your folders", [clip(dirs, 29)], 2) + R(P, "sp", 10) + G(tee ? "tee" : ok ? "chip" : "lock", 38, 141, 16, "m") + T(61, 145, "s", "Private files") + T(61, 162, "h", where)) +
+      node(2, dirs + ". Sensitive files: " + where, B([20, 74, 204, 104], "folder", "Your folders", [clip(dirs, 29)], 2) + R(P, "sp", 10) + G(tee ? "tee" : ok ? "chip" : "lock", 38, 141, 16, "m") + T(61, 145, "s", "Sensitive files") + T(61, 162, "h", where)) +
       node(4, "Your AI agent in an offline sandbox, then the Final Outbound Guard",
         R([20, 306, 380, 110], "jail", 12) + G("box", 54, 313, 16, "b") + T(75, 326, "j", "Full Sandbox, offline") + T(236, 326, "x", "\u2715 internet") + B([30, 338, 196, 66], "term", "Your AI agent", ["works on a masked copy", cfg("sandbox_allow_subagents") !== false ? "subagents allowed" : "no subagents"], 0) + N(4, [20, 306]) +
         B([20, 456, 96, 56], "user", "You", ["your prompt"], 0) + B([164, 456, 236, 84], "gate", "Final Outbound Guard", ["last check " + ON_HOST, "blocks any surviving secret", "always on"], 0) + out) +
@@ -2614,9 +2644,15 @@ _DASHBOARD_JS = r"""
     var ex = sample(), tee = privMode() === "tee", ok = privReady(), soft = !autoMask() ? "and entries on your blocklist" : finds() ? "emails, and names" : "emails, and clearly labeled names";
     var one = !ready("newmean") ? '<div class="do"><button type="button" class="' + (finds() ? "btn" : "btn-primary cta") + '"' + act("guide", "newmean|setup") + ' aria-expanded="' + (U.guide === "newmean|setup") + '">Install newmean-pii (11 MB)</button><span class="d">Recommended extra local detector. Catches unlabeled names, companies, and places.</span></div>' + guide("newmean", "setup") :
       runs("newmean") ? '<div class="do">' + badge("good", "newmean-pii is on", "check") + '<button type="button" class="link-btn"' + act("det:newmean", "off") + ">Turn off</button></div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("det:newmean", "on") + '>Turn on newmean-pii</button><span class="d">' + (autoMask() ? "Installed extra local detector. Catches unlabeled names, companies, and places." : "Installed. This also turns on auto-mask.") + "</span></div>";
-    var found = folders.items.length ? '<ul class="dirs">' + folders.items.slice(0, 6).map(function (m) { var c = counts(m); return "<li>" + ic("check") + "<b>" + escHtml(m.project_id) + '</b><span class="d">' + (work[m.project_id] ? "Scanning\u2026" : plural(c.normal, "file", "files") + " masked \u00b7 Private " + c.private.toLocaleString("en-US") + (ok ? " \u00b7 " + privName() : "")) + "</span></li>"; }).join("") + (folders.items.length > 6 ? '<li><span class="d">and ' + (folders.items.length - 6) + " more</span></li>" : "") + "</ul>" : "";
-    var two = found + (folders.state === "off" ? folderNote() : folders.items.length && U.adding !== "modal" ? addFolder("modal") : '<form class="add-form" data-form="folder"><input class="line-in" type="text" name="q" autocomplete="off" spellcheck="false" placeholder="~/Projects/my-folder" aria-label="Folder path"' + (U.busy.onboard ? " disabled" : "") + '><button type="submit" class="btn-primary"' + (U.busy.onboard ? " disabled" : "") + ">" + (U.busy.onboard ? "Scanning\u2026" : "Add folder") + "</button></form>") + (U.busy.onboard ? '<div class="bar gap"><i></i></div>' : "") + errorOf("folder") +
-      '<div class="mini"><b>Who may read private files?</b><span>Medical, legal, and tax files are found for you.</span></div>' + privList("setup");
+    // Folders that sync or need you come first, so the short list never hides them.
+    var dirs = folders.items.filter(function (m) { return syncing(m) || stopped(m); }), rest = folders.items.filter(function (m) { return dirs.indexOf(m) < 0; });
+    var found = folders.items.length ? '<ul class="dirs">' + dirs.concat(rest).slice(0, 6).map(function (m) {
+      var c = counts(m), live = syncing(m), bad = stopped(m);
+      return '<li data-key="d-' + escHtml(m.project_id) + '">' + ic(live ? "loop" : bad ? "warn" : "check", bad ? "ask" : "") + "<b>" + escHtml(m.project_id) + "</b>" +
+        (bad ? syncError(m) : '<span class="d' + (live ? " sync-t" : "") + '">' + (live ? escHtml(syncText(progress(m))) : work[m.project_id] ? "Syncing\u2026" : plural(c.normal, "file", "files") + " masked \u00b7 Sensitive " + c.private.toLocaleString("en-US") + (ok ? " \u00b7 " + privName() : "")) + "</span>" + (live ? syncBar(m) : "")) + errorOf("folder:" + m.project_id) + "</li>";
+    }).join("") + (folders.items.length > 6 ? '<li><span class="d">and ' + (folders.items.length - 6) + " more</span></li>" : "") + "</ul>" + (dirs.some(syncing) ? '<div class="d">This runs in the background. You can go on with the next step.</div>' : "") : "";
+    var two = found + (folders.state === "off" ? folderNote() : folders.items.length && U.adding !== "modal" ? addFolder("modal") : '<form class="add-form" data-form="folder"><input class="line-in" type="text" name="q" autocomplete="off" spellcheck="false" placeholder="~/Projects/my-folder" aria-label="Folder path"' + (U.busy.onboard ? " disabled" : "") + '><button type="submit" class="btn-primary"' + (U.busy.onboard ? " disabled" : "") + ">" + (U.busy.onboard ? "Scanning\u2026" : "Add folder") + "</button></form>") + errorOf("folder") +
+      '<div class="mini"><b>Sensitive file handling</b><span>Health, tax, banking, and legal files are found for you.</span></div>' + privList("setup");
     var gaps = toolGaps(), on = toolsOn(), clicks = cfg("browser_interaction_mode") === "interactive_confirm" || cfg("desktop_control_mode") === "interactive_confirm", hands = toolNow(TOOLS[3]) !== "off" || toolNow(TOOLS[4]) !== "off";
     var keeps = on.filter(function (t) { return t.keeps; }).map(function (t) { return t.keeps; }).concat(hands ? [clicks ? "local viewing and clicking" : "local viewing"] : []);
     var three = '<p class="lead">The sandbox cuts off your regular internet and MCP tools, so they cannot leak your files. These five safe replacements take their place:</p><ul class="tl">' + [["find", "Web search, logged-out"], ["image", "Images, read " + ON_HOST], ["table", "Spreadsheets, local SQL"], ["web", "Websites, view only"], ["desk", "Mac apps, view only"]].map(function (t) { return "<li>" + ic(t[0]) + "<span>" + t[1] + "</span></li>"; }).join("") + "</ul>" +
@@ -2629,8 +2665,8 @@ _DASHBOARD_JS = r"""
       "Full-strength AI, without your real details", "Your agent keeps its full strength. Passwords, API keys, IBANs, " + soft + " are blocked or swapped for safe stand-ins before anything leaves " + THIS_MAC + ".",
       finds() ? ["", "Names are found " + ON_HOST + ", also without a label."] : ["ask", autoMask() ? "Auto-mask is on with built-in rules. An extra local detector also catches unlabeled names, companies, and places." : "Auto-mask is off, so only secrets and your blocklist are masked."],
       '<dl class="ex"><dt>You write</dt><dd>' + ex.map(function (p) { return p[0]; }).join("") + "</dd><dt>Cloud AI sees</dt><dd>" + ex.map(function (p) { return p[1]; }).join("") + "</dd></dl>") +
-    step(2, "Folders &amp; Private File Handling", folders.items.length ? badge("main", "Private " + totalPrivate().toLocaleString("en-US")) : "", two,
-      "Private files never reach regular cloud AI", "Medical, legal, tax, and credential files never go to regular cloud AI\u2014not even masked. " + (tee && ok ? "**" + (REMOTE ? "The host Mac" : "This Mac") + " encrypts them first, and only " + TEES[teeId()].box + " can read them.**" : ok ? "**Local AI reads them " + ON_HOST + ".**" : "Keep them " + ON_HOST + " with Local AI, or use a verified enclave when you want stronger answers."),
+    step(2, "Folders &amp; Sensitive File Handling", folders.items.length ? badge("main", "Sensitive " + totalPrivate().toLocaleString("en-US")) : "", two,
+      "Sensitive files never reach regular cloud AI", "Health, tax, banking, and legal files never go to regular cloud AI\u2014not even masked. " + (tee && ok ? "**" + (REMOTE ? "The host Mac" : "This Mac") + " encrypts them first, and only " + TEES[teeId()].box + " can read them.**" : ok ? "**Local AI reads them " + ON_HOST + ".**" : "Use Private Cloud AI for full-quality answers from a verified enclave, or keep them " + ON_HOST + " with Local AI."),
       ok ? null : ["ask", legacyTee() && tee ? "OpenRouter is not verified by " + THIS_MAC + ". Pick Tinfoil or Maple." : PRIV_BLOCKED],
       '<div class="hop">' + hop("note", "tax.md") + arrow + (!ok ? hop("lock", "Waits " + ON_HOST) : tee ? hop("lock", "Encrypted") + arrow + hop("tee", TEES[teeId()].box.replace(/^an? /, "")) : hop("chip", "Local AI " + ON_HOST)) + hop("close", "Never regular cloud AI", "no") + "</div>") +
     step(3, "Safe Tools", U.skip && !recommended() ? badge("off", "Skipped") : "", three,
@@ -2763,7 +2799,7 @@ _DASHBOARD_JS = r"""
   }
   function choose(name, label, value, opts) { return "<label>" + label + '<select class="line-in" name="' + name + '">' + opts.map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === value ? " selected" : "") + ">" + o[1] + "</option>"; }).join("") + "</select></label>"; }
   function endpointsCard() {
-    return '<details class="card more-card" id="adv-endpoints"><summary>' + ic("right", "ch") + 'Custom model endpoints <span class="d">Addresses and model names</span></summary><form data-form="endpoints"><div class="d">' + info("endpoints", "Custom model endpoints", ["Points Privacy Shield to your own local models, enclave proxy, and search service. Local addresses must be " + ON_HOST + " or on your private Tailscale network.", "A wrong address stops that part until you correct it. Private files then wait " + ON_HOST + "."]) + ' Local addresses only: ' + THIS_MAC + ' or your Tailscale network.</div><div class="fields gap">' +
+    return '<details class="card more-card" id="adv-endpoints"><summary>' + ic("right", "ch") + 'Custom model endpoints <span class="d">Addresses and model names</span></summary><form data-form="endpoints"><div class="d">' + info("endpoints", "Custom model endpoints", ["Points Privacy Shield to your own local models, enclave proxy, and search service. Local addresses must be " + ON_HOST + " or on your private Tailscale network.", "A wrong address stops that part until you correct it. Sensitive files then wait " + ON_HOST + "."]) + ' Local addresses only: ' + THIS_MAC + ' or your Tailscale network.</div><div class="fields gap">' +
       field("local_chat_url", "Local chat address", cfg("local_chat_url")) + field("local_chat_model", "Local chat model", cfg("local_chat_model")) + field("local_vision_url", "Local vision address", cfg("local_vision_url")) + field("local_vision_model", "Local vision model", cfg("local_vision_model")) +
       choose("tee_provider", "Private Cloud AI provider", teeId(), [["tinfoil", "Tinfoil"], ["maple", "Maple"], ["custom_tee_proxy", "Custom proxy"], ["openrouter_tee", "OpenRouter :tee (not verified E2EE)"]]) + field("tee_proxy_url", "Private Cloud AI proxy address", cfg("tee_proxy_url")) + field("openweight_zdr_model", "Private Cloud AI model", cfg("openweight_zdr_model")) +
       choose("web_search_backend", "Web search service", cfg("web_search_backend"), [["duckduckgo", "DuckDuckGo"], ["searxng", "SearXNG"], ["brave", "Brave"]]) + field("searxng_url", "SearXNG address", cfg("searxng_url"), "", "wide") + "</div>" + errorOf("endpoints") + '<div class="guide-r gap"><button type="submit" class="btn-primary end">Save endpoints</button></div></form></details>';
@@ -2802,7 +2838,7 @@ _DASHBOARD_JS = r"""
       row({ id: "adv-lockdown", ico: "gate", t: "Lock all prompts to Local AI / TEE", tip: ["Sends every prompt to Local AI " + ON_HOST + ". Cloud AI, web search, browser, desktop, code, edits, and subagents all stop. For Private Cloud AI (TEE) instead, run `privacy-kit config set default_engine=tee_or_zdr`.", "Nothing reaches cloud AI, but answers are less strong, and nothing works until Local AI runs."], d: lock ? "On. All prompts stay " + ON_HOST + "." : engine === "local_only" ? "Your default engine is already Local AI." : engine === "tee_or_zdr" ? "Your default engine is Private Cloud AI (TEE)." : "Off. Prompts go to Frontier AI with stand-ins.", ctl: sw("Lock all prompts to Local AI", "lockdown", lock, "lock"), full: (lock && !ready("chat") ? note("ask", "warn", "Local AI is not running, so prompts wait.") + '<div class="tool-p">' + pill("chat", "adv") + "</div>" + guide("chat", "adv") : "") + errorOf("lockdown") }) + "</div>" +
       '<h4 class="sub-head">Folders and files</h4><div class="card">' +
       flip({ k: "mirror_auto_onboard_projects", ico: "mirror", t: "Auto-mirror new folders", d: "Makes a masked copy when you start a chat in a new project folder.", tip: ["You do not have to add each project folder yourself.", "Less setup, but you do not pick each folder first."] }) +
-      row({ id: "adv-patterns", ico: "filelock", t: "Mark files by pattern", b: badge("main", plural(adds.length, "entry", "entries")), tip: ["Files that match are always handled as Private, in every folder. `*` matches any text, for example `**/taxes/**` or `*medical*.md`.", "A wide pattern also hides normal files from your AI."], d: "Matching files are always Private, in every folder. Files you mark as Sensitive in Folders are listed here too.", full: '<div class="gap">' + tokens(adds, "mirror_strict_additions", "Add a pattern, like **/contracts/**", "Add a file pattern", "pat") + "</div>" }) + "</div>" +
+      row({ id: "adv-patterns", ico: "filelock", t: "Mark files by pattern", b: badge("main", plural(adds.length, "entry", "entries")), tip: ["Files that match are always handled as Sensitive, in every folder. `*` matches any text, for example `**/taxes/**` or `*medical*.md`.", "A wide pattern also hides normal files from your AI."], d: "Matching files are always Sensitive, in every folder. Files you mark as Sensitive in Folders are listed here too.", full: '<div class="gap">' + tokens(adds, "mirror_strict_additions", "Add a pattern, like **/contracts/**", "Add a file pattern", "pat") + "</div>" }) + "</div>" +
       '<h4 class="sub-head">Inside the sandbox</h4><div class="card">' +
       flip({ k: "sandbox_allow_exec", ico: "term", t: "Let your AI run code & tests", d: "Runs only in the offline sandbox, on the masked copy.", tip: ["Your AI can test its own work. The code has no internet and cannot see your real files.", "When off, your AI cannot check if its edits work."] }) +
       pick({ k: "sandbox_action_approval", ico: "check", t: "Built-in actions", d: "Running tests and checks, and creating or updating tasks.", tip: ["`Auto` runs these safe actions without a question. Commits, pushes, and other actions you cannot undo always ask.", "`Ask each time` gives more control, but it stops your AI more often."], opts: [["off", "Off", "off"], ["ask_always", "Ask each time", "ask"], ["auto_safe", "Auto"]] }) +
@@ -2912,6 +2948,7 @@ _DASHBOARD_JS = r"""
     return fetch(path, opts).then(function (res) {
       return res.json().catch(function () { return {}; }).then(function (data) {
         data = obj(data);
+        if (res.status === 202) data.accepted = true;  // The work goes on in the background.
         if (res.ok) return data;
         var err = new Error(typeof data.error === "string" ? data.message || data.error : obj(data.error).message || "Privacy Shield returned error " + res.status + ".");
         err.status = res.status; err.code = typeof data.error === "string" ? data.error : obj(data.error).code || "";
@@ -2961,14 +2998,36 @@ _DASHBOARD_JS = r"""
   }
   function preview(result) { return function () { return new Promise(function (done) { setTimeout(function () { done(result); }, 700); }); }; }
 
+  var loads = 0, pollTimer = 0;
   function loadFolders() {
     if (!LIVE) { if (!folders.items.length) folders.items = list(obj(D.demo_lists).mirrors).slice(); return Promise.resolve(true); }
+    var mine = ++loads;  // An older answer never replaces a newer one.
     return request(BASE + "/mirrors").then(function (r) {
-      folders = { state: r.configured === false ? "off" : "ready", items: list(r.mirrors).filter(function (m) { return m && typeof m.project_id === "string"; }), error: "" }; render(); return true;
+      if (mine !== loads) return false;
+      var was = folders.items.filter(syncing).map(function (m) { return m.project_id; });
+      folders = { state: r.configured === false ? "off" : "ready", items: list(r.mirrors).filter(function (m) { return m && typeof m.project_id === "string"; }), error: "" };
+      folders.items.forEach(function (m) { if (was.indexOf(m.project_id) >= 0 && !syncing(m) && !stopped(m)) { toast(foundText(m)); freshFiles(m.project_id); } });
+      poll(); render(); return true;
     }, function (e) {
-      folders = { state: e.status === 503 || e.status === 501 ? "off" : "error", items: folders.items, error: e.message }; render(); return folders.state === "off";
+      if (mine !== loads) return false;
+      folders = { state: e.status === 503 || e.status === 501 ? "off" : "error", items: folders.items, error: e.message }; poll(); render(); return folders.state === "off";
     });
   }
+  // One small question every two seconds, and only while a folder syncs. A preview never asks, and a hidden tab waits until you look again.
+  function poll() {
+    clearTimeout(pollTimer); pollTimer = 0;
+    if (LIVE && !document.hidden && !U.notice && folders.state !== "off" && folders.items.some(syncing)) pollTimer = setTimeout(loadFolders, 2000);
+  }
+  // The gateway answers 202 when it syncs in the background, and 200 when the sync is done. Returns true for the first one.
+  function goesOn(r, id) {
+    var p = obj(obj(r).sync_progress || progress(obj(r).project));
+    if (!obj(r).accepted && p.state !== "syncing") return false;
+    if (p.state !== "syncing") p = { state: "syncing" };
+    if (id && !folderBy(id)) folders.items = folders.items.concat({ project_id: id });
+    folders.items.forEach(function (m) { if (m.project_id === id) m.sync_progress = p; });
+    loads += 1; poll(); render(); return true;
+  }
+  function freshFiles(id) { if (LIVE && files[id] && files[id].show && files[id].show !== "blocked") loadFiles(id, files[id].show); }
   function loadActivity() {
     if (!LIVE) return Promise.resolve();
     return request(BASE + "/activity?limit=100").then(function (r) { feed = { state: "ready", threads: list(r.threads).filter(function (t) { return t && typeof t === "object"; }), error: "" }; render(); }, function (e) { feed.state = "error"; feed.error = e.message; render(); });
@@ -2992,10 +3051,12 @@ _DASHBOARD_JS = r"""
   }
   function syncFolder(id, text) {
     delete U.errors["folder:" + id]; work[id] = "sync"; render();
-    (LIVE ? request(BASE + "/mirrors/sync", { project_id: id }) : preview()()).then(function () {
-      delete work[id]; if (text) toast(text);
+    (LIVE ? request(BASE + "/mirrors/sync", { project_id: id, background: true }) : preview()()).then(function (r) {
+      delete work[id];
+      if (goesOn(r, id)) return true;
+      if (text) toast(text);
       if (!LIVE) folders.items.forEach(function (m) { if (m.project_id === id) m.last_sync_at = new Date().toISOString(); });
-      return loadFolders().then(function () { if (LIVE && files[id] && files[id].show && files[id].show !== "blocked") loadFiles(id, files[id].show); render(); });
+      return loadFolders().then(function () { freshFiles(id); render(); });
     }, function (e) { delete work[id]; U.errors["folder:" + id] = e.message; render(); });
   }
   var later = Object.create(null);
@@ -3005,19 +3066,23 @@ _DASHBOARD_JS = r"""
     var other = function (p) { return p !== path; }, add = terms("mirror_strict_additions").filter(other), ok = terms("mirror_strict_allowlist").filter(other);
     var scan = f.manual_sensitive || f.manual_normal ? "" : f.is_sensitive ? "sensitive" : "normal";
     if (to !== scan) (to === "sensitive" ? add : ok).push(path);
-    save({ mirror_strict_additions: add, mirror_strict_allowlist: ok }, to === "sensitive" ? "Private now: `" + clip(path, 60) + "`" : "Normal now: cloud AI can see a masked copy of `" + clip(path, 60) + "`").then(function (saved) {
+    save({ mirror_strict_additions: add, mirror_strict_allowlist: ok }, to === "sensitive" ? "Sensitive now: `" + clip(path, 60) + "`" : "Normal now: cloud AI can see a masked copy of `" + clip(path, 60) + "`").then(function (saved) {
       if (!saved) return;
       clearTimeout(later[id]); later[id] = setTimeout(function () { syncFolder(id); }, 1500);
     });
   }
   function addNewFolder(path, input) {
     var known = folders.items.map(function (m) { return m.project_id; });
-    run("onboard", "folder", LIVE ? function () { return request(BASE + "/mirrors/onboard", { source_path: path, profile: "auto" }); } : preview({}), function () {
+    run("onboard", "folder", LIVE ? function () { return request(BASE + "/mirrors/onboard", { source_path: path, profile: "auto", background: true }); } : preview({}), function (r) {
       if (!LIVE) folders.items.push({ project_id: clip(path.replace(/\/+$/, "").split("/").pop() || path, 60), tracked_files: 22, strict_excluded_count: 1, locked_secret_files_count: 1, strict_excluded_files: [], strict_reasons: {}, last_sync_at: new Date().toISOString() });
       input.value = ""; U.adding = "";
+      var id = obj(r.project).project_id || r.project_id, name = typeof id === "string" ? id : "", later = goesOn(r, name);
+      if (later) toast((name ? "**" + name + "**" : "Your folder") + " syncs in the background. You can keep working.");
+      if (later && name) return;
       loadFolders().then(function () {
+        if (later) return;
         var added = folders.items.filter(function (m) { return known.indexOf(m.project_id) < 0; })[0];
-        toast(added ? "**" + added.project_id + "**: " + plural(num(added.tracked_files), "file", "files") + " masked, " + plural(num(added.strict_excluded_count), "private file", "private files") + " found" : "Folder synced"); render();
+        toast(added ? foundText(added) : "Folder synced"); render();
       });
     });
   }
@@ -3076,7 +3141,7 @@ _DASHBOARD_JS = r"""
   // ---- Actions: every button names one of these in `data-act` ----
   var ACTS = {
     setup: openSetup, close: closeSetup,
-    start: function () { closeSetup(); set({ tab: "config" }); toast(privReady() ? "Privacy Shield is ready" : "Privacy Shield is ready. Private files wait " + ON_HOST + " until you connect a model."); },
+    start: function () { closeSetup(); set({ tab: "config" }); toast(privReady() ? "Privacy Shield is ready" : "Privacy Shield is ready. Sensitive files wait " + ON_HOST + " until you connect a model."); },
     customize: function () { closeSetup(); showStage(1, "auto"); focusOn("#stage-t-1"); },
     theme: function () { var v = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark"; setTheme(v); kept("theme", v); render(); },
     agentprompt: function () { copyText(AGENT_PROMPT); },
@@ -3123,7 +3188,7 @@ _DASHBOARD_JS = r"""
       diagnose("doctor").then(function (r) {
         if (!r) U.errors.tee = U.errors.doctor;
         // Doctor looks at the proxy only when a setting uses it.
-        else if (LIVE && !teeCheck(r)) U.errors.tee = privMode() === "tee" ? "Doctor did not check the proxy. Check again, or run Doctor in Advanced to see why." : "Switch Private file handling to Private Cloud AI (TEE) first, then click Check connection.";
+        else if (LIVE && !teeCheck(r)) U.errors.tee = privMode() === "tee" ? "Doctor did not check the proxy. Check again, or run Doctor in Advanced to see why." : "Switch Sensitive file handling to Private Cloud AI (TEE) first, then click Check connection.";
         else if (teeState()[0]) U.errors.tee = "The proxy does not answer yet. Start it, then check again.";
         render();
       });
@@ -3253,7 +3318,7 @@ _DASHBOARD_JS = r"""
   }, { passive: true });
   window.addEventListener("hashchange", function () { if (location.hash === "#setup") openSetup(); if (location.hash === "#retention") showRetention(); });
   var seenAt = Date.now();
-  document.addEventListener("visibilitychange", function () { if (!document.hidden && Date.now() - seenAt > 15000) { seenAt = Date.now(); refresh(); } });
+  document.addEventListener("visibilitychange", function () { poll(); if (!document.hidden && Date.now() - seenAt > 15000) { seenAt = Date.now(); refresh(); } });
 
   // ---- Start ----
   setTheme(kept("theme") || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
@@ -3345,7 +3410,7 @@ def _default_preview_control_state() -> dict[str, Any]:
         "advisor": {
             "active_option": "frontier_masked",
             "summary_headline": (
-                "Choose the engine that fits each task: Local AI for Private Files and offline work, "
+                "Choose the engine that fits each task: Local AI for Sensitive files and offline work, "
                 "Private Cloud AI (TEE) when you need a confidential hardware enclave or contractual zero data retention, "
                 "and Frontier AI (Masked) for complex multi-file coding and synthesis."
             ),
@@ -3356,14 +3421,14 @@ def _default_preview_control_state() -> dict[str, Any]:
                     "title": "Local AI",
                     "badge": "Local only",
                     "privacy_label": "Local only",
-                    "leaves_machine": "Runs strictly on this computer. Files, screenshots, web synthesis, and Private Files stay local.",
+                    "leaves_machine": "Runs strictly on this computer. Files, screenshots, web synthesis, and Sensitive files stay local.",
                     "best_for": [
-                        "Private Files: personal, health, finance & HR notes",
+                        "Sensitive files: personal, health, finance & HR notes",
                         "Web Search synthesis & PII-scrubbed fact lookup",
                         "Vision/OCR document reading on this computer",
                         "Optional local Browser & Desktop add-on (Lane 2)",
                     ],
-                    "tradeoff": "Lower multi-file coding/reasoning ceiling than frontier models; ideal for Private Files and Safe Tools.",
+                    "tradeoff": "Lower multi-file coding/reasoning ceiling than frontier models; ideal for Sensitive files and Safe Tools.",
                     "settings_patch": {"default_engine": "local_only", "private_files_mode": "local_only"},
                     "active": False,
                 },
@@ -3375,7 +3440,7 @@ def _default_preview_control_state() -> dict[str, Any]:
                     "privacy_label": "Private Cloud (TEE)",
                     "leaves_machine": "Hard-stripped task context sent to a verified local E2EE TEE proxy (tinfoil-proxy / maple-proxy) or fallback OpenRouter :tee / Policy ZDR model.",
                     "best_for": [
-                        "Opt-in Private Files handling when Local AI is not strong enough (use Tinfoil or Maple Verified E2EE)",
+                        "Opt-in Sensitive file handling when Local AI is not strong enough (use Tinfoil or Maple Verified E2EE)",
                         "Fast self-contained prose, editing & launch copy",
                         "Backup when frontier subscription quota is limited",
                     ],
@@ -3389,19 +3454,19 @@ def _default_preview_control_state() -> dict[str, Any]:
                     "title": "Frontier AI (Masked)",
                     "badge": "Frontier (Masked)",
                     "privacy_label": "Frontier (Masked)",
-                    "leaves_machine": "Only masked stand-ins from the Masked Mirror leave (secrets, bank accounts, IDs, cards, local paths, and Private Files stay blocked); real details are restored locally.",
+                    "leaves_machine": "Only masked stand-ins from the Masked Mirror leave (secrets, bank accounts, IDs, cards, local paths, and Sensitive files stay blocked); real details are restored locally.",
                     "best_for": [
                         "Complex multi-repo coding, debugging & architecture reviews",
                         "Cross-note knowledge vault synthesis & project planning",
                         "Nuanced multilingual reasoning with OS-sandboxed mirror edits",
                     ],
-                    "tradeoff": "Higher latency per multi-turn run than single-shot cloud; Private Files stay on Local AI (or opt-in Private Cloud AI (TEE)).",
+                    "tradeoff": "Higher latency per multi-turn run than single-shot cloud; Sensitive files stay on Local AI (or opt-in Private Cloud AI (TEE)).",
                     "settings_patch": {"default_engine": "frontier_masked"},
                     "active": True,
                 },
             ],
             "benchmarks": [
-                {"surface": "Private Files (health, tax, diary)", "local": "Local only", "openweight_zdr": "Opt-in Private Cloud (TEE)", "masked_frontier": "Blocked (stays Local only)", "winner": "local_only", "winner_label": "Local AI", "guidance": "Private Files stay on Local AI by default, or opt into Private Cloud AI (TEE). Never sent to Frontier."},
+                {"surface": "Sensitive files (health, tax, diary)", "local": "Local only", "openweight_zdr": "Opt-in Private Cloud (TEE)", "masked_frontier": "Blocked (stays Local only)", "winner": "local_only", "winner_label": "Local AI", "guidance": "Sensitive files stay on Local AI by default, or opt into Private Cloud AI (TEE). Never sent to Frontier."},
                 {"surface": "Multi-Repo Coding & Infra", "local": "Local only", "openweight_zdr": "Private Cloud (TEE)", "masked_frontier": "Frontier (Masked) · ~140s", "winner": "frontier_masked", "winner_label": "Frontier AI (Masked)", "guidance": "Frontier (Masked) leads on complex multi-file debugging; Private Cloud (TEE) works well on single-file edits."},
                 {"surface": "Vault & Knowledge Synthesis", "local": "Local only", "openweight_zdr": "Private Cloud (TEE) · ~46s", "masked_frontier": "Frontier (Masked) · ~145s", "winner": "frontier_masked", "winner_label": "Frontier AI (Masked)", "guidance": "The Masked Mirror keeps third-party names, contacts, and places masked while Dates & Amounts stay plain."},
                 {"surface": "Web Search & Fact Fetch", "local": "90% · 8.0s · Local only", "openweight_zdr": "80–90% · 10.6s", "masked_frontier": "90% · +masking", "winner": "local_only", "winner_label": "Local AI", "guidance": "Logged-out public web search cleans PII from queries before sending and uses zero cookies."},

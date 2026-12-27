@@ -1148,38 +1148,69 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             self.assertNotIn(term, readme)
         self.assertTrue((REPO_ROOT / "docs" / "custom-tools.md").is_file())
 
-    def test_llms_install_is_a_plain_english_conversation_with_one_question_per_turn(self) -> None:
+    def test_llms_install_is_one_setup_message_and_one_finish_message(self) -> None:
         guide = (REPO_ROOT / "llms-install.md").read_text(encoding="utf-8")
         steps, reference = guide.split("# Technical Reference (For You, the Agent)")
-        self.assertEqual(re.findall(r"^### Step (\d) ", steps, re.M), list("123456"))
-        for rule in ("hand-edit agent dotfiles", "read, print, log, or copy credentials", "Stop on any error", "Wait for the user's clear \"yes\""):
-            self.assertIn(rule, steps)
+        self.assertEqual(re.findall(r"^### Step (\d) ", steps, re.M), list("123"))
+        # The four rules. Starting Privacy Shield is part of what the user asked for, so it needs no extra question.
+        rules = steps[steps.index("## Strict Safety Rules"):steps.index("## How to Talk to the User")]
+        self.assertEqual(re.findall(r"^(\d)\. \*\*", rules, re.M), list("1234"))
+        for rule in (
+            "before you download a model or a program, protect a folder, connect an AI app",
+            '"go" approves only what your checklist marks (Recommended), and nothing else.',
+            "hand-edit agent dotfiles", "read, print, log, or copy credentials", "pseudonym_map.enc", "Stop on any error",
+        ):
+            self.assertIn(rule, rules)
+        install = steps[steps.index("### Step 1 "):steps.index("### Step 2 ")]
+        for command in ("bash scripts/install.sh --non-interactive", "privacy-kit setup --yes --no-open --no-service", "privacy-kit service install\n", "tinfoil-proxy ollama tesseract playwright"):
+            self.assertIn(command, install)
+        self.assertNotRegex(install, r"(?m)^>")  # Step 1 says nothing to the user.
 
-        # What the agent says: quoted lines, one block per turn.
+        # What the agent says: one setup message and one finish message, in plain words.
         turns = [re.sub(r"^> ?", "", b, flags=re.M) for b in re.findall(r"(?:^>.*\n?)+", steps, re.M)]
-        self.assertGreaterEqual(len(turns), 9)
+        self.assertEqual(len(turns), 2)
         jargon = re.compile(r"(?<!`)--\w|Seatbelt|LaunchAgent|\bMCP\b|\bWall [123]\b|t3_mcp|pseudonym|\bdoctor\b|\bselftest\b|\bport\b|\bTEE\b|\benclave\b", re.IGNORECASE)
         for turn in turns:
-            spoken = re.sub(r"`[^`]*`|https?://\S+", "", turn)  # A command to paste and a link may hold technical words.
+            spoken = re.sub(r"`[^`]*`|https?://[^\s)]+", "", turn)  # A command to paste and a link may hold technical words.
             self.assertIsNone(jargon.search(spoken), turn)
-            self.assertLessEqual(len(re.findall(r"\?(?=\s|\*|$)", spoken)), 1, f"more than one question: {turn}")
-        self.assertGreaterEqual(sum("(Recommended" in t for t in turns), 8)
+            self.assertNotIn("?", spoken)  # A checklist to answer, not a list of questions.
+        setup, finish = turns
+        self.assertTrue(setup.startswith("**1. Installed & running \u2713  \u2192  2. Pick what to download & wire  \u2192  3. Fine-tune in Dashboard**"))
+        parts = [setup.index(p) for p in ("**How it works**", "This setup chat is a normal chat", 'reply "go"', "**A. Folders to protect**", "**B. Sensitive files (health, tax, banking)**", "**C. Safe Tools & local helpers**", "**D. Your AI apps**")]
+        self.assertEqual(parts, sorted(parts))
+        how = setup[parts[0]:parts[1]]
+        self.assertEqual(how.count("\n- "), 3)
+        for fact in ("offline sandbox", "no internet, screen, or raw files", "masked first", "wait for your approval"):
+            self.assertIn(fact, how)
+        for choice in ("in the background with a live progress bar", "**(Recommended) Private Cloud AI via Tinfoil:** encrypted on your Mac", "$0/mo", "**Local AI only:** everything stays strictly on this Mac", "Ready:", "Missing:", "like mail or chats"):
+            self.assertIn(choice, setup)
+        self.assertGreaterEqual(setup.count("(Recommended"), 5)
+        # No pointless question, no odd single setting, no awkward words.
+        for never in (r"background service", r"usage data|telemetry", r"may (AI )?read", r"private files"):
+            self.assertNotRegex(setup, re.compile(never, re.IGNORECASE))
 
-        # Cloud privacy is quiet: a check that passed is not a topic, and without open points the step does not exist.
-        cloud = steps[steps.index("### Step 4 "):steps.index("### Step 5 ")]
-        for rule in ("**Check this silently.**", "skip this whole step without a word", "Say nothing about it: no settings, no file paths", "`summary.cli_needs_fix_count` is more than 0", "privacy-kit retention --apply-cli", "Extra tips are optional."):
-            self.assertIn(rule, cloud)
-        for turn in re.findall(r"(?:^>.*\n?)+", cloud, re.M):
-            self.assertNotRegex(turn, r"~/|telemetry|settings\.json|config\.toml|privacy-kit")
+        # The finish message hands over to the Dashboard and is honest about what is protected.
+        for fact in ("(http://127.0.0.1:8787/#setup)", "[Cloud provider privacy](http://127.0.0.1:8787/#retention)", "**How to start a protected chat**", "syncs in the background", "it is not a full sandbox", "fully sandboxed T3 Code thread"):
+            self.assertIn(fact, finish)
+        self.assertIn('privacy-kit mirror onboard "/path/to/folder" --background', steps)
+        self.assertIn("What `privacy-kit mcp --allow-edits` does:", steps)
 
         # Real names never go into the chat, and the safe copy is usable after connecting.
-        self.assertIn("Never run `privacy-kit mirror diff`, `privacy-kit mirror apply`, or `privacy-kit proposals show` yourself.", steps)
+        self.assertIn("Never run `privacy-kit mirror diff`, `privacy-kit mirror apply`, `privacy-kit proposals show`, or `privacy-kit proposals apply` yourself.", steps)
         self.assertEqual(reference.count("privacy-kit mcp --allow-edits\n"), 2)
+        for note in ("Skip reload if the background service is not installed yet.", "the offline sandbox works only on a Mac today", "privacy-kit retention --apply-cli"):
+            self.assertIn(note, reference)
+        # Each link to a part of this page goes to a real heading.
+        anchors = {re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in re.findall(r"^#+ (.+)$", guide, re.M)}
+        self.assertLessEqual(set(re.findall(r"\]\(#([^)]+)\)", guide)), anchors)
 
     def test_llms_install_commands_and_provider_links_exist(self) -> None:
         guide = (REPO_ROOT / "llms-install.md").read_text(encoding="utf-8")
         parser = v2_cli.build_v2_parser()
         lines = {m.strip() for m in re.findall(r"privacy-kit [a-z][^`\n|]*", guide)}
+        with contextlib.redirect_stdout(io.StringIO()) as onboard_help, contextlib.suppress(SystemExit):
+            parser.parse_args(["mirror", "onboard", "--help"])
+        knows_background = "--background" in onboard_help.getvalue()
         checked = 0
         for line in sorted(lines):
             argv = shlex.split(line.split("#")[0].split("&&")[0])[1:]
@@ -1189,6 +1220,8 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             with self.subTest(line=line), contextlib.redirect_stderr(io.StringIO()) as err:
                 if argv in (["config", "set"], ["mirror", "apply"], ["mirror", "diff"], ["proposals", "show"], ["proposals", "apply"]):
                     continue  # Named in a sentence, without its arguments.
+                if argv[:2] == ["mirror", "onboard"] and "--background" in argv and not knows_background:
+                    argv.remove("--background")  # The rest of the command must be right in each version.
                 try:
                     parser.parse_args(argv)
                 except SystemExit:
