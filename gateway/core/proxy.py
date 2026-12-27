@@ -2149,6 +2149,8 @@ _CORS_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{1,31}$")
 _CORS_CUSTOM_HOST_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
 )
+_CORS_HEADER_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9a-z]{1,128}$")
+_MAX_CORS_REQUEST_HEADERS = 64
 _FORBIDDEN_CORS_SCHEMES: frozenset[str] = frozenset({
     "javascript",
     "data",
@@ -5236,6 +5238,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
         matched_origin = self._enforce_control_origin_and_fetch_metadata(route_path)
         if matched_origin is None:
+            matched_origin = self._match_stripped_origin_desktop_cors(
+                route_path,
+                is_preflight=True,
+            )
+        if matched_origin is None:
             raise _HttpRequestError(
                 403,
                 "forbidden",
@@ -5247,6 +5254,13 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         close_conn = self._has_request_body_headers()
         if close_conn:
             self.close_connection = True
+        pna_headers = self._all_request_headers("Access-Control-Request-Private-Network")
+        allow_pna = (
+            len(pna_headers) == 1
+            and pna_headers[0].isascii()
+            and not any((ord(ch) <= 31 and ch != "\t") or ord(ch) == 127 for ch in pna_headers[0])
+            and pna_headers[0].strip(" \t").lower() == "true"
+        )
         self.send_response(204)
         self._write_security_headers()
         self.send_header("Access-Control-Allow-Origin", matched_origin)
@@ -5254,9 +5268,148 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", allowed_methods)
         self.send_header("Access-Control-Allow-Headers", _CONTROL_CORS_ALLOW_HEADERS)
         self.send_header("Access-Control-Max-Age", _CONTROL_CORS_MAX_AGE)
+        if allow_pna:
+            self.send_header("Access-Control-Allow-Private-Network", "true")
         if close_conn:
             self.send_header("Connection", "close")
         self.end_headers()
+
+    def _custom_desktop_cors_origins(self) -> tuple[str, ...]:
+        """Return allowlisted CORS origins with valid non-HTTP(S) custom desktop schemes."""
+        custom: list[str] = []
+        for origin in self._state.config.control_cors_allowed_origins:
+            if not isinstance(origin, str) or not origin:
+                continue
+            scheme = urllib.parse.urlsplit(origin).scheme.lower()
+            if (
+                scheme
+                and scheme not in ("http", "https")
+                and scheme not in _FORBIDDEN_CORS_SCHEMES
+                and _CORS_SCHEME_RE.fullmatch(scheme)
+            ):
+                custom.append(origin)
+        return tuple(custom)
+
+    def _match_stripped_origin_desktop_cors(
+        self,
+        route_path: str,
+        *,
+        is_preflight: bool,
+    ) -> str | None:
+        """Return the exact allowlisted custom desktop origin for stripped-Origin desktop requests.
+
+        Electron and similar desktop wrappers on a custom scheme (e.g., ``desktopapp://app``)
+        may strip ``Origin`` and ``Sec-Fetch-*`` via ``webRequest.onBeforeSendHeaders`` on
+        outbound fetches and CORS preflights while Chromium's renderer still requires an exact
+        ``Access-Control-Allow-Origin`` header.
+
+        Fails closed (returns ``None``) unless ALL invariants hold:
+        1. ``control_cors_allow_tokenless_desktop`` is explicitly enabled (default ``False``).
+        2. ``route_path`` is strictly in ``_CONTROL_CORS_ALLOWED_METHODS``
+           (``/v1/control/state`` or ``/v1/control/settings`` only).
+        3. ``self._is_trusted_control_request()`` is True (loopback or trusted private
+           Tailscale tailnet only; Funnel and untrusted remote IPs are always rejected).
+        4. ``Origin`` header is completely absent (``len == 0``; empty/``null`` fails closed).
+        5. ``Sec-Fetch-Site`` header is completely absent (``len == 0``).
+        6. When ``is_preflight=True`` (``OPTIONS``):
+           - ``Access-Control-Request-Method`` has length 1 and matches an allowed non-OPTIONS
+             method for ``route_path`` (``GET`` for ``/v1/control/state``, ``POST`` for
+             ``/v1/control/settings``).
+           - ``Access-Control-Request-Headers`` is present, every comma-separated entry is a
+             valid RFC header token with no control chars, and ``x-privacy-client`` is present.
+           - ``self._custom_desktop_cors_origins()`` has exactly one entry (never guesses).
+        7. When ``is_preflight=False`` (``GET`` / ``POST``):
+           - Request carries no ``X-Privacy-Control-Token`` / ``X-Control-Token`` headers.
+           - Request carries exactly one ``X-Privacy-Client`` header whose stripped lowercase
+             value matches the scheme of exactly one origin in
+             ``self._custom_desktop_cors_origins()``.
+        """
+        if not bool(self._state.config.control_cors_allow_tokenless_desktop):
+            return None
+        allowed_methods_str = _CONTROL_CORS_ALLOWED_METHODS.get(route_path)
+        if allowed_methods_str is None:
+            return None
+        if not self._is_trusted_control_request():
+            return None
+        if len(self._all_request_headers("Origin")) != 0:
+            return None
+        if len(self._all_request_headers("Sec-Fetch-Site")) != 0:
+            return None
+
+        allowed_non_options = {
+            part.strip().upper()
+            for part in allowed_methods_str.split(",")
+            if part.strip() and part.strip().upper() != "OPTIONS"
+        }
+
+        if is_preflight:
+            acrm_headers = self._all_request_headers("Access-Control-Request-Method")
+            if len(acrm_headers) != 1:
+                return None
+            raw_method = acrm_headers[0]
+            if not raw_method.isascii() or any(
+                (ord(ch) <= 31 and ch != "\t") or ord(ch) == 127 for ch in raw_method
+            ):
+                return None
+            req_method = raw_method.strip(" \t").upper()
+            if not req_method or req_method not in allowed_non_options:
+                return None
+
+            acrh_headers = self._all_request_headers("Access-Control-Request-Headers")
+            if not acrh_headers:
+                return None
+            requested_headers: set[str] = set()
+            token_count = 0
+            for raw_hdr in acrh_headers:
+                if not raw_hdr.isascii() or any(
+                    (ord(ch) <= 31 and ch != "\t") or ord(ch) == 127 for ch in raw_hdr
+                ):
+                    return None
+                for part in raw_hdr.split(","):
+                    token = part.strip(" \t").lower()
+                    token_count += 1
+                    if token_count > _MAX_CORS_REQUEST_HEADERS:
+                        return None
+                    if not token or not _CORS_HEADER_TOKEN_RE.fullmatch(token):
+                        return None
+                    requested_headers.add(token)
+            if "x-privacy-client" not in requested_headers:
+                return None
+
+            custom_origins = self._custom_desktop_cors_origins()
+            if len(custom_origins) != 1:
+                return None
+            return custom_origins[0]
+
+        if (
+            self._all_request_headers("X-Privacy-Control-Token")
+            or self._all_request_headers("X-Control-Token")
+        ):
+            return None
+        req_cmd = (getattr(self, "command", None) or "").upper()
+        if req_cmd not in allowed_non_options:
+            return None
+
+        client_headers = self._all_request_headers("X-Privacy-Client")
+        if len(client_headers) != 1:
+            return None
+        raw_client = client_headers[0]
+        if not raw_client.isascii() or any(
+            (ord(ch) <= 31 and ch != "\t") or ord(ch) == 127 for ch in raw_client
+        ):
+            return None
+        client_val = raw_client.strip(" \t").lower()
+        if not client_val or not _CORS_SCHEME_RE.fullmatch(client_val):
+            return None
+
+        matching_origins = [
+            origin
+            for origin in self._custom_desktop_cors_origins()
+            if urllib.parse.urlsplit(origin).scheme.lower() == client_val
+        ]
+        if len(matching_origins) != 1:
+            return None
+        return matching_origins[0]
 
     def _is_tokenless_desktop_cors_allowed(
         self,
@@ -5316,6 +5469,16 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
                 # Require control token on cross-origin reads/writes even over loopback.
                 self._enforce_control_token_guard()
+            else:
+                stripped_origin = self._match_stripped_origin_desktop_cors(
+                    route_path,
+                    is_preflight=False,
+                )
+                if stripped_origin is not None and self._is_tokenless_desktop_cors_allowed(
+                    route_path, stripped_origin
+                ):
+                    self._active_cors_origin = stripped_origin
+                    return
             return
         if self._is_trusted_tailnet_control_request():
             route_path = getattr(self, "_current_route_path", "") or urllib.parse.urlsplit(self.path).path
@@ -5325,6 +5488,16 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             ):
                 self._active_cors_origin = matched_cors_origin
                 return
+            if matched_cors_origin is None:
+                stripped_origin = self._match_stripped_origin_desktop_cors(
+                    route_path,
+                    is_preflight=False,
+                )
+                if stripped_origin is not None and self._is_tokenless_desktop_cors_allowed(
+                    route_path, stripped_origin
+                ):
+                    self._active_cors_origin = stripped_origin
+                    return
             self._enforce_control_token_guard()
             return
         raise _HttpRequestError(
@@ -5371,6 +5544,16 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             # emit Access-Control-Allow-Origin + Vary: Origin on both 200 and 403/400 JSON errors.
             self._active_cors_origin = matched_cors_origin
             if self._is_tokenless_desktop_cors_allowed(route_path, matched_cors_origin):
+                return
+        else:
+            stripped_origin = self._match_stripped_origin_desktop_cors(
+                route_path,
+                is_preflight=False,
+            )
+            if stripped_origin is not None and self._is_tokenless_desktop_cors_allowed(
+                route_path, stripped_origin
+            ):
+                self._active_cors_origin = stripped_origin
                 return
 
         primary_hdrs = self.headers.get_all("X-Privacy-Control-Token") or []
