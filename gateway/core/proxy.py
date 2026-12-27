@@ -2143,6 +2143,96 @@ def validate_host_header(
     return False
 
 
+MAX_ALLOWED_HOST_HEADERS = 16
+_MAX_ALLOWED_HOST_HEADER_LEN = 260
+_ALLOWED_HOST_NAME_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+
+
+def validate_allowed_host_header(raw: str) -> str:
+    """Strictly validate and normalize one opt-in reverse-proxy Host header (`host` or `host:port`).
+
+    Accepts non-empty ASCII hostnames, IPv4 addresses, or bracketed IPv6 addresses with an
+    optional `:port` (1..65535). Rejects whitespace, control characters, URL schemes (`http://`),
+    paths (`/`), wildcards (`*`), userinfo (`@`), invalid ports, or entries rejected by
+    `_parse_host_header`. Returns canonical lowercase `host[:port]` (bracketing IPv6).
+    """
+    if not isinstance(raw, str) or not raw:
+        raise ContractValidationError("Allowed host header must be a non-empty string.")
+    if len(raw) > _MAX_ALLOWED_HOST_HEADER_LEN:
+        raise ContractValidationError(
+            f"Allowed host header exceeds maximum length of {_MAX_ALLOWED_HOST_HEADER_LEN} characters."
+        )
+    if not raw.isascii() or any(ord(ch) <= 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
+        raise ContractValidationError(
+            "Allowed host header must contain only printable ASCII characters without whitespace or control chars."
+        )
+    if "://" in raw:
+        raise ContractValidationError(
+            f"Allowed host header must not include a URL scheme: {raw!r}."
+        )
+    if any(ch in raw for ch in ("/", "\\", "*", "@", "?", "#", ",", ";", "'", '"', "%")):
+        raise ContractValidationError(
+            f"Allowed host header contains forbidden characters: {raw!r}."
+        )
+
+    parsed = _parse_host_header(raw)
+    if parsed is None:
+        raise ContractValidationError(
+            f"Invalid allowed host header (expected host or host:port): {raw!r}."
+        )
+    norm_host, port = parsed
+
+    if raw.startswith("["):
+        end_idx = raw.find("]")
+        remainder = raw[end_idx + 1 :]
+        port_raw = remainder[1:] if remainder.startswith(":") else None
+        is_ipv6 = True
+    else:
+        if "[" in raw or "]" in raw:
+            raise ContractValidationError(f"Malformed brackets in allowed host header: {raw!r}.")
+        port_raw = raw.rsplit(":", 1)[1] if ":" in raw else None
+        is_ipv6 = False
+
+    if port is not None and port_raw != str(port):
+        raise ContractValidationError(f"Invalid port formatting in allowed host header: {raw!r}.")
+
+    if not is_ipv6:
+        try:
+            ipaddress.IPv4Address(norm_host)
+        except ValueError:
+            if len(norm_host) > 253 or not _ALLOWED_HOST_NAME_RE.fullmatch(norm_host):
+                raise ContractValidationError(
+                    f"Invalid hostname in allowed host header: {raw!r}."
+                )
+
+    host_rendered = f"[{norm_host}]" if is_ipv6 else norm_host
+    if port is not None:
+        return f"{host_rendered}:{port}"
+    return host_rendered
+
+
+def normalize_allowed_host_headers(raw_hosts: Sequence[str]) -> tuple[str, ...]:
+    """Validate, lowercase-normalize, deduplicate, and bound ``allowed_host_headers``."""
+    if isinstance(raw_hosts, (str, bytes)) or not isinstance(raw_hosts, (tuple, list)):
+        raise ContractValidationError(
+            "allowed_host_headers must be a tuple or list of host[:port] strings."
+        )
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in raw_hosts:
+        norm = validate_allowed_host_header(item)
+        if norm not in seen:
+            seen.add(norm)
+            deduped.append(norm)
+            if len(deduped) > MAX_ALLOWED_HOST_HEADERS:
+                raise ContractValidationError(
+                    f"allowed_host_headers supports at most {MAX_ALLOWED_HOST_HEADERS} entries."
+                )
+    return tuple(deduped)
+
+
 MAX_CONTROL_CORS_ORIGINS = 16
 _MAX_CORS_ORIGIN_LEN = 256
 _CONTROL_CORS_ALLOWED_METHODS: Mapping[str, str] = {
@@ -3627,6 +3717,11 @@ class ProxyConfig:
     diagnostics_rate_limit_window_s: float = DEFAULT_DIAGNOSTICS_RATE_LIMIT_WINDOW_S
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "allowed_host_headers",
+            normalize_allowed_host_headers(self.allowed_host_headers),
+        )
         object.__setattr__(
             self,
             "control_cors_allowed_origins",
@@ -12822,6 +12917,7 @@ __all__ = [
     "DEFAULT_REQUEST_TIMEOUT_S",
     "DEFAULT_SESSION_TTL_S",
     "HttpUpstreamDispatcher",
+    "MAX_ALLOWED_HOST_HEADERS",
     "MAX_CONTROL_CORS_ORIGINS",
     "MIN_BEARER_TOKEN_LEN",
     "MultiTierDispatcher",
@@ -12843,10 +12939,12 @@ __all__ = [
     "enforce_minimal_retention_payload",
     "load_bearer_token",
     "load_tee_provider_api_key",
+    "normalize_allowed_host_headers",
     "normalize_control_cors_origins",
     "parse_strict_json",
     "register_default_diagnostics_runners",
     "resolve_preset_and_model",
+    "validate_allowed_host_header",
     "validate_bearer_token_strength",
     "validate_bind_host",
     "validate_cors_origin",

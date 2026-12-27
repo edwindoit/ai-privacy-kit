@@ -59,9 +59,11 @@ from gateway.core.proxy import (  # noqa: E402
     _SessionStore,
     _lookup_header_ci,
     load_bearer_token,
+    normalize_allowed_host_headers,
     normalize_control_cors_origins,
     parse_strict_json,
     resolve_preset_and_model,
+    validate_allowed_host_header,
     validate_bind_host,
     validate_cors_origin,
     validate_host_header,
@@ -14559,6 +14561,131 @@ class CloudRetentionProxyTests(unittest.TestCase):
             self.assertEqual(parsed_500["error"]["code"], "cloud_retention_failed")
             self.assertEqual(parsed_500["error"]["type"], "server_error")
             self.assertIn("RuntimeError", parsed_500["error"]["message"])
+
+    def test_normalize_allowed_host_headers_validation_and_live_host_guard(self) -> None:
+        # 1. Normalization, lowercase, bracketed IPv6 canonicalization, deduplication, and 16-entry cap
+        self.assertEqual(
+            normalize_allowed_host_headers(
+                [
+                    "Box.Demo.TS.NET:8445",
+                    "box.demo.ts.net:8445",
+                    "PROXY.EXAMPLE.ORG",
+                    "100.64.0.1:8445",
+                    "[FD7A:115C:A1E0:0000::1]:8445",
+                    "[::1]",
+                ]
+            ),
+            (
+                "box.demo.ts.net:8445",
+                "proxy.example.org",
+                "100.64.0.1:8445",
+                "[fd7a:115c:a1e0::1]:8445",
+                "[::1]",
+            ),
+        )
+        sixteen = tuple(f"node{i}.demo.ts.net:8445" for i in range(16))
+        self.assertEqual(normalize_allowed_host_headers(sixteen), sixteen)
+
+        # 2. Container type guard & >16 entry cap
+        for bad_container in ("box.demo.ts.net", b"box.demo.ts.net", {"box.demo.ts.net"}, 123):
+            with self.assertRaises(ContractValidationError, msg=f"Should reject {bad_container!r}"):
+                normalize_allowed_host_headers(bad_container)  # type: ignore[arg-type]
+        with self.assertRaises(ContractValidationError):
+            normalize_allowed_host_headers(tuple(f"node{i}.demo.ts.net:8445" for i in range(17)))
+
+        # 3. Adversarial host entries fail closed
+        adversarial_hosts: tuple[Any, ...] = (
+            "",
+            None,
+            123,
+            " box.demo.ts.net",
+            "box.demo.ts.net ",
+            "box demo.ts.net",
+            "box.demo.ts.net\r\nX-Injected: 1",
+            "box.demo.ts.net\n",
+            "box.demo.ts.net\x00",
+            "box.demo.ts.net\t",
+            "http://box.demo.ts.net:8445",
+            "https://box.demo.ts.net",
+            "box.demo.ts.net/api",
+            "box.demo.ts.net/",
+            "box.demo.ts.net\\path",
+            "*.demo.ts.net",
+            "*",
+            "user@box.example",
+            "box.demo.ts.net?foo=1",
+            "box.demo.ts.net#frag",
+            "box.demo.ts.net:0",
+            "box.demo.ts.net:65536",
+            "box.demo.ts.net:08445",
+            "box.demo.ts.net:",
+            "box.demo.ts.net:abc",
+            "-bad.demo.ts.net",
+            "bad-.demo.ts.net",
+            "bad..demo.ts.net",
+            "bad_name.demo.ts.net",
+            "::1",
+            "[::1%eth0]:8445",
+            "a" * 261,
+        )
+        for bad in adversarial_hosts:
+            with self.assertRaises(ContractValidationError, msg=f"Should reject {bad!r}"):
+                validate_allowed_host_header(bad)
+            with self.assertRaises(ContractValidationError, msg=f"ProxyConfig should reject {bad!r}"):
+                ProxyConfig(allowed_host_headers=(bad,))
+
+        # 4. ProxyConfig normalizes valid allowed_host_headers and live server enforces exact host:port
+        cfg_default = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "allowed_host_default.jsonl",
+            control_settings_path=None,
+        )
+        self.assertEqual(cfg_default.allowed_host_headers, ())
+        with PrivacyProxyServer(cfg_default) as srv_default:
+            st_rej, _, raw_rej = _http_raw_request(
+                "127.0.0.1",
+                srv_default.port,
+                "GET",
+                "/health",
+                host_header="box.demo.ts.net:8445",
+            )
+            self.assertEqual(st_rej, 403)
+            self.assertEqual(json.loads(raw_rej.decode("utf-8"))["error"]["code"], "invalid_host")
+
+        cfg_optin = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "allowed_host_optin.jsonl",
+            control_settings_path=None,
+            allowed_host_headers=("BOX.DEMO.TS.NET:8445", "box.demo.ts.net:8445"),
+        )
+        self.assertEqual(cfg_optin.allowed_host_headers, ("box.demo.ts.net:8445",))
+        with PrivacyProxyServer(cfg_optin) as srv_optin:
+            st_ok, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv_optin.port,
+                "GET",
+                "/health",
+                host_header="box.demo.ts.net:8445",
+            )
+            self.assertEqual(st_ok, 200)
+            st_wrong_port, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv_optin.port,
+                "GET",
+                "/health",
+                host_header="box.demo.ts.net:9999",
+            )
+            self.assertEqual(st_wrong_port, 403)
+            st_other, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv_optin.port,
+                "GET",
+                "/health",
+                host_header="other.demo.ts.net:8445",
+            )
+            self.assertEqual(st_other, 403)
 
 
 if __name__ == "__main__":

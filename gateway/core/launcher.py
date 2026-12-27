@@ -25,12 +25,14 @@ import secrets
 import stat
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Literal, Sequence
 import urllib.error
 import urllib.request
 
 from .contracts import ContractValidationError, CoreGatewayError
 from .egress import build_safe_opener
+from .proxy import normalize_allowed_host_headers, normalize_control_cors_origins
 from .telemetry import (
     TelemetrySecurityError,
     open_parent_dir_nofollow,
@@ -46,6 +48,8 @@ DEFAULT_PROXY_PORT = 8787
 MIN_SERVICE_PORT = 1024
 MAX_SERVICE_PORT = 65535
 DEFAULT_HEALTH_TIMEOUT_S = 1.5
+DEFAULT_INSTALL_HEALTH_WAIT_S = 3.0
+DEFAULT_INSTALL_HEALTH_POLL_INTERVAL_S = 0.15
 MAX_HEALTH_RESPONSE_BYTES = 64 * 1024
 
 DEFAULT_LAUNCHAGENT_LABEL = "com.ai-privacy-kit.gateway"
@@ -53,6 +57,15 @@ DEFAULT_LAUNCHAGENT_RELPATH = Path("Library/LaunchAgents/com.ai-privacy-kit.gate
 DEFAULT_SYSTEMD_UNIT_NAME = "ai-privacy-kit.service"
 DEFAULT_SYSTEMD_UNIT_RELPATH = Path(".config/systemd/user/ai-privacy-kit.service")
 DEFAULT_SERVICE_LOGS_RELPATH = Path(".local/state/ai-privacy-kit/logs")
+DEFAULT_SERVICE_PATH_TAIL: tuple[str, ...] = (
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+)
 
 ALLOWED_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -243,6 +256,19 @@ def _validate_positive_finite(value: float, *, field_name: str) -> float:
     ):
         raise ContractValidationError(
             f"{field_name} must be a positive finite number, got {value!r}."
+        )
+    return float(value)
+
+
+def _validate_non_negative_finite(value: float, *, field_name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ContractValidationError(
+            f"{field_name} must be a non-negative finite number, got {value!r}."
         )
     return float(value)
 
@@ -467,6 +493,59 @@ def default_service_log_dir() -> Path:
     return Path.home() / DEFAULT_SERVICE_LOGS_RELPATH
 
 
+def default_service_path_entries() -> tuple[str, ...]:
+    """Return deterministic, safe absolute PATH directories for background services (no ambient `$PATH`)."""
+    return (
+        str(Path.home() / ".local" / "bin"),
+        *DEFAULT_SERVICE_PATH_TAIL,
+    )
+
+
+def _validate_service_path_entry(entry: str) -> str:
+    if not isinstance(entry, str) or not entry:
+        raise ContractValidationError("Service PATH entry must be a non-empty string.")
+    _reject_control_chars(entry, field_name="service PATH entry")
+    if entry.strip() != entry:
+        raise ContractValidationError(
+            f"Service PATH entry must not have leading or trailing whitespace: {entry!r}."
+        )
+    if ":" in entry:
+        raise ContractValidationError(
+            f"Service PATH entry must not contain ':': {entry!r}."
+        )
+    if not entry.startswith("/"):
+        raise ContractValidationError(
+            f"Service PATH entry must be an absolute path (relative entries like '.' are forbidden): {entry!r}."
+        )
+    parts = entry.split("/")
+    if "." in parts or ".." in parts:
+        raise ContractValidationError(
+            f"Service PATH entry must not contain '.' or '..' segments: {entry!r}."
+        )
+    return entry
+
+
+def build_safe_service_path(path_entries: Sequence[str] | None = None) -> str:
+    """Validate, deduplicate, and join deterministic absolute PATH segments for LaunchAgent/systemd."""
+    if path_entries is None:
+        raw_entries: Sequence[str] = default_service_path_entries()
+    else:
+        if isinstance(path_entries, (str, bytes)) or not isinstance(path_entries, (tuple, list)):
+            raise ContractValidationError("path_entries must be a tuple or list of absolute path strings.")
+        if not path_entries:
+            raise ContractValidationError("path_entries must not be empty.")
+        raw_entries = path_entries
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for seg in raw_entries:
+        clean = _validate_service_path_entry(seg)
+        if clean not in seen:
+            seen.add(clean)
+            deduped.append(clean)
+    return ":".join(deduped)
+
+
 def _normalize_abs_log_dir(log_dir: Path | str | None) -> Path:
     if log_dir is not None:
         _reject_control_chars(str(log_dir), field_name="log_dir")
@@ -474,6 +553,28 @@ def _normalize_abs_log_dir(log_dir: Path | str | None) -> Path:
     else:
         raw = default_service_log_dir()
     return Path(os.path.abspath(raw))
+
+
+def _append_serve_opt_in_args(
+    args: list[str],
+    *,
+    allowed_host_headers: Sequence[str] = (),
+    control_cors_allowed_origins: Sequence[str] = (),
+    control_cors_allow_tokenless_desktop: bool = False,
+) -> list[str]:
+    clean_allowed_hosts = normalize_allowed_host_headers(allowed_host_headers)
+    clean_cors_origins = normalize_control_cors_origins(control_cors_allowed_origins)
+    if not isinstance(control_cors_allow_tokenless_desktop, bool):
+        raise ContractValidationError("control_cors_allow_tokenless_desktop must be a bool.")
+
+    out = list(args)
+    for allowed_host in clean_allowed_hosts:
+        out.extend(["--allowed-host", allowed_host])
+    for cors_origin in clean_cors_origins:
+        out.extend(["--control-cors-origin", cors_origin])
+    if control_cors_allow_tokenless_desktop:
+        out.append("--control-cors-allow-tokenless-desktop")
+    return out
 
 
 def build_launchagent_plist_bytes(
@@ -484,11 +585,24 @@ def build_launchagent_plist_bytes(
     program_arguments: Sequence[str] | None = None,
     label: str = DEFAULT_LAUNCHAGENT_LABEL,
     log_dir: Path | str | None = None,
+    allowed_host_headers: Sequence[str] = (),
+    control_cors_allowed_origins: Sequence[str] = (),
+    control_cors_allow_tokenless_desktop: bool = False,
+    path_entries: Sequence[str] | None = None,
 ) -> bytes:
     """Generate a macOS LaunchAgent XML plist using stdlib `plistlib.dumps(...)`."""
     clean_label = _validate_service_label(label)
+    service_path = build_safe_service_path(path_entries)
+    clean_allowed_hosts = normalize_allowed_host_headers(allowed_host_headers)
+    clean_cors_origins = normalize_control_cors_origins(control_cors_allowed_origins)
+    if not isinstance(control_cors_allow_tokenless_desktop, bool):
+        raise ContractValidationError("control_cors_allow_tokenless_desktop must be a bool.")
 
     if program_arguments is not None:
+        if clean_allowed_hosts or clean_cors_origins or control_cors_allow_tokenless_desktop:
+            raise ContractValidationError(
+                "Cannot combine explicit program_arguments with serve opt-in flags."
+            )
         if not program_arguments or any(
             not isinstance(a, str) or not a.strip() for a in program_arguments
         ):
@@ -507,16 +621,21 @@ def build_launchagent_plist_bytes(
         if not raw_py.strip():
             raise ContractValidationError("python_executable must be non-empty.")
         abs_py = os.path.abspath(raw_py)
-        clean_args = [
-            abs_py,
-            "-m",
-            "gateway.v2_cli",
-            "serve",
-            "--host",
-            clean_host,
-            "--port",
-            str(clean_port),
-        ]
+        clean_args = _append_serve_opt_in_args(
+            [
+                abs_py,
+                "-m",
+                "gateway.v2_cli",
+                "serve",
+                "--host",
+                clean_host,
+                "--port",
+                str(clean_port),
+            ],
+            allowed_host_headers=clean_allowed_hosts,
+            control_cors_allowed_origins=clean_cors_origins,
+            control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
+        )
 
     eff_log_dir = _normalize_abs_log_dir(log_dir)
     stdout_log = _reject_control_chars(
@@ -529,6 +648,7 @@ def build_launchagent_plist_bytes(
     plist_obj: dict[str, Any] = {
         "Label": clean_label,
         "ProgramArguments": clean_args,
+        "EnvironmentVariables": {"PATH": service_path},
         "RunAtLoad": True,
         "KeepAlive": True,
         "StandardOutPath": stdout_log,
@@ -550,16 +670,32 @@ def _systemd_quote(arg: str) -> str:
     return arg
 
 
+def _systemd_env_assignment(key: str, value: str) -> str:
+    _reject_control_chars(key, field_name="systemd env key")
+    _reject_control_chars(value, field_name="systemd env value")
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("%", "%%")
+    )
+    return f'Environment="{key}={escaped}"'
+
+
 def build_systemd_unit_text(
     *,
     host: str = DEFAULT_PROXY_HOST,
     port: int = DEFAULT_PROXY_PORT,
     python_executable: str | None = None,
     log_dir: Path | str | None = None,
+    allowed_host_headers: Sequence[str] = (),
+    control_cors_allowed_origins: Sequence[str] = (),
+    control_cors_allow_tokenless_desktop: bool = False,
+    path_entries: Sequence[str] | None = None,
 ) -> str:
     """Generate a Linux `systemd --user` service unit for the local privacy proxy."""
     clean_host = validate_loopback_host(host)
     clean_port = validate_service_port(port)
+    service_path = build_safe_service_path(path_entries)
 
     raw_py = python_executable if python_executable is not None else sys.executable
     _reject_control_chars(raw_py, field_name="python_executable")
@@ -578,17 +714,23 @@ def build_systemd_unit_text(
         stdout_log = stdout_log.replace("%", "%%")
         stderr_log = stderr_log.replace("%", "%%")
 
-    exec_args = [
-        abs_py,
-        "-m",
-        "gateway.v2_cli",
-        "serve",
-        "--host",
-        clean_host,
-        "--port",
-        str(clean_port),
-    ]
+    exec_args = _append_serve_opt_in_args(
+        [
+            abs_py,
+            "-m",
+            "gateway.v2_cli",
+            "serve",
+            "--host",
+            clean_host,
+            "--port",
+            str(clean_port),
+        ],
+        allowed_host_headers=allowed_host_headers,
+        control_cors_allowed_origins=control_cors_allowed_origins,
+        control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
+    )
     exec_start = " ".join(_systemd_quote(a) for a in exec_args)
+    env_path_line = _systemd_env_assignment("PATH", service_path)
     return (
         "[Unit]\n"
         "Description=AI Privacy Kit Local Privacy Gateway\n"
@@ -596,6 +738,7 @@ def build_systemd_unit_text(
         "\n"
         "[Service]\n"
         "Type=simple\n"
+        f"{env_path_line}\n"
         f"ExecStart={exec_start}\n"
         "Restart=on-failure\n"
         "RestartSec=3\n"
@@ -701,6 +844,7 @@ def write_launchagent_plist(
     program_arguments: Sequence[str],
     label: str = DEFAULT_LAUNCHAGENT_LABEL,
     log_dir: Path | str | None = None,
+    path_entries: Sequence[str] | None = None,
 ) -> Path:
     """Atomically write a `0600` macOS LaunchAgent plist via `plistlib.dumps` and secure `0700`/`0600` log files (never runs launchctl)."""
     target = Path(plist_path).expanduser()
@@ -709,6 +853,7 @@ def write_launchagent_plist(
         program_arguments=program_arguments,
         label=label,
         log_dir=eff_log_dir,
+        path_entries=path_entries,
     )
     _ensure_secure_log_files(eff_log_dir)
     _write_secure_file_atomic(target, blob, mode=0o600, label="LaunchAgent plist")
@@ -759,12 +904,30 @@ def install_background_service(
     label: str = DEFAULT_LAUNCHAGENT_LABEL,
     uid: int | None = None,
     run_fn: Callable[..., Any] | None = None,
+    allowed_host_headers: Sequence[str] = (),
+    control_cors_allowed_origins: Sequence[str] = (),
+    control_cors_allow_tokenless_desktop: bool = False,
+    path_entries: Sequence[str] | None = None,
+    wait_for_health_s: float | None = None,
+    health_probe_fn: Callable[[str, int], ProxyHealthResult] | None = None,
 ) -> ServiceInstallResult:
     """Install and bootstrap the loopback-only background proxy service (macOS LaunchAgent / Linux systemd)."""
     plat = _normalize_service_platform(platform_name)
     clean_host = validate_loopback_host(host)
     clean_port = validate_service_port(port)
     clean_label = _validate_service_label(label)
+    clean_allowed_hosts = normalize_allowed_host_headers(allowed_host_headers)
+    clean_cors_origins = normalize_control_cors_origins(control_cors_allowed_origins)
+    if not isinstance(control_cors_allow_tokenless_desktop, bool):
+        raise ContractValidationError("control_cors_allow_tokenless_desktop must be a bool.")
+    if health_probe_fn is not None and not callable(health_probe_fn):
+        raise ContractValidationError("health_probe_fn must be callable or None.")
+    if wait_for_health_s is None:
+        eff_wait_s = DEFAULT_INSTALL_HEALTH_WAIT_S if run_fn is None else 0.0
+    else:
+        eff_wait_s = _validate_non_negative_finite(
+            wait_for_health_s, field_name="wait_for_health_s"
+        )
 
     target = (
         Path(service_file).expanduser()
@@ -781,6 +944,10 @@ def install_background_service(
             python_executable=python_executable,
             label=clean_label,
             log_dir=eff_log_dir,
+            allowed_host_headers=clean_allowed_hosts,
+            control_cors_allowed_origins=clean_cors_origins,
+            control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
+            path_entries=path_entries,
         )
         content = blob.decode("utf-8")
         bootout_cmd = ("launchctl", "bootout", f"gui/{eff_uid}/{clean_label}")
@@ -793,6 +960,10 @@ def install_background_service(
             port=clean_port,
             python_executable=python_executable,
             log_dir=eff_log_dir,
+            allowed_host_headers=clean_allowed_hosts,
+            control_cors_allowed_origins=clean_cors_origins,
+            control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
+            path_entries=path_entries,
         )
         blob = content.encode("utf-8")
         eff_label = _validate_service_label(target.name or DEFAULT_SYSTEMD_UNIT_NAME)
@@ -827,6 +998,29 @@ def install_background_service(
         for cmd in planned_commands:
             _run_service_cmd(cmd, run_fn=run_fn, timeout=10.0, check=True)
         detail = f"Installed 0600 systemd user unit and enabled {eff_label}."
+
+    if eff_wait_s > 0.0:
+        eff_probe = health_probe_fn if health_probe_fn is not None else probe_proxy_health
+        deadline = time.monotonic() + eff_wait_s
+        last_health: ProxyHealthResult | None = None
+        verified = False
+        while True:
+            last_health = eff_probe(clean_host, clean_port)
+            if last_health.verified:
+                verified = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            time.sleep(min(DEFAULT_INSTALL_HEALTH_POLL_INTERVAL_S, remaining))
+        if verified and last_health is not None:
+            detail = f"{detail} Proxy /health verified ({last_health.url})."
+        else:
+            reason = last_health.reason if last_health is not None else "not yet verified"
+            detail = (
+                f"{detail} Proxy /health still starting after {eff_wait_s:.1f}s "
+                f"({reason}); check 'privacy-kit service status'."
+            )
 
     return ServiceInstallResult(
         ok=True,
@@ -1073,6 +1267,8 @@ def format_service_install_result(result: ServiceInstallResult) -> str:
     lines.append("  Commands:")
     for cmd in result.commands:
         lines.append(f"    {' '.join(cmd)}")
+    if not result.dry_run and result.detail:
+        lines.append(f"  Status:       {result.detail}")
     if result.dry_run:
         lines.append("")
         lines.append("--- Generated Service Definition ---")
@@ -1121,11 +1317,14 @@ def format_service_uninstall_result(result: ServiceUninstallResult) -> str:
 __all__ = [
     "ALLOWED_LOOPBACK_HOSTS",
     "DEFAULT_HEALTH_TIMEOUT_S",
+    "DEFAULT_INSTALL_HEALTH_POLL_INTERVAL_S",
+    "DEFAULT_INSTALL_HEALTH_WAIT_S",
     "DEFAULT_LAUNCHAGENT_LABEL",
     "DEFAULT_LAUNCHAGENT_RELPATH",
     "DEFAULT_PROXY_HOST",
     "DEFAULT_PROXY_PORT",
     "DEFAULT_SERVICE_LOGS_RELPATH",
+    "DEFAULT_SERVICE_PATH_TAIL",
     "DEFAULT_SYSTEMD_UNIT_NAME",
     "DEFAULT_SYSTEMD_UNIT_RELPATH",
     "LauncherError",
@@ -1140,9 +1339,11 @@ __all__ = [
     "ServiceStatusResult",
     "ServiceUninstallResult",
     "build_launchagent_plist_bytes",
+    "build_safe_service_path",
     "build_systemd_unit_text",
     "default_service_file_path",
     "default_service_log_dir",
+    "default_service_path_entries",
     "format_loopback_base_url",
     "format_service_install_result",
     "format_service_status_result",

@@ -25,13 +25,18 @@ if str(REPO_ROOT) not in sys.path:
 
 from gateway.core import (  # noqa: E402
     ContractValidationError,
+    DEFAULT_INSTALL_HEALTH_POLL_INTERVAL_S,
+    DEFAULT_INSTALL_HEALTH_WAIT_S,
     DEFAULT_LAUNCHAGENT_LABEL,
+    DEFAULT_SERVICE_PATH_TAIL,
     LauncherError,
     LauncherSecurityError,
     PROXY_SERVICE_IDENTITY,
     ProxyHealthResult,
     build_launchagent_plist_bytes,
+    build_safe_service_path,
     build_systemd_unit_text,
+    default_service_path_entries,
     format_loopback_base_url,
     format_service_install_result,
     format_service_status_result,
@@ -690,6 +695,355 @@ class TestBackgroundServiceLifecycle(unittest.TestCase):
             log_dir=Path("/tmp/fake-logs"),
         )
         self.assertEqual(plistlib.loads(plist_bytes)["Label"], DEFAULT_LAUNCHAGENT_LABEL)
+
+    def test_service_opt_in_allowed_hosts_cors_and_tokenless_desktop_args(self) -> None:
+        # 1. Default omits all opt-in flags (fail-closed)
+        default_plist = plistlib.loads(
+            build_launchagent_plist_bytes(
+                host="127.0.0.1",
+                port=8787,
+                python_executable="/usr/bin/python3",
+                log_dir=Path("/tmp/fake-logs"),
+            )
+        )
+        self.assertNotIn("--allowed-host", default_plist["ProgramArguments"])
+        self.assertNotIn("--control-cors-origin", default_plist["ProgramArguments"])
+        self.assertNotIn("--control-cors-allow-tokenless-desktop", default_plist["ProgramArguments"])
+
+        default_unit = build_systemd_unit_text(
+            host="127.0.0.1",
+            port=8787,
+            python_executable="/usr/bin/python3",
+            log_dir=Path("/tmp/fake-logs"),
+        )
+        self.assertNotIn("--allowed-host", default_unit)
+        self.assertNotIn("--control-cors-origin", default_unit)
+        self.assertNotIn("--control-cors-allow-tokenless-desktop", default_unit)
+
+        # 2. Explicit opt-in flags normalize, deduplicate, and forward cleanly on macOS & Linux
+        plist_opt = plistlib.loads(
+            build_launchagent_plist_bytes(
+                host="127.0.0.1",
+                port=8787,
+                python_executable="/usr/bin/python3",
+                log_dir=Path("/tmp/fake-logs"),
+                allowed_host_headers=("BOX.DEMO.TS.NET:8445", "box.demo.ts.net:8445", "100.64.0.1:8445"),
+                control_cors_allowed_origins=("DESKAPP://APP", "deskapp://app", "http://localhost:5173"),
+                control_cors_allow_tokenless_desktop=True,
+            )
+        )
+        self.assertEqual(
+            plist_opt["ProgramArguments"],
+            [
+                "/usr/bin/python3",
+                "-m",
+                "gateway.v2_cli",
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8787",
+                "--allowed-host",
+                "box.demo.ts.net:8445",
+                "--allowed-host",
+                "100.64.0.1:8445",
+                "--control-cors-origin",
+                "deskapp://app",
+                "--control-cors-origin",
+                "http://localhost:5173",
+                "--control-cors-allow-tokenless-desktop",
+            ],
+        )
+
+        unit_opt = build_systemd_unit_text(
+            host="127.0.0.1",
+            port=8787,
+            python_executable="/usr/bin/python3",
+            log_dir=Path("/tmp/fake-logs"),
+            allowed_host_headers=("BOX.DEMO.TS.NET:8445",),
+            control_cors_allowed_origins=("deskapp://app",),
+            control_cors_allow_tokenless_desktop=True,
+        )
+        self.assertIn(
+            "ExecStart=/usr/bin/python3 -m gateway.v2_cli serve --host 127.0.0.1 --port 8787 "
+            "--allowed-host box.demo.ts.net:8445 --control-cors-origin deskapp://app "
+            "--control-cors-allow-tokenless-desktop",
+            unit_opt,
+        )
+
+        # 3. install_background_service forwards opt-in flags on both platforms
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res_mac = install_background_service(
+                platform_name="darwin",
+                service_file=root / "test.plist",
+                log_dir=root / "logs",
+                python_executable="/usr/bin/python3",
+                dry_run=True,
+                uid=501,
+                allowed_host_headers=("box.demo.ts.net:8445",),
+                control_cors_allowed_origins=("deskapp://app",),
+                control_cors_allow_tokenless_desktop=True,
+            )
+            parsed_mac = plistlib.loads(res_mac.content.encode("utf-8"))
+            self.assertIn("--allowed-host", parsed_mac["ProgramArguments"])
+            self.assertIn("box.demo.ts.net:8445", parsed_mac["ProgramArguments"])
+            self.assertIn("--control-cors-origin", parsed_mac["ProgramArguments"])
+            self.assertIn("deskapp://app", parsed_mac["ProgramArguments"])
+            self.assertIn("--control-cors-allow-tokenless-desktop", parsed_mac["ProgramArguments"])
+
+        # 4. Adversarial inputs & ambiguous program_arguments + flags fail closed
+        for bad_host in ("*.ts.net", "http://box.demo.ts.net", "box.demo.ts.net/api", "box\r\n.ts.net"):
+            with self.assertRaises(ContractValidationError):
+                build_launchagent_plist_bytes(allowed_host_headers=(bad_host,))
+            with self.assertRaises(ContractValidationError):
+                build_systemd_unit_text(allowed_host_headers=(bad_host,))
+        with self.assertRaises(ContractValidationError):
+            build_launchagent_plist_bytes(control_cors_allowed_origins=("*",))
+        with self.assertRaises(ContractValidationError):
+            build_launchagent_plist_bytes(control_cors_allow_tokenless_desktop="true")  # type: ignore[arg-type]
+        with self.assertRaises(ContractValidationError):
+            build_launchagent_plist_bytes(
+                program_arguments=["/usr/bin/python3", "-m", "gateway.v2_cli", "serve"],
+                allowed_host_headers=("box.demo.ts.net:8445",),
+            )
+
+    def test_deterministic_safe_service_path_in_launchagent_and_systemd(self) -> None:
+        expected_entries = default_service_path_entries()
+        self.assertEqual(expected_entries[0], str(Path.home() / ".local" / "bin"))
+        self.assertEqual(expected_entries[1:], DEFAULT_SERVICE_PATH_TAIL)
+        expected_path = ":".join(expected_entries)
+
+        # Ambient untrusted PATH (e.g. '.' or attacker dir) MUST NEVER leak into generated files
+        with mock.patch.dict(os.environ, {"PATH": ".:/tmp/untrusted-injected-bin:/usr/bin"}):
+            plist_parsed = plistlib.loads(
+                build_launchagent_plist_bytes(
+                    host="127.0.0.1",
+                    port=8787,
+                    python_executable="/usr/bin/python3",
+                    log_dir=Path("/tmp/fake-logs"),
+                )
+            )
+            self.assertEqual(plist_parsed["EnvironmentVariables"], {"PATH": expected_path})
+            self.assertNotIn("untrusted-injected-bin", plist_parsed["EnvironmentVariables"]["PATH"])
+
+            unit_text = build_systemd_unit_text(
+                host="127.0.0.1",
+                port=8787,
+                python_executable="/usr/bin/python3",
+                log_dir=Path("/tmp/fake-logs"),
+            )
+            self.assertIn(f'Environment="PATH={expected_path}"', unit_text)
+            self.assertNotIn("untrusted-injected-bin", unit_text)
+
+            # Backwards-compatible write_launchagent_plist also includes deterministic safe PATH
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / "compat.plist"
+                write_launchagent_plist(
+                    p,
+                    program_arguments=["/usr/bin/python3", "-m", "gateway.v2_cli", "serve"],
+                    log_dir=Path(tmp) / "logs",
+                )
+                written_parsed = plistlib.loads(p.read_bytes())
+                self.assertEqual(written_parsed["EnvironmentVariables"], {"PATH": expected_path})
+
+        # Deduplication preserves order
+        self.assertEqual(
+            build_safe_service_path(["/opt/homebrew/bin", "/usr/bin", "/opt/homebrew/bin"]),
+            "/opt/homebrew/bin:/usr/bin",
+        )
+
+        # Systemd Environment= escapes %, ", \ safely
+        unit_esc = build_systemd_unit_text(
+            host="127.0.0.1",
+            port=8787,
+            python_executable="/usr/bin/python3",
+            log_dir=Path("/tmp/fake-logs"),
+            path_entries=['/opt/a%b"c\\d/bin', "/usr/bin"],
+        )
+        self.assertIn(r'Environment="PATH=/opt/a%%b\"c\\d/bin:/usr/bin"', unit_esc)
+
+        # Adversarial PATH entries fail closed
+        for bad_entries in (
+            (),
+            "/usr/bin:/bin",
+            (".",),
+            ("./bin",),
+            ("../bin",),
+            ("usr/bin",),
+            ("/usr/bin/..",),
+            ("/usr/./bin",),
+            ("/usr/bin:/tmp/evil",),
+            ("/usr/bin\nExecStart=/tmp/evil",),
+            ("/usr/bin\r",),
+            ("/usr/bin\x00",),
+            ("/usr/bin ",),
+            ("",),
+            (123,),
+        ):
+            with self.assertRaises(ContractValidationError, msg=f"Should reject path_entries={bad_entries!r}"):
+                build_safe_service_path(bad_entries)  # type: ignore[arg-type]
+
+    def test_install_background_service_bounded_health_readiness_wait(self) -> None:
+        unverified = ProxyHealthResult(
+            False, False, None, None, "http://127.0.0.1:8793/health", "No proxy listening on 127.0.0.1:8793."
+        )
+        verified = ProxyHealthResult(
+            True, True, 200, PROXY_SERVICE_IDENTITY, "http://127.0.0.1:8793/health", "Verified ai-privacy-kit proxy."
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plist_path = root / "wait.plist"
+            log_dir = root / "logs"
+
+            # 1. Mocked run_fn with default wait_for_health_s=None -> 0.0s (zero probe calls!)
+            with mock.patch.object(launcher_mod, "probe_proxy_health") as probe_spy:
+                res_mock = install_background_service(
+                    host="127.0.0.1",
+                    port=8793,
+                    dry_run=False,
+                    platform_name="darwin",
+                    service_file=plist_path,
+                    log_dir=log_dir,
+                    python_executable="/usr/bin/python3",
+                    uid=501,
+                    run_fn=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""),
+                )
+            self.assertTrue(res_mock.ok)
+            probe_spy.assert_not_called()
+
+            # 2. Real run_fn=None (subprocess.run patched) defaults wait_for_health_s to 3.0s and verifies /health
+            with (
+                mock.patch.object(
+                    subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["launchctl"], 0, "", ""),
+                ),
+                mock.patch.object(launcher_mod, "probe_proxy_health", return_value=verified) as live_probe_spy,
+            ):
+                res_live = install_background_service(
+                    host="127.0.0.1",
+                    port=8793,
+                    dry_run=False,
+                    platform_name="darwin",
+                    service_file=plist_path,
+                    log_dir=log_dir,
+                    python_executable="/usr/bin/python3",
+                    uid=501,
+                )
+            self.assertTrue(res_live.ok)
+            live_probe_spy.assert_called_once_with("127.0.0.1", 8793)
+            self.assertIn("verified", res_live.detail.lower())
+            self.assertIn("Status:", format_service_install_result(res_live))
+
+            # 3. Explicit wait_for_health_s > 0 polls every 0.15s until verified=True
+            probe_results = iter([unverified, unverified, verified])
+            probe_calls: list[tuple[str, int]] = []
+            sleep_calls: list[float] = []
+            now_box = [100.0]
+
+            def _fake_monotonic() -> float:
+                return now_box[0]
+
+            def _fake_sleep(secs: float) -> None:
+                sleep_calls.append(secs)
+                now_box[0] += secs
+
+            def _flaky_probe(h: str, p: int) -> ProxyHealthResult:
+                probe_calls.append((h, p))
+                return next(probe_results)
+
+            with (
+                mock.patch.object(launcher_mod.time, "monotonic", side_effect=_fake_monotonic),
+                mock.patch.object(launcher_mod.time, "sleep", side_effect=_fake_sleep),
+            ):
+                res_poll = install_background_service(
+                    host="127.0.0.1",
+                    port=8793,
+                    dry_run=False,
+                    platform_name="darwin",
+                    service_file=plist_path,
+                    log_dir=log_dir,
+                    python_executable="/usr/bin/python3",
+                    uid=501,
+                    run_fn=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""),
+                    wait_for_health_s=DEFAULT_INSTALL_HEALTH_WAIT_S,
+                    health_probe_fn=_flaky_probe,
+                )
+            self.assertTrue(res_poll.ok)
+            self.assertEqual(probe_calls, [("127.0.0.1", 8793)] * 3)
+            self.assertEqual(sleep_calls, [DEFAULT_INSTALL_HEALTH_POLL_INTERVAL_S] * 2)
+            self.assertIn("Proxy /health verified", res_poll.detail)
+
+            # 4. Slow start hits deadline: install STILL returns ok=True and detail notes still starting
+            slow_calls = 0
+            slow_sleeps: list[float] = []
+            now_box2 = [200.0]
+
+            def _slow_sleep(secs: float) -> None:
+                slow_sleeps.append(secs)
+                now_box2[0] += secs
+
+            def _always_unverified(_h: str, _p: int) -> ProxyHealthResult:
+                nonlocal slow_calls
+                slow_calls += 1
+                return unverified
+
+            with (
+                mock.patch.object(launcher_mod.time, "monotonic", side_effect=lambda: now_box2[0]),
+                mock.patch.object(launcher_mod.time, "sleep", side_effect=_slow_sleep),
+            ):
+                res_slow = install_background_service(
+                    host="127.0.0.1",
+                    port=8793,
+                    dry_run=False,
+                    platform_name="linux",
+                    service_file=root / "ai-privacy-kit.service",
+                    log_dir=log_dir,
+                    python_executable="/usr/bin/python3",
+                    run_fn=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""),
+                    wait_for_health_s=0.4,
+                    health_probe_fn=_always_unverified,
+                )
+            self.assertTrue(res_slow.ok)
+            self.assertGreaterEqual(slow_calls, 3)
+            self.assertAlmostEqual(sum(slow_sleeps), 0.4, places=6)
+            self.assertIn("still starting", res_slow.detail)
+            self.assertIn("privacy-kit service status", res_slow.detail)
+
+            # 5. dry_run never probes even with wait_for_health_s > 0
+            dry_probe_spy = mock.Mock(return_value=verified)
+            res_dry = install_background_service(
+                host="127.0.0.1",
+                port=8793,
+                dry_run=True,
+                platform_name="darwin",
+                service_file=plist_path,
+                log_dir=log_dir,
+                uid=501,
+                wait_for_health_s=2.0,
+                health_probe_fn=dry_probe_spy,
+            )
+            self.assertTrue(res_dry.ok)
+            dry_probe_spy.assert_not_called()
+
+            # 6. Invalid wait_for_health_s or non-callable health_probe_fn fail closed
+            for bad_wait in (-0.1, float("nan"), float("inf"), float("-inf"), True, False, "1.0"):
+                with self.assertRaises(ContractValidationError, msg=f"Should reject wait={bad_wait!r}"):
+                    install_background_service(
+                        dry_run=True,
+                        platform_name="darwin",
+                        uid=501,
+                        wait_for_health_s=bad_wait,  # type: ignore[arg-type]
+                    )
+            with self.assertRaises(ContractValidationError):
+                install_background_service(
+                    dry_run=True,
+                    platform_name="darwin",
+                    uid=501,
+                    health_probe_fn="not-callable",  # type: ignore[arg-type]
+                )
 
 
 class TestPackagingAndAgentDocsSanity(unittest.TestCase):

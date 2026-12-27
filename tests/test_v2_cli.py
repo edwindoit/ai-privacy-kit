@@ -4526,6 +4526,181 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
             self.assertEqual(seen_zdr_or, [True])
             self.assertIn("OpenRouter ZDR", buf_setup_or.getvalue())
 
+    def test_serve_and_service_install_allowed_hosts_and_tokenless_desktop_flags_and_env(self) -> None:
+        # 1. Fail-closed defaults in load_runtime_config
+        default_cfg = v2_cli.load_runtime_config(env={})
+        self.assertEqual(default_cfg.allowed_host_headers, ())
+        self.assertFalse(default_cfg.control_cors_allow_tokenless_desktop)
+
+        # 2. Env var parsing: comma-separated hosts + strict bool env
+        env_cfg = v2_cli.load_runtime_config(
+            env={
+                "AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS": "BOX.DEMO.TS.NET:8445, 100.64.0.1:8445, box.demo.ts.net:8445",
+                "AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP": "true",
+            }
+        )
+        self.assertEqual(
+            env_cfg.allowed_host_headers,
+            ("box.demo.ts.net:8445", "100.64.0.1:8445"),
+        )
+        self.assertTrue(env_cfg.control_cors_allow_tokenless_desktop)
+
+        env_cfg_false = v2_cli.load_runtime_config(
+            env={"AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP": "false"}
+        )
+        self.assertFalse(env_cfg_false.control_cors_allow_tokenless_desktop)
+
+        # Strict bool env MUST reject explicit empty or invalid strings
+        for bad_bool in ("", "   ", "maybe", "2", "TRUE_ISH"):
+            with self.assertRaises(ContractValidationError, msg=f"Should reject strict bool {bad_bool!r}"):
+                v2_cli.load_runtime_config(
+                    env={"AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP": bad_bool}
+                )
+
+        # Adversarial AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS fails closed
+        for bad_env_hosts in (
+            "*.demo.ts.net",
+            "http://box.demo.ts.net:8445",
+            "box.demo.ts.net/api",
+            "user@box.example",
+            "box.demo.ts.net:8445\r\n",
+            ",".join(f"n{i}.demo.ts.net:8445" for i in range(17)),
+        ):
+            with self.assertRaises(ContractValidationError, msg=f"Should reject env hosts {bad_env_hosts!r}"):
+                v2_cli.load_runtime_config(env={"AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS": bad_env_hosts})
+
+        # 3. `serve --check-only --json` default, CLI flags, env propagation, and adversarial failures
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "host_flags_audit.v2.jsonl"
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k
+                not in (
+                    "AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS",
+                    "AI_PRIVACY_KIT_CONTROL_CORS_ORIGINS",
+                    "AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP",
+                )
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc_def, out_def, err_def = self._run_cli([
+                    "serve",
+                    "--audit-log", str(ledger_path),
+                    "--settings-path", ":memory:",
+                    "--check-only",
+                    "--json",
+                ])
+                self.assertEqual(rc_def, 0, err_def)
+                sum_def = json.loads(out_def)
+                self.assertEqual(sum_def["allowed_host_headers"], [])
+                self.assertEqual(sum_def["control_cors_allowed_origins"], [])
+                self.assertFalse(sum_def["control_cors_allow_tokenless_desktop"])
+
+                rc_flg, out_flg, err_flg = self._run_cli([
+                    "serve",
+                    "--audit-log", str(ledger_path),
+                    "--settings-path", ":memory:",
+                    "--allowed-host", "BOX.DEMO.TS.NET:8445",
+                    "--allowed-host", "100.64.0.1:8445",
+                    "--control-cors-origin", "deskapp://app",
+                    "--control-cors-allow-tokenless-desktop",
+                    "--check-only",
+                    "--json",
+                ])
+                self.assertEqual(rc_flg, 0, err_flg)
+                sum_flg = json.loads(out_flg)
+                self.assertEqual(sum_flg["allowed_host_headers"], ["box.demo.ts.net:8445", "100.64.0.1:8445"])
+                self.assertEqual(sum_flg["control_cors_allowed_origins"], ["deskapp://app"])
+                self.assertTrue(sum_flg["control_cors_allow_tokenless_desktop"])
+
+            # Env propagation when flags omitted (verifies --control-cors-allow-tokenless-desktop default=None)
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **clean_env,
+                    "AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS": "node1.demo.ts.net:8445",
+                    "AI_PRIVACY_KIT_CONTROL_CORS_ORIGINS": "deskapp://app",
+                    "AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP": "1",
+                },
+                clear=True,
+            ):
+                rc_env, out_env, err_env = self._run_cli([
+                    "serve",
+                    "--audit-log", str(ledger_path),
+                    "--settings-path", ":memory:",
+                    "--check-only",
+                    "--json",
+                ])
+                self.assertEqual(rc_env, 0, err_env)
+                sum_env = json.loads(out_env)
+                self.assertEqual(sum_env["allowed_host_headers"], ["node1.demo.ts.net:8445"])
+                self.assertEqual(sum_env["control_cors_allowed_origins"], ["deskapp://app"])
+                self.assertTrue(sum_env["control_cors_allow_tokenless_desktop"])
+
+            # Adversarial `--allowed-host` fails closed with exit 2
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                for bad_host in ("*.demo.ts.net", "http://box.demo.ts.net", "box.demo.ts.net/path", "box.demo.ts.net:99999"):
+                    rc_bad, _, _ = self._run_cli([
+                        "serve",
+                        "--audit-log", str(ledger_path),
+                        "--settings-path", ":memory:",
+                        "--allowed-host", bad_host,
+                        "--check-only",
+                    ])
+                    self.assertEqual(rc_bad, 2, f"Expected exit 2 for --allowed-host {bad_host!r}")
+
+            # 4. `service install --dry-run --json` with flags, env vars, and fail-closed rejections
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc_svc_flg, out_svc_flg, err_svc_flg = self._run_cli([
+                    "service", "install",
+                    "--dry-run", "--json",
+                    "--allowed-host", "BOX.DEMO.TS.NET:8445",
+                    "--control-cors-origin", "deskapp://app",
+                    "--control-cors-allow-tokenless-desktop",
+                ])
+                self.assertEqual(rc_svc_flg, 0, err_svc_flg)
+                svc_payload = json.loads(out_svc_flg)
+                self.assertIn("--allowed-host", svc_payload["content"])
+                self.assertIn("box.demo.ts.net:8445", svc_payload["content"])
+                self.assertIn("--control-cors-origin", svc_payload["content"])
+                self.assertIn("deskapp://app", svc_payload["content"])
+                self.assertIn("--control-cors-allow-tokenless-desktop", svc_payload["content"])
+                self.assertIn("/opt/homebrew/bin", svc_payload["content"])
+
+                rc_svc_bad, _, _ = self._run_cli([
+                    "service", "install",
+                    "--dry-run",
+                    "--allowed-host", "https://evil.example",
+                ])
+                self.assertEqual(rc_svc_bad, 2)
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **clean_env,
+                    "AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS": "node2.demo.ts.net:8445",
+                    "AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP": "true",
+                },
+                clear=True,
+            ):
+                rc_svc_env, out_svc_env, err_svc_env = self._run_cli([
+                    "service", "install", "--dry-run", "--json",
+                ])
+                self.assertEqual(rc_svc_env, 0, err_svc_env)
+                svc_env_content = json.loads(out_svc_env)["content"]
+                self.assertIn("node2.demo.ts.net:8445", svc_env_content)
+                self.assertIn("--control-cors-allow-tokenless-desktop", svc_env_content)
+
+            # Explicit empty strict bool env fails closed on `service install`
+            with mock.patch.dict(
+                os.environ,
+                {**clean_env, "AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP": ""},
+                clear=True,
+            ):
+                rc_svc_empty, _, _ = self._run_cli(["service", "install", "--dry-run"])
+                self.assertEqual(rc_svc_empty, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

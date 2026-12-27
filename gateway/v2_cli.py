@@ -144,6 +144,7 @@ from .core.proxy import (
     UpstreamEndpoint,
     UpstreamRequest,
     UpstreamResult,
+    normalize_allowed_host_headers,
     normalize_control_cors_origins,
 )
 from .core.router import PrivacyRouter, TierAvailability
@@ -237,6 +238,41 @@ def _parse_bool_env(raw: str | None, *, default: bool) -> bool:
     if cleaned in ("0", "false", "no", "off", ""):
         return False
     raise ContractValidationError(f"Invalid boolean environment value: {raw!r}.")
+
+
+def _parse_strict_bool_env(raw: str | None, *, default: bool, name: str) -> bool:
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned in ("1", "true", "yes", "on"):
+        return True
+    if cleaned in ("0", "false", "no", "off"):
+        return False
+    raise ContractValidationError(f"Invalid boolean environment value for {name}: {raw!r}.")
+
+
+def _load_allowed_host_headers_env(source: Mapping[str, str]) -> tuple[str, ...]:
+    raw = source.get("AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS")
+    if raw is None:
+        return ()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ContractValidationError(
+            "AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS must not contain control characters."
+        )
+    entries = tuple(part.strip(" ") for part in raw.split(",") if part.strip(" "))
+    return normalize_allowed_host_headers(entries)
+
+
+def _load_control_cors_origins_env(source: Mapping[str, str]) -> tuple[str, ...]:
+    raw = source.get("AI_PRIVACY_KIT_CONTROL_CORS_ORIGINS")
+    if raw is None:
+        return ()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ContractValidationError(
+            "AI_PRIVACY_KIT_CONTROL_CORS_ORIGINS must not contain control characters."
+        )
+    entries = tuple(part.strip(" ") for part in raw.split(",") if part.strip(" "))
+    return normalize_control_cors_origins(entries)
 
 
 def _parse_float_env(raw: str | None, *, default: float, name: str) -> float:
@@ -552,7 +588,9 @@ class V2RuntimeConfig:
     proxy_host: str = DEFAULT_PROXY_HOST
     proxy_port: int = DEFAULT_PROXY_PORT
     allow_tailscale_bind: bool = False
+    allowed_host_headers: tuple[str, ...] = ()
     control_cors_allowed_origins: tuple[str, ...] = ()
+    control_cors_allow_tokenless_desktop: bool = False
     token_file: Path | None = None
     token_env_var: str | None = None
     default_preset: Preset = Preset.AUTO
@@ -584,9 +622,16 @@ class V2RuntimeConfig:
             object.__setattr__(self, "token_file", Path(self.token_file))
         object.__setattr__(
             self,
+            "allowed_host_headers",
+            normalize_allowed_host_headers(self.allowed_host_headers),
+        )
+        object.__setattr__(
+            self,
             "control_cors_allowed_origins",
             normalize_control_cors_origins(self.control_cors_allowed_origins),
         )
+        if not isinstance(self.control_cors_allow_tokenless_desktop, bool):
+            raise ContractValidationError("control_cors_allow_tokenless_desktop must be a bool.")
 
 
 def load_runtime_config(
@@ -685,9 +730,12 @@ def load_runtime_config(
         name="AI_PRIVACY_KIT_PROXY_PORT",
     )
     allow_tailscale = _parse_bool_env(source.get("AI_PRIVACY_KIT_ALLOW_TAILSCALE"), default=False)
-    cors_origins_raw = (source.get("AI_PRIVACY_KIT_CONTROL_CORS_ORIGINS") or "").strip()
-    control_cors_allowed_origins = tuple(
-        origin.strip() for origin in cors_origins_raw.split(",") if origin.strip()
+    allowed_host_headers = _load_allowed_host_headers_env(source)
+    control_cors_allowed_origins = _load_control_cors_origins_env(source)
+    control_cors_allow_tokenless_desktop = _parse_strict_bool_env(
+        source.get("AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP"),
+        default=False,
+        name="AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP",
     )
     token_file_raw = (source.get("AI_PRIVACY_KIT_TOKEN_FILE") or "").strip()
     token_file = Path(token_file_raw).expanduser() if token_file_raw else None
@@ -726,7 +774,9 @@ def load_runtime_config(
         proxy_host=proxy_host,
         proxy_port=proxy_port,
         allow_tailscale_bind=allow_tailscale,
+        allowed_host_headers=allowed_host_headers,
         control_cors_allowed_origins=control_cors_allowed_origins,
+        control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
         token_file=token_file,
         token_env_var=token_env_var,
         default_preset=default_preset,
@@ -868,7 +918,9 @@ def build_default_proxy_server(
         host=cfg.proxy_host,
         port=cfg.proxy_port,
         allow_tailscale_bind=cfg.allow_tailscale_bind,
+        allowed_host_headers=cfg.allowed_host_headers,
         control_cors_allowed_origins=cfg.control_cors_allowed_origins,
+        control_cors_allow_tokenless_desktop=cfg.control_cors_allow_tokenless_desktop,
         token_file=cfg.token_file,
         token_env_var=cfg.token_env_var,
         default_preset=cfg.default_preset,
@@ -1429,6 +1481,16 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         help="Opt in to Tailscale CGNAT bind (requires 0600 --token-file or --token-env).",
     )
     sv.add_argument(
+        "--allowed-host",
+        action="append",
+        default=None,
+        dest="allowed_host_headers",
+        help=(
+            "Opt-in exact reverse-proxy Host header (`host` or `host:port`, e.g. for Tailscale Serve; "
+            "repeatable; defaults to AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS or empty/loopback-only)."
+        ),
+    )
+    sv.add_argument(
         "--control-cors-origin",
         action="append",
         default=None,
@@ -1436,6 +1498,16 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         help=(
             "Opt-in exact CORS origin strictly for /v1/control/state and /v1/control/settings "
             "(repeatable; defaults to AI_PRIVACY_KIT_CONTROL_CORS_ORIGINS or empty/disabled)."
+        ),
+    )
+    sv.add_argument(
+        "--control-cors-allow-tokenless-desktop",
+        action="store_true",
+        default=None,
+        dest="control_cors_allow_tokenless_desktop",
+        help=(
+            "Opt in to tokenless desktop Control Center CORS/origin reads and writes on explicitly allowed "
+            "custom desktop origins (defaults to AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP or false)."
         ),
     )
     sv.add_argument("--token-file", default=None, help="Path to 0600 bearer token file.")
@@ -1924,6 +1996,36 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         help=f"Strict loopback host (127.0.0.1, localhost, or ::1; default: {DEFAULT_PROXY_HOST}).",
     )
     svc_install.add_argument(
+        "--allowed-host",
+        action="append",
+        default=None,
+        dest="allowed_host_headers",
+        help=(
+            "Opt-in exact reverse-proxy Host header (`host` or `host:port`, e.g. for Tailscale Serve; "
+            "repeatable; defaults to AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS or empty/loopback-only)."
+        ),
+    )
+    svc_install.add_argument(
+        "--control-cors-origin",
+        action="append",
+        default=None,
+        dest="control_cors_origins",
+        help=(
+            "Opt-in exact CORS origin strictly for /v1/control/state and /v1/control/settings "
+            "(repeatable; defaults to AI_PRIVACY_KIT_CONTROL_CORS_ORIGINS or empty/disabled)."
+        ),
+    )
+    svc_install.add_argument(
+        "--control-cors-allow-tokenless-desktop",
+        action="store_true",
+        default=None,
+        dest="control_cors_allow_tokenless_desktop",
+        help=(
+            "Opt in to tokenless desktop Control Center CORS/origin reads and writes on explicitly allowed "
+            "custom desktop origins (defaults to AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP or false)."
+        ),
+    )
+    svc_install.add_argument(
         "--dry-run",
         action="store_true",
         help="Print generated service definition and commands without writing files or invoking launchctl/systemctl.",
@@ -2173,18 +2275,32 @@ def _run_serve(args: argparse.Namespace) -> int:
     )
     token_file = Path(args.token_file).expanduser() if args.token_file else base_cfg.token_file
     token_env = args.token_env if args.token_env is not None else base_cfg.token_env_var
+    cli_allowed_hosts = getattr(args, "allowed_host_headers", None)
+    allowed_host_headers = (
+        tuple(cli_allowed_hosts)
+        if cli_allowed_hosts is not None
+        else base_cfg.allowed_host_headers
+    )
     cli_cors_origins = getattr(args, "control_cors_origins", None)
     control_cors_origins = (
         tuple(cli_cors_origins)
         if cli_cors_origins is not None
         else base_cfg.control_cors_allowed_origins
     )
+    cli_tokenless_desktop = getattr(args, "control_cors_allow_tokenless_desktop", None)
+    control_cors_allow_tokenless_desktop = (
+        bool(cli_tokenless_desktop)
+        if cli_tokenless_desktop is not None
+        else base_cfg.control_cors_allow_tokenless_desktop
+    )
 
     proxy_cfg = ProxyConfig(
         host=host,
         port=port,
         allow_tailscale_bind=allow_tailscale,
+        allowed_host_headers=allowed_host_headers,
         control_cors_allowed_origins=control_cors_origins,
+        control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
         token_file=token_file,
         token_env_var=token_env,
         default_preset=preset,
@@ -2202,7 +2318,9 @@ def _run_serve(args: argparse.Namespace) -> int:
         proxy_host=host,
         proxy_port=port,
         allow_tailscale_bind=allow_tailscale,
+        allowed_host_headers=proxy_cfg.allowed_host_headers,
         control_cors_allowed_origins=proxy_cfg.control_cors_allowed_origins,
+        control_cors_allow_tokenless_desktop=proxy_cfg.control_cors_allow_tokenless_desktop,
         token_file=token_file,
         token_env_var=token_env,
         default_preset=preset,
@@ -2219,7 +2337,9 @@ def _run_serve(args: argparse.Namespace) -> int:
         "port": server.port,
         "bind_mode": server.bind_mode,
         "auth_required": server.auth_required,
+        "allowed_host_headers": list(proxy_cfg.allowed_host_headers),
         "control_cors_allowed_origins": list(proxy_cfg.control_cors_allowed_origins),
+        "control_cors_allow_tokenless_desktop": proxy_cfg.control_cors_allow_tokenless_desktop,
         "local_available": server._state.availability.local_available,
         "local_fast": server._state.availability.local_fast,
         "local_url": runtime_cfg.local_url,
@@ -5303,10 +5423,35 @@ def _run_service(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
 
     if action == "install":
+        cli_allowed_hosts = getattr(args, "allowed_host_headers", None)
+        allowed_host_headers = (
+            normalize_allowed_host_headers(tuple(cli_allowed_hosts))
+            if cli_allowed_hosts is not None
+            else _load_allowed_host_headers_env(os.environ)
+        )
+        cli_cors_origins = getattr(args, "control_cors_origins", None)
+        control_cors_origins = (
+            normalize_control_cors_origins(tuple(cli_cors_origins))
+            if cli_cors_origins is not None
+            else _load_control_cors_origins_env(os.environ)
+        )
+        cli_tokenless_desktop = getattr(args, "control_cors_allow_tokenless_desktop", None)
+        control_cors_allow_tokenless_desktop = (
+            bool(cli_tokenless_desktop)
+            if cli_tokenless_desktop is not None
+            else _parse_strict_bool_env(
+                os.environ.get("AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP"),
+                default=False,
+                name="AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP",
+            )
+        )
         res = install_background_service(
             host=str(getattr(args, "host", DEFAULT_PROXY_HOST)),
             port=int(getattr(args, "port", DEFAULT_PROXY_PORT)),
             dry_run=bool(getattr(args, "dry_run", False)),
+            allowed_host_headers=allowed_host_headers,
+            control_cors_allowed_origins=control_cors_origins,
+            control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
         )
         if as_json:
             print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))

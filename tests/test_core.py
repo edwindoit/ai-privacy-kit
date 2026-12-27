@@ -118,7 +118,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
             "egress": {"contracts"},
             "encoded_scanner": {"router"},
             "keystore": {"contracts", "telemetry"},
-            "launcher": {"contracts", "egress", "telemetry"},
+            "launcher": {"contracts", "egress", "proxy", "telemetry"},
             "router": {"contracts", "egress"},
             "schema_exec": {"contracts"},
             "masked_mirror": {"airlock", "contracts", "diff_risk", "entity_seeder", "keystore", "router", "telemetry"},
