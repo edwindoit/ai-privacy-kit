@@ -1077,8 +1077,9 @@ def install_background_service(
         )
         content = blob.decode("utf-8")
         bootout_cmd = ("launchctl", "bootout", f"gui/{eff_uid}/{clean_label}")
+        enable_cmd = ("launchctl", "enable", f"gui/{eff_uid}/{clean_label}")
         bootstrap_cmd = ("launchctl", "bootstrap", f"gui/{eff_uid}", str(target))
-        planned_commands: tuple[tuple[str, ...], ...] = (bootstrap_cmd,)
+        planned_commands: tuple[tuple[str, ...], ...] = (enable_cmd, bootstrap_cmd)
         eff_label = clean_label
     else:
         content = build_systemd_unit_text(
@@ -1142,6 +1143,8 @@ def install_background_service(
     if plat == "darwin":
         # Cleanly boot out any prior instance first; ignore non-zero when not yet loaded.
         _run_service_cmd(bootout_cmd, run_fn=run_fn, timeout=10.0, check=False)
+        # Clear any macOS Login Items or `launchctl disable` override so bootstrap does not fail with exit 5.
+        _run_service_cmd(enable_cmd, run_fn=run_fn, timeout=10.0, check=False)
         _run_service_cmd(bootstrap_cmd, run_fn=run_fn, timeout=10.0, check=True)
         detail = f"Installed 0600 LaunchAgent and bootstrapped gui/{eff_uid}/{clean_label}."
     else:

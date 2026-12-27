@@ -41,6 +41,8 @@ bash scripts/install.sh
 - **`cryptography`** — AES-256-GCM encryption for restore maps using your OS Keychain.
 - **`newmean-pii`** — an 11 MB local name detector (7 languages; built-in rules remain always on).
 
+Optional **`gliner`** (`[recommended,gliner]`, ~1 GB) is kept off by default so fast installs stay tiny; install it only if you opt in for the extra local name detector.
+
 **Manual `uv` / `pipx` / editable fallbacks:**
 
 ```bash
@@ -140,7 +142,7 @@ privacy-kit proposals apply <proposal_id>
 ```
 
 - **Connect your AI apps:** your setup agent does this after your "go", with the official way of each app: `t3_mcp_server_update` (T3 Code), `claude mcp add`, `codex mcp add`, and a safe update that adds one entry for OpenCode. It never hand-edits T3's `settings.json` or other agent dotfiles. See **[llms-install.md](llms-install.md)** for full rules.
-- **Optional — T3 Code Custom Frontend:** If you have a Privacy Shield frontend bundle for T3 Code, load it via **View → Use Custom Frontend…** to get the Privacy Shield toggle in the permissions menu at the bottom right.
+- **Optional — T3 Code Custom Frontend:** If you have a Privacy Shield frontend bundle for T3 Code, load it via **View → Use Custom Frontend…** and install/reload the service with `privacy-kit service install --control-cors-origin t3code://app --control-cors-allow-tokenless-desktop` (plus `--allowed-host <tailnet-host>:<port> --allowed-host <tailnet-host>` when proxying over Tailscale Serve). `privacy-kit serve` handles `sandbox-airlock-*` directly for the one-click **Privacy Shield** toggle in the bottom-right permissions menu.
 - **Optional macOS host egress firewall:** For extra defense-in-depth alongside Masked Mirror + Sandbox, install **[LuLu](https://objective-see.org/products/lulu.html)** (free, open-source) or **Little Snitch**.
 
 ---
@@ -165,7 +167,7 @@ If a configured local TEE proxy is stopped, Privacy Shield fails closed (HTTP 50
 
 Do not punch network holes in the Seatbelt sandbox or run raw unmasked CLIs inside it. Use one of two safe patterns:
 - **Pattern A (Local AI or Private Cloud TEE only):** Safe for raw unmasked or write-capable custom MCPs and CLIs.
-- **Pattern B (Host-side Airlock MCP Wall for Frontier cloud models):** Wrap your read-only CLI or API on the host behind `PrivacyMcpHandlers` using the session's `AirlockSession` pseudonym map and `verify_no_outbound_leaks`, and stage writes through `propose_action` for human review.
+- **Pattern B (Host-side Airlock MCP Wall for Frontier cloud models):** Wrap your read-only CLI or API on the host behind `PrivacyMcpHandlers` using the session's `AirlockSession` pseudonym map and `verify_no_outbound_leaks`, and stage writes through `propose_action` for human review. To bridge a custom local MCP wrapper automatically into sandboxed chats, set `AI_PRIVACY_KIT_MCP_COMMAND` in your service or environment.
 
 Read the full copy-paste guide in **[docs/custom-tools.md](docs/custom-tools.md)**.
 

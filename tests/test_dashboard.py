@@ -1019,6 +1019,42 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
                     "assert.strictEqual(html.split('data-act=\"permit\"').length - 1, remote ? 0 : 1); assert.strictEqual(html.includes('Allow in macOS'), !remote); assert.ok(!/ disabled/.test(html));",
                     # Both show which permission is still missing, and both can check again.
                     "assert.ok(html.includes('data-act=\"recheck\" data-v=\"perm\"') && /Screen Recording<\\/span><span class=\"badge b-good\"/.test(html)); assert.strictEqual(html.includes('Needed'), remote);",
+                    # Screen Recording is already granted here, so the macOS Screen Recording restart hint is omitted.
+                    "assert.ok(!html.includes('privacy-kit service install'), html);",
+                )
+
+    def test_desktop_permission_screen_recording_restart_hint_renders_when_missing(self) -> None:
+        page = render_dashboard_html(
+            [],
+            **self.LIVE,
+            control_state={
+                "settings": control_center.ControlCenterSettings().to_dict(),
+                "capabilities": {
+                    "desktop_driver": {
+                        "available": False,
+                        "screen_recording_granted": False,
+                        "accessibility_granted": False,
+                        "grant_target_name": "Python",
+                        "can_request_permission": True,
+                    }
+                },
+            },
+        )
+        for host, expected_where in (("127.0.0.1", "on this Mac"), ("host.tailnet.example", "on the host Mac")):
+            with self.subTest(host=host):
+                self._node(
+                    f"const location = {{ hostname: {json.dumps(host)} }}, PAYLOAD = {json.dumps(json.dumps(_page_payload(page)))};",
+                    "const document = { getElementById: () => ({ textContent: PAYLOAD }), querySelector: () => null };",
+                    _js_block("var ICONS = {", "  // ---- Drawing."),
+                    f"const expectedHint = 'After turning on Screen Recording, macOS needs a quick restart of Privacy Shield {expected_where} before <b>Check again</b> turns green.';",
+                    # 1. Direct guideBox('perm') renders the hint, copyable restart command chip, and Check again button.
+                    "const box = guideBox('perm');",
+                    "assert.ok(box.includes(expectedHint), box);",
+                    "assert.ok(box.includes('data-act=\"copy\" data-v=\"privacy-kit service install\"'), box);",
+                    "assert.ok(box.indexOf(expectedHint) < box.indexOf('privacy-kit service install') && box.indexOf('privacy-kit service install') < box.indexOf('data-act=\"recheck\" data-v=\"perm\"'), box);",
+                    # 2. Both Stage 3 and Quick-start modal include the hint when opened.
+                    "U.guide = 'perm|s3-desktop'; const s3 = stage3(); assert.ok(s3.includes(expectedHint) && s3.includes('privacy-kit service install'), s3);",
+                    "U.guide = ''; U.tools = true; const modal = setupRows(); assert.ok(modal.includes(expectedHint) && modal.includes('privacy-kit service install'), modal);",
                 )
 
     def test_a_message_stays_above_the_buttons_of_the_setup_dialog(self) -> None:

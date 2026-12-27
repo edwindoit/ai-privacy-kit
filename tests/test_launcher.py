@@ -300,8 +300,15 @@ class TestBackgroundServiceLifecycle(unittest.TestCase):
             )
             self.assertIs(parsed["RunAtLoad"], True)
             self.assertIs(parsed["KeepAlive"], True)
-            self.assertEqual(res.commands, (("launchctl", "bootstrap", "gui/501", str(plist_path)),))
+            self.assertEqual(
+                res.commands,
+                (
+                    ("launchctl", "enable", "gui/501/com.ai-privacy-kit.gateway"),
+                    ("launchctl", "bootstrap", "gui/501", str(plist_path)),
+                ),
+            )
             human = format_service_install_result(res)
+            self.assertIn("launchctl enable gui/501/com.ai-privacy-kit.gateway", human)
             self.assertIn("launchctl bootstrap gui/501", human)
             self.assertIn("com.ai-privacy-kit.gateway", human)
 
@@ -360,6 +367,7 @@ class TestBackgroundServiceLifecycle(unittest.TestCase):
                 invoked_cmds,
                 [
                     ["launchctl", "bootout", "gui/501/com.ai-privacy-kit.gateway"],
+                    ["launchctl", "enable", "gui/501/com.ai-privacy-kit.gateway"],
                     ["launchctl", "bootstrap", "gui/501", str(plist_path)],
                 ],
             )
@@ -435,6 +443,78 @@ class TestBackgroundServiceLifecycle(unittest.TestCase):
             self.assertTrue(mirror_file.is_file())
             self.assertTrue(audit_file.is_file())
             self.assertTrue((log_dir / "gateway.stdout.log").is_file())
+
+    def test_macos_service_install_re_enables_previously_disabled_launchagent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plist_path = root / "LaunchAgents" / "com.ai-privacy-kit.gateway.plist"
+            log_dir = root / "state" / "logs"
+
+            # 1. Previously disabled in macOS Login Items / `launchctl disable`:
+            #    bootstrap fails with exit 5 unless `launchctl enable` runs first.
+            disabled_state = {"disabled": True}
+            seen_cmds: list[list[str]] = []
+
+            def _disabled_launchctl(cmd, **kwargs):
+                self.assertIs(kwargs.get("shell"), False)
+                self.assertEqual(kwargs.get("timeout"), 10.0)
+                seen_cmds.append(list(cmd))
+                if cmd[:2] == ["launchctl", "bootout"]:
+                    return subprocess.CompletedProcess(cmd, 5, stdout="", stderr="Boot-out failed: 5: Input/output error")
+                if cmd == ["launchctl", "enable", "gui/501/com.ai-privacy-kit.gateway"]:
+                    disabled_state["disabled"] = False
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[:2] == ["launchctl", "bootstrap"]:
+                    if disabled_state["disabled"]:
+                        return subprocess.CompletedProcess(cmd, 5, stdout="", stderr="Bootstrap failed: 5: Input/output error")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            res = install_background_service(
+                host="127.0.0.1",
+                port=8787,
+                dry_run=False,
+                platform_name="darwin",
+                service_file=plist_path,
+                log_dir=log_dir,
+                python_executable="/usr/bin/python3",
+                uid=501,
+                run_fn=_disabled_launchctl,
+            )
+            self.assertTrue(res.ok)
+            self.assertFalse(disabled_state["disabled"])
+            self.assertEqual(
+                seen_cmds,
+                [
+                    ["launchctl", "bootout", "gui/501/com.ai-privacy-kit.gateway"],
+                    ["launchctl", "enable", "gui/501/com.ai-privacy-kit.gateway"],
+                    ["launchctl", "bootstrap", "gui/501", str(plist_path)],
+                ],
+            )
+
+            # 2. Best-effort `launchctl enable` ignores non-zero return codes so bootstrap still runs.
+            seen_cmds2: list[list[str]] = []
+
+            def _enable_nonzero_launchctl(cmd, **kwargs):
+                seen_cmds2.append(list(cmd))
+                if cmd[:2] == ["launchctl", "enable"]:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="transient warning")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            res2 = install_background_service(
+                host="127.0.0.1",
+                port=8787,
+                dry_run=False,
+                platform_name="darwin",
+                service_file=plist_path,
+                log_dir=log_dir,
+                python_executable="/usr/bin/python3",
+                uid=501,
+                run_fn=_enable_nonzero_launchctl,
+            )
+            self.assertTrue(res2.ok)
+            self.assertEqual(seen_cmds2[1], ["launchctl", "enable", "gui/501/com.ai-privacy-kit.gateway"])
+            self.assertEqual(seen_cmds2[2], ["launchctl", "bootstrap", "gui/501", str(plist_path)])
 
     def test_macos_service_install_refuses_to_displace_airlock_bridge_or_loaded_sibling(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1241,6 +1321,14 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             "codex mcp add",
             "gemma4-31b",
             "View \u2192 Use Custom Frontend",
+            "/v1/models",
+            "tailscale serve status",
+            "--control-cors-origin t3code://app --control-cors-allow-tokenless-desktop",
+            "sandbox-airlock-*",
+            "[recommended,gliner]",
+            "AI_PRIVACY_KIT_MCP_COMMAND",
+            "https://<host>.<tailnet>.ts.net:<port>/",
+            "CGPreflightScreenCaptureAccess()",
         ):
             self.assertIn(required, llms_install, f"llms-install.md missing required section/term: {required!r}")
         # The rules come before the first step.
@@ -1265,6 +1353,10 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             "Masked Mirror + Sandbox",
             "Copy safe bug report",
             "bwrap --unshare-net",
+            "--control-cors-origin t3code://app --control-cors-allow-tokenless-desktop",
+            "sandbox-airlock-*",
+            "[recommended,gliner]",
+            "AI_PRIVACY_KIT_MCP_COMMAND",
         ):
             self.assertIn(required, readme, f"README.md missing required quickstart item: {required!r}")
         for term in banned_terms:
