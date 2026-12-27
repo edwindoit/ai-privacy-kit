@@ -62,6 +62,7 @@ from .core.control_center import (
     EXECUTION_LANES,
     HARD_LOCKED_STRIP_ENTITIES,
     MAX_BROWSER_BLOCKED_DOMAINS,
+    MAX_CLOUD_RETENTION_CHECKED_PROVIDERS,
     MAX_CUSTOM_STRIP_TERMS,
     MAX_DESKTOP_ALLOWED_APPS,
     MAX_DESKTOP_BLOCKED_APPS,
@@ -74,6 +75,7 @@ from .core.control_center import (
     TUNABLE_ENTITY_LABELS,
     VALID_BROWSER_DESKTOP_ACCESS_MODES,
     VALID_BROWSER_INTERACTION_MODES,
+    VALID_CLOUD_RETENTION_PROVIDER_IDS,
     VALID_COMMS_PERSONAL_MODES,
     VALID_DEFAULT_ENGINES,
     VALID_DESKTOP_CONTROL_MODES,
@@ -107,6 +109,9 @@ from .core.dashboard import (
     load_ledger_dashboard_entries,
 )
 from .core.diagnostics import (
+    CloudRetentionError,
+    apply_local_cli_telemetry_lockdown,
+    detect_cloud_retention_status,
     format_doctor_report,
     format_selftest_report,
     run_environment_doctor,
@@ -200,6 +205,7 @@ V2_COMMANDS: frozenset[str] = frozenset({
     "init",
     "mcp",
     "proposals",
+    "retention",
     "route",
     "airlock",
     "restore",
@@ -1254,6 +1260,11 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         help="Do not offer to pull optional local models via Ollama.",
     )
     stp.add_argument(
+        "--no-retention",
+        action="store_true",
+        help="Do not run the interactive Minimal Cloud Data Retention step.",
+    )
+    stp.add_argument(
         "--port",
         type=int,
         default=DEFAULT_PROXY_PORT,
@@ -1280,6 +1291,33 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         help="Skip live Wall 3 OS sandbox probes during doctor checks.",
     )
     stp.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+
+    ret = sub.add_parser(
+        "retention",
+        help="Inspect connected cloud AI providers and safely disable local CLI telemetry.",
+    )
+    ret.add_argument(
+        "--check",
+        action="store_true",
+        help="Read-only check of connected cloud providers and local CLI telemetry status (default).",
+    )
+    ret.add_argument(
+        "--apply-cli",
+        action="store_true",
+        help="Safely merge local CLI telemetry-disable settings (0600 atomic write) for connected CLIs.",
+    )
+    ret.add_argument(
+        "--provider",
+        default="all_connected",
+        choices=("all_connected", "claude", "google"),
+        help="Provider target for --apply-cli (default: all_connected).",
+    )
+    ret.add_argument(
+        "--settings-path",
+        default=None,
+        help="Path to 0600 Control Center JSON (or ':memory:').",
+    )
+    ret.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
 
     r = sub.add_parser(
         "route",
@@ -4016,6 +4054,13 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
             "type": "boolean",
             "description": "Enable optional local 11 MB newmean-pii name detector (built-in rules remain always on).",
         },
+        "cloud_retention_checked_providers": {
+            "type": "array",
+            "items_type": "string",
+            "allowed": list(VALID_CLOUD_RETENTION_PROVIDER_IDS),
+            "max_items": MAX_CLOUD_RETENTION_CHECKED_PROVIDERS,
+            "description": "Cloud AI providers whose minimal data-retention controls have been confirmed.",
+        },
     }
     return specs
 
@@ -4699,6 +4744,12 @@ def _parse_noninteractive_env(raw: str | None) -> bool:
         return bool(raw and raw.strip())
 
 
+_CLI_LOCKDOWN_DISPLAY_NAMES: dict[str, str] = {
+    "claude": "Claude Code",
+    "google": "Gemini CLI",
+}
+
+
 def _run_setup_interactive(
     args: argparse.Namespace,
     *,
@@ -4709,11 +4760,14 @@ def _run_setup_interactive(
     eff_state_dir: Path | str | None,
     setup_url: str,
     eff_input: Callable[[str], str],
+    control_store: ControlCenterStore | None = None,
     ollama_bin_fn: Callable[[], str | None] | None = None,
     ollama_pull_fn: Callable[[str, str], bool] | None = None,
     service_installer_fn: Callable[..., ServiceInstallResult] | None = None,
     health_probe_fn: Callable[[str, int], ProxyHealthResult] | None = None,
     browser_open_fn: Callable[[str], bool] | None = None,
+    cloud_retention_detector_fn: Callable[..., Mapping[str, Any]] | None = None,
+    cloud_retention_applier_fn: Callable[..., Mapping[str, Any]] | None = None,
 ) -> int:
     try:
         py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
@@ -4811,7 +4865,92 @@ def _run_setup_interactive(
             )
             return 1
 
-        # Step 4 — Background Service
+        # Step 4 — Minimal Cloud Data Retention
+        if not bool(getattr(args, "no_retention", False)):
+            eff_ret_detect = (
+                cloud_retention_detector_fn
+                if cloud_retention_detector_fn is not None
+                else detect_cloud_retention_status
+            )
+            eff_ret_apply = (
+                cloud_retention_applier_fn
+                if cloud_retention_applier_fn is not None
+                else apply_local_cli_telemetry_lockdown
+            )
+            retention = eff_ret_detect(
+                checked_providers=effective_settings.cloud_retention_checked_providers,
+                zdr_enabled=effective_settings.openrouter_zdr_enabled,
+            )
+            connected_providers = [
+                p for p in (retention.get("providers") or ()) if isinstance(p, Mapping) and p.get("connected")
+            ]
+            print()
+            print("Step 4 — Minimal Cloud Data Retention")
+            if not connected_providers:
+                print("  No cloud providers detected — nothing to configure.")
+            else:
+                conn_names = ", ".join(str(p["name"]) for p in connected_providers)
+                print(f"  Connected providers: {conn_names}")
+                fixable_clis = [
+                    p
+                    for p in connected_providers
+                    if isinstance(p.get("cli_check"), Mapping)
+                    and p["cli_check"].get("can_auto_fix") is True
+                    and p["cli_check"].get("status") == "needs_fix"
+                ]
+                if fixable_clis:
+                    cli_labels = [
+                        _CLI_LOCKDOWN_DISPLAY_NAMES.get(str(p["id"]), str(p["name"]))
+                        for p in fixable_clis
+                    ]
+                    if _prompt_yes_no(
+                        f"Auto-disable local telemetry in {' / '.join(cli_labels)} now? [Y/n]: ",
+                        eff_input,
+                        default_yes=True,
+                    ):
+                        for p in fixable_clis:
+                            pid = str(p["id"])
+                            cfg_disp = str(p["cli_check"].get("config_display") or pid)
+                            try:
+                                eff_ret_apply(pid)
+                            except (CloudRetentionError, CoreGatewayError, OSError) as exc:
+                                print(f"  ! Could not update {cfg_disp}: {exc}")
+                            else:
+                                print(f"  ✓ Verified ({cfg_disp})")
+                for p in connected_providers:
+                    chk = p.get("cli_check") if isinstance(p.get("cli_check"), Mapping) else {}
+                    c_status = str(chk.get("status") or "")
+                    if c_status in ("needs_review", "invalid_config"):
+                        print(f"  ! {p['name']}: {chk.get('summary', '')}")
+
+                checked_set = set(effective_settings.cloud_retention_checked_providers)
+                for p in connected_providers:
+                    pid = str(p["id"])
+                    pname = str(p["name"])
+                    if pid in checked_set:
+                        print(f"  ✓ {pname} (already marked done)")
+                        continue
+                    print()
+                    print(f"  {pname}:")
+                    for idx, step in enumerate(p.get("steps") or (), start=1):
+                        print(f"    {idx}. {step}")
+                    for note in p.get("proxy_auto_enforced") or ():
+                        print(f"    Note: {note}")
+                    if _prompt_yes_no(
+                        f"Mark {pname} done? [y/N]: ",
+                        eff_input,
+                        default_yes=False,
+                    ):
+                        checked_set.add(pid)
+                if checked_set != set(effective_settings.cloud_retention_checked_providers):
+                    if control_store is not None:
+                        effective_settings = control_store.update(
+                            {"cloud_retention_checked_providers": sorted(checked_set)},
+                            strict=True,
+                        )
+                        print("  ✓ Saved cloud data retention checklist (0600).")
+
+        # Step 5 — Background Service
         service_installed = False
         if not bool(getattr(args, "no_service", False)):
             eff_installer = (
@@ -4823,7 +4962,7 @@ def _run_setup_interactive(
                 health_probe_fn if health_probe_fn is not None else _verify_service_health_brief
             )
             print()
-            print("Step 4 — Background Service")
+            print("Step 5 — Background Service")
             preview = eff_installer(host=DEFAULT_PROXY_HOST, port=port, dry_run=True)
             if not preview.ok:
                 print(f"  ✗ Service preview failed: {preview.detail}")
@@ -4891,6 +5030,8 @@ def _run_setup(
     service_installer_fn: Callable[..., ServiceInstallResult] | None = None,
     health_probe_fn: Callable[[str, int], ProxyHealthResult] | None = None,
     browser_open_fn: Callable[[str], bool] | None = None,
+    cloud_retention_detector_fn: Callable[..., Mapping[str, Any]] | None = None,
+    cloud_retention_applier_fn: Callable[..., Mapping[str, Any]] | None = None,
 ) -> int:
     from .core.masked_mirror import has_plaintext_pseudonym_maps  # noqa: PLC0415
 
@@ -4914,6 +5055,7 @@ def _run_setup(
     detected_vision = next((d for d in detected if d["kind"] == "local_vision"), None)
     detected_tee = next((d for d in detected if d["kind"] == "tee_proxy"), None)
 
+    store: ControlCenterStore | None = None
     if settings_path is None:
         enc_default = bool(is_pseudonym_encryption_available()) and not has_plaintext_pseudonym_maps(mirrors_root)
         effective_settings = ControlCenterSettings(encrypt_pseudonym_maps=enc_default)
@@ -4976,11 +5118,14 @@ def _run_setup(
             eff_state_dir=eff_state_dir,
             setup_url=setup_url,
             eff_input=eff_input,
+            control_store=store,
             ollama_bin_fn=ollama_bin_fn,
             ollama_pull_fn=ollama_pull_fn,
             service_installer_fn=service_installer_fn,
             health_probe_fn=health_probe_fn,
             browser_open_fn=browser_open_fn,
+            cloud_retention_detector_fn=cloud_retention_detector_fn,
+            cloud_retention_applier_fn=cloud_retention_applier_fn,
         )
 
     (
@@ -5052,6 +5197,84 @@ def _run_setup(
         for idx, step in enumerate(next_steps, start=1):
             print(f"  {idx}. {step}")
     return 0 if overall_ok else 1
+
+
+def _run_retention(
+    args: argparse.Namespace,
+    *,
+    home_dir: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+) -> int:
+    settings_path = resolve_control_settings_path(getattr(args, "settings_path", None))
+    persisted = _load_persisted_control_settings(settings_path)
+    checked = persisted.cloud_retention_checked_providers if persisted is not None else ()
+    zdr_enabled = persisted.openrouter_zdr_enabled if persisted is not None else False
+    as_json = bool(getattr(args, "json", False))
+    apply_cli = bool(getattr(args, "apply_cli", False))
+    provider_target = str(getattr(args, "provider", "all_connected") or "all_connected").strip().lower()
+
+    status = detect_cloud_retention_status(
+        home_dir=home_dir,
+        env=env,
+        checked_providers=checked,
+        zdr_enabled=zdr_enabled,
+        which_fn=which_fn,
+    )
+    applied: list[dict[str, Any]] = []
+    if apply_cli:
+        if provider_target == "all_connected":
+            targets = [
+                str(p["id"])
+                for p in status["providers"]
+                if p.get("connected")
+                and p.get("cli_check", {}).get("can_auto_fix") is True
+                and p.get("cli_check", {}).get("status") == "needs_fix"
+            ]
+        else:
+            targets = [provider_target]
+        for pid in targets:
+            applied.append(apply_local_cli_telemetry_lockdown(pid, home_dir=home_dir))
+        status = detect_cloud_retention_status(
+            home_dir=home_dir,
+            env=env,
+            checked_providers=checked,
+            zdr_enabled=zdr_enabled,
+            which_fn=which_fn,
+        )
+
+    if as_json:
+        out_obj: dict[str, Any] = {"ok": True, **status}
+        if apply_cli:
+            out_obj["applied"] = applied
+        print(json.dumps(out_obj, ensure_ascii=False, indent=2, allow_nan=False))
+        return 0
+
+    print("Minimal Cloud Data Retention")
+    if apply_cli:
+        if applied:
+            for item in applied:
+                print(f"  ✓ Verified ({item['config_display']})")
+        else:
+            print("  No connected auto-fixable CLIs needed updates.")
+    connected = [p for p in status["providers"] if p["connected"]]
+    if not connected:
+        print("  No cloud providers detected — nothing to configure.")
+        return 0
+    summary = status["summary"]
+    print(
+        f"  Connected: {summary['connected_total']} "
+        f"(done={summary['connected_done']}, cli_needs_fix={summary['cli_needs_fix_count']})"
+    )
+    for p in connected:
+        mark = "✓" if p["checked"] else "!"
+        chk = p["cli_check"]
+        cli_note = f" [cli={chk['status']}]" if chk.get("supported") else ""
+        print(f"  {mark} {p['name']}{cli_note}")
+        if not p["checked"]:
+            for idx, step in enumerate(p["steps"], start=1):
+                print(f"      {idx}. {step}")
+    return 0
 
 
 def _run_selftest(args: argparse.Namespace) -> int:
@@ -5137,6 +5360,8 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
             return _run_mcp(args)
         if cmd == "proposals":
             return _run_proposals(args)
+        if cmd == "retention":
+            return _run_retention(args)
         if cmd == "route":
             return _run_route(args)
         if cmd == "airlock":

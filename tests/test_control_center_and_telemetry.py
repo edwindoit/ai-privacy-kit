@@ -2068,6 +2068,78 @@ class LocalShieldEventLogTests(unittest.TestCase):
         )
         self.assertFalse(validate_execution_lane(s_blocklist_l3, tool="web_browse", target_domain="other.example").allowed)
 
+    def test_cloud_retention_checked_providers_validation_sorting_and_persistence(self) -> None:
+        from gateway.core.control_center import (
+            MAX_CLOUD_RETENTION_CHECKED_PROVIDERS,
+            VALID_CLOUD_RETENTION_PROVIDER_IDS,
+        )
+
+        # 1. Default is empty tuple; omitted field in legacy JSON defaults cleanly to ()
+        default_s = ControlCenterSettings()
+        self.assertEqual(default_s.cloud_retention_checked_providers, ())
+        self.assertEqual(default_s.to_dict()["cloud_retention_checked_providers"], [])
+        self.assertEqual(
+            ControlCenterSettings.from_dict({"default_engine": "frontier_masked"}).cloud_retention_checked_providers,
+            (),
+        )
+
+        # 2. Deduplicated, lowercased, and sorted canonically
+        s = ControlCenterSettings(
+            cloud_retention_checked_providers=["OpenAI", "claude", "openai", "  google  ", "grok"]
+        )
+        self.assertEqual(
+            s.cloud_retention_checked_providers,
+            ("claude", "google", "grok", "openai"),
+        )
+        # Round-trip to_dict / from_dict
+        rebuilt = ControlCenterSettings.from_dict(s.to_dict(), strict=True)
+        self.assertEqual(rebuilt.cloud_retention_checked_providers, ("claude", "google", "grok", "openai"))
+
+        # All allowlisted provider IDs are accepted
+        all_s = ControlCenterSettings(
+            cloud_retention_checked_providers=list(VALID_CLOUD_RETENTION_PROVIDER_IDS)
+        )
+        self.assertEqual(
+            all_s.cloud_retention_checked_providers,
+            tuple(sorted(VALID_CLOUD_RETENTION_PROVIDER_IDS)),
+        )
+
+        # 3. Fail-closed rejections with ContractValidationError
+        for bad_val in (
+            "claude",  # raw string rejected
+            b"claude",
+            123,
+            True,
+            None,
+            {"claude": True},
+            ["unknown_provider"],
+            ["claude", ""],
+            ["claude", 42],
+            ["claude\n"],
+            ["claude"] * (MAX_CLOUD_RETENTION_CHECKED_PROVIDERS + 1),
+        ):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(ContractValidationError):
+                    ControlCenterSettings(cloud_retention_checked_providers=bad_val)  # type: ignore[arg-type]
+                with self.assertRaises(ContractValidationError):
+                    ControlCenterSettings.from_dict(
+                        {"cloud_retention_checked_providers": bad_val}, strict=True
+                    )
+
+        # 4. Persistence round-trip via 0600 ControlCenterStore
+        with tempfile.TemporaryDirectory(prefix="apk-ctrl-retention-") as td:
+            cfg_path = Path(td) / "control-center.json"
+            store = ControlCenterStore(path=cfg_path)
+            updated = store.update(
+                {"cloud_retention_checked_providers": ["openrouter", "claude", "openrouter"]},
+                strict=True,
+            )
+            self.assertEqual(updated.cloud_retention_checked_providers, ("claude", "openrouter"))
+            reloaded = ControlCenterStore(path=cfg_path).get()
+            self.assertEqual(reloaded.cloud_retention_checked_providers, ("claude", "openrouter"))
+            with self.assertRaises(ContractValidationError):
+                store.update({"cloud_retention_checked_providers": ["not_a_provider"]}, strict=True)
+
 
 if __name__ == "__main__":
     unittest.main()

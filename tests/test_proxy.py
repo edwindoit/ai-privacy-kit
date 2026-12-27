@@ -14066,5 +14066,500 @@ class ControlCenterCorsTests(unittest.TestCase):
             self._assert_no_cors_headers(hdrs_ho, "http-only stripped OPTIONS")
 
 
+class CloudRetentionProxyTests(unittest.TestCase):
+    """Tests for /v1/control/retention, /v1/control/retention/apply-cli, state, Funnel stripping, and store=false."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_enforce_minimal_retention_payload_openai_openrouter_and_local_passthrough(self) -> None:
+        from gateway.core.proxy import enforce_minimal_retention_payload
+
+        base_payload = {"model": "gpt-5", "messages": [{"role": "user", "content": "Hi"}]}
+
+        # 1. api.openai.com Chat Completions & Responses API -> injects store=False
+        oai_chat = enforce_minimal_retention_payload(
+            {**base_payload, "store": True},
+            target_url="https://api.openai.com/v1/chat/completions",
+        )
+        self.assertIs(oai_chat["store"], False)
+        oai_resp = enforce_minimal_retention_payload(
+            {"model": "gpt-5", "input": "Hi"},
+            target_url="https://api.openai.com/v1/responses",
+        )
+        self.assertIs(oai_resp["store"], False)
+
+        # 2. openrouter.ai -> enforces provider.zdr=True and provider.data_collection="deny"
+        or_out = enforce_minimal_retention_payload(
+            {**base_payload, "provider": {"allow_fallbacks": False}},
+            target_url="https://openrouter.ai/api/v1/chat/completions",
+        )
+        self.assertIs(or_out["provider"]["zdr"], True)
+        self.assertEqual(or_out["provider"]["data_collection"], "deny")
+        self.assertIs(or_out["provider"]["allow_fallbacks"], False)
+        self.assertNotIn("store", or_out)
+
+        # 3. Local & custom OpenAI-compatible servers -> NEVER inject unknown fields
+        for other_url in (
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "http://localhost:1234/v1/chat/completions",
+            "https://api.anthropic.com/v1/messages",
+            "https://custom-llm.example.org/v1/chat/completions",
+        ):
+            out = enforce_minimal_retention_payload(base_payload, target_url=other_url)
+            self.assertEqual(out, base_payload, f"Must not mutate payload for {other_url}")
+            self.assertNotIn("store", out)
+            self.assertNotIn("provider", out)
+
+        # 4. End-to-end HttpUpstreamDispatcher.dispatch applies store=false ONLY for api.openai.com
+        captured_bodies: list[tuple[str, dict[str, Any]]] = []
+
+        class _FakeResp:
+            def read(self, _n: int = -1) -> bytes:
+                return json.dumps(
+                    {
+                        "model": "gpt-5",
+                        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                    }
+                ).encode("utf-8")
+
+            def close(self) -> None:
+                pass
+
+        class _FakeOpener:
+            def open(self, req: Any, timeout: float = 30.0) -> _FakeResp:
+                captured_bodies.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+                return _FakeResp()
+
+        dec_airlock = RoutingDecision(
+            tier=Tier.TIER_3A_AIRLOCK,
+            preset=Preset.SAFE_FRONTIER,
+            reason="test",
+            leaves_machine_summary="masked prompt",
+            fallback_policy="none",
+            estimated_max_cost_usd=0.01,
+            detected_sensitivity=SensitivityLevel.LOW,
+            selected_model="gpt-5",
+        )
+        dec_local = RoutingDecision(
+            tier=Tier.TIER_1_LOCAL,
+            preset=Preset.LOCAL,
+            reason="test",
+            leaves_machine_summary="nothing",
+            fallback_policy="none",
+            estimated_max_cost_usd=0.0,
+            detected_sensitivity=SensitivityLevel.LOW,
+            selected_model="local-reader",
+        )
+        disp = HttpUpstreamDispatcher(
+            endpoints={
+                Tier.TIER_3A_AIRLOCK: UpstreamEndpoint(
+                    url="https://api.openai.com/v1/chat/completions",
+                    provider_id="openai",
+                    allowed_hosts=("api.openai.com",),
+                ),
+                Tier.TIER_1_LOCAL: UpstreamEndpoint(
+                    url="http://127.0.0.1:8080/v1/chat/completions",
+                    provider_id="local",
+                ),
+            },
+            opener=_FakeOpener(),  # type: ignore[arg-type]
+        )
+        disp.dispatch(
+            UpstreamRequest(
+                protocol="openai",
+                model="gpt-5",
+                messages=({"role": "user", "content": "Hello"},),
+                system=None,
+                stream=False,
+                max_tokens=64,
+                decision=dec_airlock,
+                request_id="req_oai_1",
+            )
+        )
+        disp.dispatch(
+            UpstreamRequest(
+                protocol="openai",
+                model="local-reader",
+                messages=({"role": "user", "content": "Hello"},),
+                system=None,
+                stream=False,
+                max_tokens=64,
+                decision=dec_local,
+                request_id="req_loc_1",
+            )
+        )
+        self.assertEqual(len(captured_bodies), 2)
+        self.assertEqual(captured_bodies[0][0], "https://api.openai.com/v1/chat/completions")
+        self.assertIs(captured_bodies[0][1]["store"], False)
+        self.assertEqual(captured_bodies[1][0], "http://127.0.0.1:8080/v1/chat/completions")
+        self.assertNotIn("store", captured_bodies[1][1])
+
+    def test_retention_endpoints_guards_apply_cli_state_and_funnel_isolation(self) -> None:
+        from gateway.core.diagnostics import (
+            apply_local_cli_telemetry_lockdown,
+            detect_cloud_retention_status,
+        )
+
+        fake_home = self.root / "fake_home"
+        (fake_home / ".claude").mkdir(parents=True, mode=0o700)
+        (fake_home / ".gemini").mkdir(parents=True, mode=0o700)
+        (fake_home / ".claude" / "settings.json").write_text('{"theme": "light"}\n', encoding="utf-8")
+
+        secret_key = "sk" + "-ant-never-leak-this-key-12345"
+
+        def _fake_detector(*, checked_providers: Sequence[str] = (), zdr_enabled: bool = False) -> dict[str, Any]:
+            return detect_cloud_retention_status(
+                home_dir=fake_home,
+                env={"ANTHROPIC_API_KEY": secret_key},
+                checked_providers=checked_providers,
+                zdr_enabled=zdr_enabled,
+            )
+
+        def _fake_applier(provider_id: str) -> dict[str, Any]:
+            return apply_local_cli_telemetry_lockdown(provider_id, home_dir=fake_home)
+
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "ret_audit.jsonl",
+            control_settings_path=self.root / "ret_ctrl.json",
+            control_cors_allowed_origins=("deskapp://app",),
+            control_cors_allow_tokenless_desktop=True,
+        )
+        with PrivacyProxyServer(
+            cfg,
+            cloud_retention_detector=_fake_detector,
+            cloud_retention_applier=_fake_applier,
+        ) as srv:
+            auth_hdrs = {
+                "X-Privacy-Control-Token": srv.control_token,
+                "Content-Type": "application/json",
+            }
+
+            # 1. Method checks
+            st_post_ret, hdrs_post_ret, _ = _http_raw_request("127.0.0.1", srv.port, "POST", "/v1/control/retention")
+            self.assertEqual(st_post_ret, 405)
+            self.assertEqual(hdrs_post_ret.get("allow"), "GET")
+
+            st_get_apply, hdrs_get_apply, _ = _http_raw_request(
+                "127.0.0.1", srv.port, "GET", "/v1/control/retention/apply-cli"
+            )
+            self.assertEqual(st_get_apply, 405)
+            self.assertEqual(hdrs_get_apply.get("allow"), "POST")
+
+            # 2. Fail-closed auth, Funnel, XFF, and tokenless desktop CORS guards on both endpoints
+            for method, path, body in (
+                ("GET", "/v1/control/retention", None),
+                ("POST", "/v1/control/retention/apply-cli", json.dumps({"provider_id": "claude"}).encode("utf-8")),
+            ):
+                # Missing token -> 403 invalid_control_token
+                hdrs_notok = {"Content-Type": "application/json"} if body is not None else {}
+                st_nt, _, raw_nt = _http_raw_request("127.0.0.1", srv.port, method, path, headers=hdrs_notok, body=body)
+                self.assertEqual(st_nt, 403, f"{method} {path}")
+                self.assertEqual(json.loads(raw_nt.decode("utf-8"))["error"]["code"], "invalid_control_token")
+
+                # Tailscale Funnel -> 403 loopback_only (even with valid token)
+                st_fn, _, raw_fn = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    method,
+                    path,
+                    headers={**auth_hdrs, "Tailscale-Funnel-Request": "?1"},
+                    body=body,
+                )
+                self.assertEqual(st_fn, 403, f"Funnel {method} {path}")
+                self.assertEqual(json.loads(raw_fn.decode("utf-8"))["error"]["code"], "loopback_only")
+
+                # Tokenless desktop CORS origin MUST NOT bypass token on retention endpoints
+                st_cors, hdrs_cors, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    method,
+                    path,
+                    headers={
+                        "Origin": "deskapp://app",
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Privacy-Client": "deskapp",
+                        **({"Content-Type": "application/json"} if body is not None else {}),
+                    },
+                    body=body,
+                )
+                self.assertEqual(st_cors, 403, f"Tokenless CORS must fail closed on {method} {path}")
+                self.assertNotIn("access-control-allow-origin", hdrs_cors)
+
+            # 3. GET /v1/control/retention with valid token -> 200, metadata-only (zero paths/secrets)
+            st_get, _, raw_get = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/retention",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st_get, 200)
+            get_text = raw_get.decode("utf-8")
+            self.assertNotIn(str(fake_home), get_text)
+            self.assertNotIn(secret_key, get_text)
+            get_obj = json.loads(get_text)
+            self.assertTrue(get_obj["ok"])
+            self.assertEqual(get_obj["connected_provider_ids"], ["claude", "google"])
+            self.assertEqual(get_obj["summary"]["cli_needs_fix_count"], 2)
+
+            # 4. GET /v1/control/state includes cloud_retention; slim=1 omits it
+            st_full, _, raw_full = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+            self.assertEqual(st_full, 200)
+            full_obj = json.loads(raw_full.decode("utf-8"))
+            self.assertIn("cloud_retention", full_obj)
+            self.assertEqual(full_obj["cloud_retention"]["connected_provider_ids"], ["claude", "google"])
+
+            st_slim, _, raw_slim = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state?slim=1")
+            self.assertEqual(st_slim, 200)
+            self.assertNotIn("cloud_retention", json.loads(raw_slim.decode("utf-8")))
+
+            # 5. POST /v1/control/settings updates cloud_retention_checked_providers
+            st_upd, _, raw_upd = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers=auth_hdrs,
+                body=json.dumps({"cloud_retention_checked_providers": ["google", "claude"]}).encode("utf-8"),
+            )
+            self.assertEqual(st_upd, 200)
+            upd_obj = json.loads(raw_upd.decode("utf-8"))
+            self.assertEqual(upd_obj["settings"]["cloud_retention_checked_providers"], ["claude", "google"])
+            self.assertEqual(upd_obj["cloud_retention"]["summary"]["connected_done"], 2)
+
+            # Invalid provider in settings -> 400
+            st_bad_set, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers=auth_hdrs,
+                body=json.dumps({"cloud_retention_checked_providers": ["invalid_cloud"]}).encode("utf-8"),
+            )
+            self.assertEqual(st_bad_set, 400)
+
+            # 6. Funnel GET /dashboard strips cloud_retention & cloud_retention_checked_providers
+            st_dash_fn, _, raw_dash_fn = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/dashboard",
+                headers={"Tailscale-Funnel-Request": "?1"},
+            )
+            self.assertEqual(st_dash_fn, 200)
+            dash_html = raw_dash_fn.decode("utf-8")
+            self.assertIn('"connected_provider_ids":[]', dash_html)
+            self.assertIn('"cloud_retention_checked_providers":[]', dash_html)
+            self.assertNotIn(str(fake_home), dash_html)
+
+            # 7. POST /v1/control/retention/apply-cli validation (400) and all_connected (200)
+            for bad_body in (
+                {"provider_id": "openai"},
+                {"provider_id": "unknown"},
+                {"provider_id": "claude", "extra": True},
+                {},
+            ):
+                st_b, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/retention/apply-cli",
+                    headers=auth_hdrs,
+                    body=json.dumps(bad_body).encode("utf-8"),
+                )
+                self.assertEqual(st_b, 400, f"Expected 400 for {bad_body}")
+
+            st_ap, _, raw_ap = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/retention/apply-cli",
+                headers=auth_hdrs,
+                body=json.dumps({"provider_id": "all_connected"}).encode("utf-8"),
+            )
+            self.assertEqual(st_ap, 200)
+            ap_obj = json.loads(raw_ap.decode("utf-8"))
+            self.assertTrue(ap_obj["ok"])
+            self.assertEqual([a["provider_id"] for a in ap_obj["applied"]], ["claude", "google"])
+            self.assertEqual(ap_obj["updated_status"]["summary"]["cli_needs_fix_count"], 0)
+            self.assertNotIn(str(fake_home), raw_ap.decode("utf-8"))
+
+            # 8. Corrupt JSON config returns HTTP 409 without leaking local path
+            (fake_home / ".claude" / "settings.json").write_text("{corrupt", encoding="utf-8")
+            st_409, _, raw_409 = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/retention/apply-cli",
+                headers=auth_hdrs,
+                body=json.dumps({"provider_id": "claude"}).encode("utf-8"),
+            )
+            self.assertEqual(st_409, 409)
+            err_409_text = raw_409.decode("utf-8")
+            self.assertNotIn(str(fake_home), err_409_text)
+            self.assertEqual(json.loads(err_409_text)["error"]["code"], "corrupt_config")
+
+            # 9. Oversized (> 1 MiB) config file returns HTTP 409 file_too_large without leaking local path
+            (fake_home / ".claude" / "settings.json").write_bytes(b"{" + b" " * (1024 * 1024 + 64) + b"}")
+            st_big, _, raw_big = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/retention/apply-cli",
+                headers=auth_hdrs,
+                body=json.dumps({"provider_id": "claude"}).encode("utf-8"),
+            )
+            self.assertEqual(st_big, 409)
+            err_big_text = raw_big.decode("utf-8")
+            self.assertNotIn(str(fake_home), err_big_text)
+            self.assertEqual(json.loads(err_big_text)["error"]["code"], "file_too_large")
+
+    def test_retention_openrouter_zdr_gated_on_tee_provider_and_post_apply_detector_500(self) -> None:
+        from gateway.core.diagnostics import (
+            apply_local_cli_telemetry_lockdown,
+            detect_cloud_retention_status,
+        )
+
+        fake_home = self.root / "zdr_gate_home"
+        (fake_home / ".claude").mkdir(parents=True, mode=0o700)
+
+        def _fake_detector(*, checked_providers: Sequence[str] = (), zdr_enabled: bool = False) -> dict[str, Any]:
+            return detect_cloud_retention_status(
+                home_dir=fake_home,
+                env={},
+                checked_providers=checked_providers,
+                zdr_enabled=zdr_enabled,
+            )
+
+        def _fake_applier(provider_id: str) -> dict[str, Any]:
+            return apply_local_cli_telemetry_lockdown(provider_id, home_dir=fake_home)
+
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "zdr_gate_audit.jsonl",
+            control_settings_path=self.root / "zdr_gate_ctrl.json",
+        )
+        with PrivacyProxyServer(
+            cfg,
+            cloud_retention_detector=_fake_detector,
+            cloud_retention_applier=_fake_applier,
+        ) as srv:
+            auth_hdrs = {
+                "X-Privacy-Control-Token": srv.control_token,
+                "Content-Type": "application/json",
+            }
+
+            # 1. tee_provider="tinfoil" with openweight_zdr_enabled=True (default_engine="tee_or_zdr")
+            #    MUST NOT mark openrouter connected
+            st_set_tf, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers=auth_hdrs,
+                body=json.dumps({"default_engine": "tee_or_zdr", "tee_provider": "tinfoil"}).encode("utf-8"),
+            )
+            self.assertEqual(st_set_tf, 200)
+            st_ret_tf, _, raw_ret_tf = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/retention",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st_ret_tf, 200)
+            self.assertNotIn("openrouter", json.loads(raw_ret_tf.decode("utf-8"))["connected_provider_ids"])
+
+            st_state_tf, _, raw_state_tf = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+            self.assertEqual(st_state_tf, 200)
+            self.assertNotIn(
+                "openrouter",
+                json.loads(raw_state_tf.decode("utf-8"))["cloud_retention"]["connected_provider_ids"],
+            )
+
+            # 2. tee_provider="openrouter_tee" with openweight_zdr_enabled=True DOES mark openrouter connected
+            st_set_or, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers=auth_hdrs,
+                body=json.dumps({"default_engine": "tee_or_zdr", "tee_provider": "openrouter_tee"}).encode("utf-8"),
+            )
+            self.assertEqual(st_set_or, 200)
+            st_ret_or, _, raw_ret_or = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/retention",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st_ret_or, 200)
+            self.assertIn("openrouter", json.loads(raw_ret_or.decode("utf-8"))["connected_provider_ids"])
+
+            st_state_or, _, raw_state_or = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+            self.assertEqual(st_state_or, 200)
+            self.assertIn(
+                "openrouter",
+                json.loads(raw_state_or.decode("utf-8"))["cloud_retention"]["connected_provider_ids"],
+            )
+
+        # 3. Failing post-apply detector returns scrubbed HTTP 500 JSON (never drops connection / leaks paths)
+        secret_path = f"{self.root}/secret_user_dir/should_not_leak"
+        detect_calls = {"count": 0}
+
+        def _flaky_detector(*, checked_providers: Sequence[str] = (), zdr_enabled: bool = False) -> dict[str, Any]:
+            detect_calls["count"] += 1
+            if detect_calls["count"] >= 2:
+                raise RuntimeError(f"boom while reading {secret_path}")
+            return detect_cloud_retention_status(
+                home_dir=fake_home,
+                env={},
+                checked_providers=checked_providers,
+                zdr_enabled=zdr_enabled,
+            )
+
+        cfg_fail = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "post_apply_500_audit.jsonl",
+            control_settings_path=self.root / "post_apply_500_ctrl.json",
+        )
+        with PrivacyProxyServer(
+            cfg_fail,
+            cloud_retention_detector=_flaky_detector,
+            cloud_retention_applier=_fake_applier,
+        ) as srv_fail:
+            st_500, _, raw_500 = _http_raw_request(
+                "127.0.0.1",
+                srv_fail.port,
+                "POST",
+                "/v1/control/retention/apply-cli",
+                headers={
+                    "X-Privacy-Control-Token": srv_fail.control_token,
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({"provider_id": "all_connected"}).encode("utf-8"),
+            )
+            self.assertEqual(st_500, 500)
+            body_500 = raw_500.decode("utf-8")
+            self.assertNotIn(secret_path, body_500)
+            self.assertNotIn("Traceback", body_500)
+            parsed_500 = json.loads(body_500)
+            self.assertEqual(parsed_500["error"]["code"], "cloud_retention_failed")
+            self.assertEqual(parsed_500["error"]["type"], "server_error")
+            self.assertIn("RuntimeError", parsed_500["error"]["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

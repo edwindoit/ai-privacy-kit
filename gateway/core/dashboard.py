@@ -1252,6 +1252,141 @@ SYNTHETIC_DEMO_CAPABILITIES: Mapping[str, Any] = {
 }
 
 
+# Example providers for the demo. The texts are the same as in the catalog of `diagnostics`, which this module does
+# not import (a test compares them). Which tools are found, and what is done, is made up.
+SYNTHETIC_DEMO_CLOUD_RETENTION: Mapping[str, Any] = {
+    "schema_version": "cloud_retention.v1",
+    "connected_provider_ids": ["claude", "openai", "openrouter"],
+    "providers": [
+        {
+            "id": "claude",
+            "name": "Claude / Anthropic",
+            "connected": True,
+            "detected_via": ["local_cli_dir"],
+            "checked": False,
+            "auto_enforced": False,
+            "impact_level": "high",
+            "default_retention_summary": (
+                "Up to 5 years and used for model training when 'Help improve Claude' is ON."
+            ),
+            "recommended_summary": (
+                "30 days after delete, zero model training (API does not train by default); "
+                "Claude Code local telemetry disabled."
+            ),
+            "links": [
+                {"label": "Claude Data Privacy Controls", "url": "https://claude.ai/settings/data-privacy-controls"},
+                {"label": "Anthropic Console Privacy Controls", "url": "https://console.anthropic.com"},
+            ],
+            "steps": [
+                "Open https://claude.ai/settings/data-privacy-controls",
+                'Turn OFF "Help improve Claude" ("Help improve our AI models") — cuts retention '
+                "from up to 5 years to 30 days after delete, no training. (API users: "
+                "https://console.anthropic.com -> Settings -> Privacy Controls; API does not train by default.)",
+                "Mark done.",
+            ],
+            "cli_check": {
+                "supported": True,
+                "config_display": "~/.claude/settings.json",
+                "status": "needs_fix",
+                "can_auto_fix": True,
+                "summary": "~/.claude/settings.json does not set Claude Code telemetry disable flags yet.",
+            },
+            "proxy_auto_enforced": [],
+        },
+        {
+            "id": "openai",
+            "name": "ChatGPT, Codex & OpenAI API",
+            "connected": True,
+            "detected_via": ["local_cli_dir"],
+            "checked": False,
+            "auto_enforced": False,
+            "impact_level": "high",
+            "default_retention_summary": (
+                "ChatGPT trains on chats by default unless opted out; OpenAI API may store request logs unless store=false."
+            ),
+            "recommended_summary": (
+                "Model training OFF in ChatGPT & API Data Controls; proxy enforces store=false for "
+                "api.openai.com; Codex prompt telemetry verified OFF."
+            ),
+            "links": [
+                {"label": "ChatGPT Data Controls", "url": "https://chatgpt.com/#settings/DataControls"},
+                {
+                    "label": "OpenAI API Data Controls",
+                    "url": "https://platform.openai.com/settings/organization/data-controls",
+                },
+                {"label": "OpenAI Privacy Portal", "url": "https://privacy.openai.com"},
+            ],
+            "steps": [
+                "Open https://chatgpt.com/#settings/DataControls",
+                'Turn OFF "Improve the model for everyone" (API orgs: '
+                "https://platform.openai.com/settings/organization/data-controls — keep data sharing OFF; "
+                "extra opt-outs at https://privacy.openai.com).",
+                "Mark done.",
+            ],
+            "cli_check": {
+                "supported": True,
+                "config_display": "~/.codex/config.toml",
+                "status": "verified",
+                "can_auto_fix": False,
+                "summary": "~/.codex/config.toml does not enable [otel].log_user_prompt.",
+            },
+            "proxy_auto_enforced": [
+                'Privacy Shield enforces "store": false on OpenAI API calls to api.openai.com and never logs prompts.',
+            ],
+        },
+        {
+            "id": "openrouter",
+            "name": "OpenRouter ZDR",
+            "connected": True,
+            "detected_via": ["zdr_enabled"],
+            "checked": True,
+            "auto_enforced": True,
+            "impact_level": "medium",
+            "default_retention_summary": (
+                "May route to non-ZDR hosts or retain prompt logs unless account privacy settings are locked down."
+            ),
+            "recommended_summary": (
+                "Zero Data Retention (ZDR) endpoints only ON, input/output logging & training OFF; "
+                "proxy enforces provider.zdr=true and data_collection=deny."
+            ),
+            "links": [{"label": "OpenRouter Privacy Settings", "url": "https://openrouter.ai/settings/privacy"}],
+            "steps": [
+                "Open https://openrouter.ai/settings/privacy",
+                'Turn ON "Enable Zero Data Retention (ZDR) endpoints only", and turn OFF '
+                '"Private Input & Output Logging" and "OpenRouter Use of Inputs/Outputs".',
+                "Mark done.",
+            ],
+            "cli_check": {"supported": False, "config_display": "", "status": "manual_only", "can_auto_fix": False, "summary": ""},
+            "proxy_auto_enforced": [
+                'Privacy Shield enforces provider.zdr: true and data_collection: "deny" on every OpenRouter request.',
+            ],
+        },
+        {
+            "id": "cursor",
+            "name": "Cursor IDE",
+            "connected": False,
+            "detected_via": [],
+            "checked": False,
+            "auto_enforced": False,
+            "impact_level": "medium",
+            "default_retention_summary": (
+                "Code context and usage telemetry may be retained unless Privacy Mode is enabled."
+            ),
+            "recommended_summary": "Privacy Mode ON (zero training, ZDR with model hosts).",
+            "links": [{"label": "Cursor Privacy Settings", "url": "https://cursor.com/dashboard?tab=settings"}],
+            "steps": [
+                "Open Cursor Settings -> Privacy (or https://cursor.com/dashboard?tab=settings).",
+                "Switch Privacy Mode to ON (zero training, ZDR with model hosts).",
+                "Mark done.",
+            ],
+            "cli_check": {"supported": False, "config_display": "", "status": "manual_only", "can_auto_fix": False, "summary": ""},
+            "proxy_auto_enforced": [],
+        },
+    ],
+    "summary": {"connected_total": 3, "connected_done": 1, "cli_needs_fix_count": 1},
+}
+
+
 def build_synthetic_demo_lists() -> dict[str, Any]:
     """Return made-up folders, pending edits and note texts, so the public demo can show the full loop."""
 
@@ -1441,11 +1576,21 @@ def _sanitize_exported_value(value: Any, *, key_name: str = "") -> Any:
                 "desktop_blocked_apps",
                 "browser_allowed_domains",
                 "desktop_allowed_apps",
+                "cloud_retention_checked_providers",
             ):
                 out[k] = []
                 continue
             if k_low == "strict_reasons":
                 out[k] = {}
+                continue
+            if k_low == "cloud_retention":
+                # Which AI tools and accounts you have is private, so a shared copy keeps only the empty shape.
+                out[k] = {
+                    "schema_version": "cloud_retention.v1",
+                    "connected_provider_ids": [],
+                    "providers": [],
+                    "summary": {"connected_total": 0, "connected_done": 0, "cli_needs_fix_count": 0},
+                }
                 continue
             if k_low == "extra_system_prompt" and isinstance(raw_v, str):
                 out[k] = ""
@@ -1830,6 +1975,14 @@ button.eng { box-shadow: var(--lift); } button.eng:hover { border-color: var(--a
 .bar { grid-column: 1 / -1; height: 5px; border-radius: 99px; background: var(--surface-2); overflow: hidden; } .bar i { display: block; height: 100%; width: 38%; border-radius: 99px; background: var(--accent); animation: slide 1.1s ease-in-out infinite; }
 @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(270%); } }
 .prompt { margin: 8px 0 0; padding: 10px 13px; max-height: 340px; overflow: auto; border: 1px solid var(--border); border-radius: 9px; background: var(--bg); font-family: var(--mono); font-size: 12.3px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
+
+/* Cloud data retention: one block for each AI provider. In the wide column, the buttons sit next to the steps. */
+.ret-card { margin-top: 10px; } .ret-card > summary { flex-wrap: wrap; gap: 3px 9px; padding: 5px 0; } .ret-card > summary h2 { font-size: 16px; } .ret-card > summary > .i:not(.ch) { color: var(--accent); }
+.ret { padding: 11px 0 12px; border-top: 1px solid var(--border); } .ret-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 30px; } .ret-h h3, .ret-h h4 { font-size: 14.5px; font-weight: 650; } .ret-h > .btn { margin-left: auto; } .ret-h .btn[aria-pressed="true"] { background: var(--good-soft); border-color: transparent; color: var(--good); }
+.ret-r { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 7px; } .ret-r > .i { width: 15px; height: 15px; color: var(--muted); } .ret-r > .d { flex: 1 1 200px; overflow-wrap: anywhere; } .ret-r .end { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px 7px; }
+.ret-how { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 9px 18px; margin-top: 9px; } .ret-l { display: flex; flex-wrap: wrap; gap: 6px; } .ret-card .ret-l { display: grid; justify-items: start; } .ret-l .btn { white-space: normal; }
+.ret-s { flex: 1 1 320px; display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; counter-reset: ret; font-size: 13.4px; } .ret-s li { position: relative; padding-left: 28px; counter-increment: ret; overflow-wrap: anywhere; } .ret-s li::before { content: counter(ret); position: absolute; left: 0; top: 0; display: grid; place-items: center; width: 19px; height: 19px; border-radius: 50%; background: var(--good-soft); color: var(--good); font-size: 11.5px; font-weight: 700; }
+.ret-d > summary, .ret-more > summary { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; cursor: pointer; list-style: none; font-size: 13px; font-weight: 600; color: var(--muted); } .ret-d > summary:hover, .ret-more > summary:hover { color: var(--text); } .ret-d { margin-top: 3px; } .ret-more { padding: 5px 0; border-top: 1px solid var(--border); }
 
 /* Agents */
 .ag { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 3px 12px; align-items: center; padding: 10px 12px; } .ag + .ag { border-top: 1px solid var(--border); } .ag .cmds { grid-column: 2 / -1; margin-top: 3px; } .ag h4 { font-size: 14px; font-weight: 650; }
@@ -2289,6 +2442,61 @@ _DASHBOARD_JS = r"""
       row({ ico: "check", cls: "stackable", t: "Safety scan before you apply", ctl: seg("Safety scan before you apply", "scan", scanOn() ? "on" : "off", [["off", "Off", "off"], ["on", "On (Recommended)"]]), full: '<div class="d">Before you approve edits, ' + THIS_MAC + ' automatically scans for hidden prompt injections\u2014such as secret grabs, unexpected uploads, or edits outside your request. Instant local risk rules always run, even if no local model is running.</div><div class="tool-p gap">' + pill("chat", "s5") + "</div>" + guide("chat", "s5") + (scanOn() ? "" : note("ask", "warn", "The model scan is off. Only the instant risk rules check your edits.")) });
   }
 
+  // ---- Cloud data retention: what each AI provider keeps, and the few clicks that make it less ----
+  // "Done" is your own note, because only the provider knows its account settings. The check of the local tool is real.
+  var RET_LOGS = "Most providers still keep short-term safety and abuse logs. These settings do not turn those off, so masking your details first stays important.";
+  var IMPACT = { high: ["warn", "High retention impact"], medium: ["ask", "Medium retention impact"], low: ["off", "Low retention impact"] };
+  function texts(x) { return list(x).filter(function (s) { return typeof s === "string" && s; }); }
+  function retDone(p) { return LIVE ? terms("cloud_retention_checked_providers").indexOf(p.id) >= 0 : p.checked === true; }
+  function retention() {
+    var r = obj(C.cloud_retention), every = list(r.providers).filter(function (p) { return p && typeof p === "object" && typeof p.id === "string" && p.id; });
+    var mine = every.filter(function (p) { return p.connected === true; });
+    return { known: every.length > 0, mine: mine, others: every.filter(function (p) { return p.connected !== true; }), done: mine.filter(retDone).length, fix: num(obj(r.summary).cli_needs_fix_count) };
+  }
+  function retReady() { var r = retention(); return r.known && r.done === r.mine.length && !r.fix; }
+  function retBadge() {
+    var r = retention();
+    return r.mine.length ? badge(r.done === r.mine.length ? "good" : "ask", r.done + " / " + r.mine.length + " done") : r.known ? badge("good", "Nothing to do", "check") : "";
+  }
+  // Saving, fixing and checking need the gateway, so these buttons are off in a preview.
+  function retOff() { return !LIVE || U.busy.retcheck || U.busy.retfix ? " disabled" : ""; }
+  function retCheck() { return '<button type="button" class="btn sm"' + act("retcheck") + retOff() + ">" + (U.busy.retcheck ? "Checking\u2026" : "Check") + "</button>"; }
+  // The settings page of a provider: only https, always in a new tab.
+  function webLink(url, text, cls) { return /^https:/.test(safeUrl(url)) ? link(url, text, cls) : ""; }
+  // A step can name an address. The address becomes a short link, and all other text is escaped.
+  function retStep(text) {
+    var s = text.replace(/ -> /g, " \u203a "), re = /https:\/\/[^\s"'<>()]*[^\s"'<>().,;:!?]/g, out = "", at = 0, m;
+    while ((m = re.exec(s))) { out += rich(s.slice(at, m.index)) + (webLink(m[0], m[0].replace(/^https:\/\//, "")) || escHtml(m[0])); at = m.index + m[0].length; }
+    return out + rich(s.slice(at));
+  }
+  function retTool(p) {
+    var c = obj(p.cli_check); if (c.supported !== true) return "";
+    var state = c.status === "verified" ? badge("good", "Verified locally", "check") : c.can_auto_fix === true && c.status === "needs_fix" ? '<button type="button" class="btn sm go"' + act("retfix", p.id) + retOff() + ">" + (U.busy.retfix ? "Fixing\u2026" : "Fix automatically") + "</button>" :
+      c.status === "not_installed" ? badge("off", "Not installed") : badge("ask", "Change it yourself", "warn");
+    return '<div class="ret-r">' + ic("term") + '<span class="d">' + rich(c.summary) + '</span><span class="end">' + state + retCheck() + "</span></div>";
+  }
+  function retBlock(p, where) {
+    var done = retDone(p), impact = lookup(IMPACT, p.impact_level, null), name = String(p.name || p.id), h = where === "setup" ? "h4" : "h3", now = done ? p.recommended_summary : p.default_retention_summary;
+    var links = list(p.links).map(function (l) { l = obj(l); return webLink(l.url, "Open " + (l.label || name + " Settings") + " \u2197", "btn sm go"); }).join("");
+    var how = '<div class="ret-how"><ol class="ret-s" role="list">' + texts(p.steps).map(function (s) { return "<li>" + retStep(s) + "</li>"; }).join("") + "</ol>" + (links ? '<div class="ret-l">' + links + "</div>" : "") + "</div>";
+    return '<div class="ret" data-key="ret-' + escHtml(p.id) + '"><div class="ret-h"><' + h + ">" + escHtml(name) + "</" + h + ">" + (impact ? badge(impact[0], impact[1]) : "") + '<button type="button" class="btn sm' + (done ? "" : " go") + '"' + act("retdone", p.id) + ' aria-pressed="' + done + '" aria-label="Mark done: ' + escHtml(name) + '"' + (LIVE ? "" : " disabled") + ">" + (done ? ic("check") + "Done" : "Mark done") + "</button></div>" +
+      (now ? '<div class="d"><b>' + (done ? "After these steps:" : "By default:") + "</b> " + rich(now) + "</div>" : "") +
+      texts(p.proxy_auto_enforced).map(function (t) { return '<div class="ret-r">' + badge("good", "Automatic", "check") + '<span class="d">' + rich(t) + "</span></div>"; }).join("") + retTool(p) +
+      (done ? '<details class="ret-d"><summary>Show the steps ' + ic("right", "ch") + "</summary>" + how + "</details>" : how) + "</div>";
+  }
+  function retList(where) {
+    var r = retention(), block = function (p) { return retBlock(p, where); };
+    if (!LIVE && !D.is_demo) return note("", "lock", "A shared copy does not show which AI providers you use.");
+    if (!r.known) return '<div class="ret-r">' + ic("warn") + '<span class="d">Privacy Shield could not look for your AI providers. Check again, or restart Privacy Shield.</span>' + retCheck() + "</div>" + errorOf("retention");
+    return (LIVE ? "" : note("", "lock", "This is an example. These buttons work in your own Privacy Shield.")) +
+      (r.fix ? '<div class="do"><button type="button" class="btn-primary"' + act("retfix", "all_connected") + retOff() + ">" + (U.busy.retfix ? "Fixing\u2026" : "Auto-fix local CLI telemetry (" + r.fix + ")") + '</button><span class="d">Turns telemetry off in the settings of these tools ' + ON_HOST + ".</span></div>" : "") + errorOf("retention") +
+      (r.mine.length ? r.mine.map(block).join("") : note("good", "check", "No cloud AI providers found " + ON_HOST + ". Nothing to set up.")) +
+      (r.others.length ? '<details class="ret-more" data-key="ret-more"><summary>Show ' + plural(r.others.length, "other provider", "other providers") + " " + ic("right", "ch") + "</summary>" + r.others.map(block).join("") + "</details>" : "");
+  }
+  function retentionCard() {
+    return '<details class="card more-card ret-card" id="retention"><summary>' + ic("right", "ch") + ic("cloud") + "<h2>Minimal Cloud Data Retention</h2>" + retBadge() + '<span class="d">Let AI providers keep less, for less time</span></summary>' + retList("config") + note("", "shield", RET_LOGS) + '<div class="gap"></div></details>';
+  }
+
   // ---- The flow map ----
   var STAGES = [null,
     { short: "Masking", title: "Masking", info: "Stand-ins look like `PERSON_1`. Your real names come back " + ON_HOST + " when the answer returns." },
@@ -2352,10 +2560,10 @@ _DASHBOARD_JS = r"""
       }).join("") + "</nav></div>" +
       [1, 2, 3, 4, 5].map(function (n) {
         return '<section class="stage" data-stage="' + n + '" id="stage-' + n + '" aria-labelledby="stage-t-' + n + '"><div class="stage-head"><span class="num" aria-hidden="true">' + n + '</span><h2 id="stage-t-' + n + '" tabindex="-1">' + escHtml(STAGES[n].title) + "</h2>" + info("s" + n, STAGES[n].short, STAGES[n].info) + '</div><div class="stage-body">' + BODY[n]() + "</div></section>";
-      }).join("");
+      }).join("") + retentionCard();
   }
 
-  // ---- Setup modal: five steps. Left is what you do, right is what it protects. ----
+  // ---- Setup modal: six steps. Left is what you do, right is what it protects. ----
   function sample() {
     return [["t", "Ask "], ["n", "Jordan Vale", "PERSON_1"], ["t", " at "], ["n", "Harbor Clinic", "ORG_1"], ["t", " to rotate key "], ["k", "sk-demo-7f3a"], ["t", "."]].map(function (p) {
       if (p[0] === "t") return [p[1], p[1]];
@@ -2366,7 +2574,7 @@ _DASHBOARD_JS = r"""
   }
   function recommended() { return cfg("web_search_policy_mode") !== "off" && cfg("sandbox_prefer_deterministic_tables") !== false && toolNow(TOOLS[3]) !== "off" && toolNow(TOOLS[4]) !== "off"; }
   function toolGaps() { return ["browser", "vision", "perm"].filter(function (g) { return !ready(g); }); }
-  function stepsDone() { return [finds(), folders.items.length > 0 && privReady(), U.skip || (recommended() && !toolGaps().length), scanOn(), Boolean(lastSeen())]; }
+  function stepsDone() { return [finds(), folders.items.length > 0 && privReady(), U.skip || (recommended() && !toolGaps().length), scanOn(), Boolean(lastSeen()), retReady()]; }
   function setupRows() {
     var done = stepsDone(), next = done.indexOf(false), arrow = '<span class="ar">\u2192</span>';
     function hop(icon, text, cls) { return "<span" + (cls ? ' class="' + cls + '"' : "") + ">" + ic(icon) + escHtml(text) + "</span>"; }
@@ -2405,7 +2613,11 @@ _DASHBOARD_JS = r"""
       '<div class="hop">' + hop("check", "No secret grabs") + hop("check", "No surprise uploads") + hop("check", "Only what you asked for") + "</div>") +
     step(5, "Connect your agent", done[4] ? badge("good", "Last active " + ago(lastSeen()), "check") : "", five,
       "One offline sandbox for every agent", "Your agent works on the masked copy, with no regular internet and no way to your other files. The Final Outbound Guard checks each request one last time.", null,
-      '<div class="hop">' + hop("term", "Your agent") + arrow + hop("box", "Full Sandbox") + arrow + hop("shield", "Final Outbound Guard") + "</div>");
+      '<div class="hop">' + hop("term", "Your agent") + arrow + hop("box", "Full Sandbox") + arrow + hop("shield", "Final Outbound Guard") + "</div>") +
+    step(6, "Minimal Cloud Data Retention", retBadge(), '<p class="lead">AI providers keep what you send them, and some train on it. Change this once for each provider that you use:</p>' + retList("setup"),
+      "AI providers keep less, for less time", "Masking hides your details before they leave. These settings also stop training on your chats, and they shorten how long a provider keeps them. For OpenAI API and OpenRouter calls, Privacy Shield asks for the minimum by itself.",
+      ["ask", RET_LOGS],
+      '<div class="hop">' + hop("shield", "Masked first") + arrow + hop("cloud", "Not used for training") + arrow + hop("check", "Deleted sooner") + "</div>");
   }
 
   // ---- Activity: what was protected, per thread ----
@@ -2740,6 +2952,7 @@ _DASHBOARD_JS = r"""
     U.busy.probe = true; render();
     return request(BASE + "/models/probe").then(function (r) { C.model_health = r; }, function () { /* The status then stays as it was. */ }).then(function () { delete U.busy.probe; render(); });
   }
+  function keepRetention(r) { if (list(obj(r).providers).length) C.cloud_retention = r; }
   function loadCaps() { return LIVE ? request(BASE + "/capabilities").then(function (r) { C.capabilities = r; }) : preview()(); }
   function loadFiles(id, show, q) {
     var x = files[id] || (files[id] = { files: [], q: "", seq: 0, show: "" }), mine = ++x.seq;
@@ -2891,6 +3104,19 @@ _DASHBOARD_JS = r"""
       var show = function () { set({ tools: true, skip: false }); loadHealth(); };
       if (recommended()) { show(); return; }
       save({ web_search_policy_mode: "auto_minimize", sandbox_prefer_deterministic_tables: true, browser_interaction_mode: "read_only", desktop_control_mode: "inspect" }, "Recommended Safe Tools are on").then(function (ok) { if (ok) show(); });
+    },
+
+    retdone: function (id) {
+      if (!LIVE) return;
+      var ids = terms("cloud_retention_checked_providers"), on = ids.indexOf(id) >= 0;
+      save({ cloud_retention_checked_providers: on ? ids.filter(function (x) { return x !== id; }) : ids.concat(id) }, on ? "Not marked as done" : "Marked as done", "retention");
+    },
+    retcheck: function () { if (LIVE) run("retcheck", "retention", function () { return request(BASE + "/retention"); }, function (r) { keepRetention(r); toast("Checked " + ON_HOST); }); },
+    retfix: function (id) {
+      if (LIVE) run("retfix", "retention", function () { return request(BASE + "/retention/apply-cli", { provider_id: id }); }, function (r) {
+        var n = list(r.applied).length; keepRetention(r.updated_status);
+        toast(n ? "Telemetry is off in " + plural(n, "local tool", "local tools") + ". Restart open sessions to use this." : "Nothing to fix");
+      });
     },
 
     explore: function (v) { var p = v.split("\n"), x = files[p[0]]; if (x && x.show === p[1]) { x.show = ""; render(); } else if (p[1] === "blocked") { files[p[0]] = Object.assign(x || { files: [], q: "", seq: 0 }, { show: "blocked" }); render(); } else loadFiles(p[0], p[1], ""); },
@@ -3249,6 +3475,8 @@ def render_dashboard_html(
             },
         )
         eff_control_state.setdefault("capabilities", dict(SYNTHETIC_DEMO_CAPABILITIES))
+        if not safe_ctrl_token:
+            eff_control_state["cloud_retention"] = dict(SYNTHETIC_DEMO_CLOUD_RETENTION)
         if not isinstance(control_state, Mapping):
             # The export filter empties every app list. This one is the public default, not a user's own.
             eff_control_state["settings"] = {
