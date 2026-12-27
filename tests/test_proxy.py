@@ -13335,24 +13335,735 @@ class ControlCenterCorsTests(unittest.TestCase):
                 self.assertEqual(st_nc, 403, f"Non-CORS route must fail closed: {method} {path}")
                 self._assert_no_cors_headers(hdrs_nc, f"non-CORS {method} {path}")
 
-            # 8. Non-CORS loopback POST /v1/control/settings with X-Privacy-Client (no Origin) STILL requires token
-            st_no_orig, hdrs_no_orig, raw_no_orig = _http_raw_request(
+            # 8. Non-CORS loopback POST /v1/control/settings without X-Privacy-Client or with
+            #    browser Fetch Metadata (Sec-Fetch-Site present, no Origin) STILL requires token
+            for label, hdrs_case in (
+                (
+                    "missing X-Privacy-Client",
+                    {"Content-Type": "application/json"},
+                ),
+                (
+                    "Sec-Fetch-Site present without Origin",
+                    {
+                        "Sec-Fetch-Site": "same-origin",
+                        "X-Privacy-Client": "deskapp",
+                        "Content-Type": "application/json",
+                    },
+                ),
+            ):
+                st_no_orig, hdrs_no_orig, raw_no_orig = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    headers=hdrs_case,
+                    body=json.dumps({"lockdown": False}).encode("utf-8"),
+                )
+                self.assertEqual(st_no_orig, 403, label)
+                self.assertEqual(
+                    json.loads(raw_no_orig.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+                self._assert_no_cors_headers(hdrs_no_orig, f"non-CORS POST ({label})")
+
+    def test_stripped_origin_desktop_cors_preflight_and_fail_closed_invariants(self) -> None:
+        ts_host = "box.demo.ts.net"
+
+        # A. Default config (control_cors_allow_tokenless_desktop=False): stripped-Origin
+        #    requests MUST fail closed with ZERO CORS/PNA headers.
+        disabled_cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            allowed_host_headers=(ts_host,),
+            control_cors_allowed_origins=("desktopapp://app", "http://localhost:5173"),
+            control_cors_allow_tokenless_desktop=False,
+            audit_ledger_path=self.root / "stripped_disabled_audit.jsonl",
+            control_settings_path=self.root / "stripped_disabled_ctrl.json",
+        )
+        with PrivacyProxyServer(disabled_cfg) as srv:
+            for host_hdr, extra_hdrs, net_label in (
+                (None, {}, "loopback"),
+                (ts_host, {"X-Forwarded-For": "100.64.10.20"}, "tailnet"),
+            ):
+                st_opt, hdrs_opt, raw_opt = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "OPTIONS",
+                    "/v1/control/state",
+                    host_header=host_hdr,
+                    headers={
+                        **extra_hdrs,
+                        "Access-Control-Request-Method": "GET",
+                        "Access-Control-Request-Headers": "x-privacy-client",
+                        "Access-Control-Request-Private-Network": "true",
+                    },
+                )
+                self.assertEqual(st_opt, 403, f"disabled {net_label} OPTIONS")
+                self.assertEqual(
+                    json.loads(raw_opt.decode("utf-8"))["error"]["code"],
+                    "invalid_origin",
+                )
+                self._assert_no_cors_headers(hdrs_opt, f"disabled {net_label} OPTIONS")
+
+                st_get, hdrs_get, raw_get = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/state?slim=1",
+                    host_header=host_hdr,
+                    headers={**extra_hdrs, "X-Privacy-Client": "desktopapp"},
+                )
+                if net_label == "tailnet":
+                    self.assertEqual(st_get, 403, "disabled tailnet GET")
+                    self.assertEqual(
+                        json.loads(raw_get.decode("utf-8"))["error"]["code"],
+                        "invalid_control_token",
+                    )
+                self._assert_no_cors_headers(hdrs_get, f"disabled {net_label} GET")
+
+                st_post, hdrs_post, raw_post = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    host_header=host_hdr,
+                    headers={
+                        **extra_hdrs,
+                        "X-Privacy-Client": "desktopapp",
+                        "Content-Type": "application/json",
+                    },
+                    body=json.dumps({"lockdown": True}).encode("utf-8"),
+                )
+                self.assertEqual(st_post, 403, f"disabled {net_label} POST")
+                self.assertEqual(
+                    json.loads(raw_post.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+                self._assert_no_cors_headers(hdrs_post, f"disabled {net_label} POST")
+
+        # B. Enabled config with one custom desktop origin (+ a loopback HTTP dev origin)
+        enabled_cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            allowed_host_headers=(ts_host,),
+            control_cors_allowed_origins=("desktopapp://app", "http://localhost:5173"),
+            control_cors_allow_tokenless_desktop=True,
+            audit_ledger_path=self.root / "stripped_enabled_audit.jsonl",
+            control_settings_path=self.root / "stripped_enabled_ctrl.json",
+        )
+        with PrivacyProxyServer(enabled_cfg) as srv:
+            # 1. Stripped OPTIONS preflight on loopback & tailnet -> 204 + ACAO + optional PNA
+            for host_hdr, extra_hdrs, net_label in (
+                (None, {}, "loopback"),
+                (ts_host, {"X-Forwarded-For": "100.64.10.20"}, "tailnet"),
+            ):
+                st_opt_get, hdrs_opt_get, raw_opt_get = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "OPTIONS",
+                    "/v1/control/state?slim=1",
+                    host_header=host_hdr,
+                    headers={
+                        **extra_hdrs,
+                        "Access-Control-Request-Method": "GET",
+                        "Access-Control-Request-Headers": "x-privacy-client",
+                    },
+                )
+                self.assertEqual(st_opt_get, 204, f"{net_label} stripped OPTIONS state: {raw_opt_get!r}")
+                self.assertEqual(hdrs_opt_get.get("access-control-allow-origin"), "desktopapp://app")
+                self.assertEqual(hdrs_opt_get.get("vary"), "Origin")
+                self.assertEqual(hdrs_opt_get.get("access-control-allow-methods"), "GET, OPTIONS")
+                self.assertEqual(
+                    hdrs_opt_get.get("access-control-allow-headers"),
+                    "Content-Type, X-Privacy-Control-Token, X-Privacy-Client",
+                )
+                self.assertNotIn("access-control-allow-private-network", hdrs_opt_get)
+                self.assertNotIn("access-control-allow-credentials", hdrs_opt_get)
+
+                st_opt_post, hdrs_opt_post, raw_opt_post = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "OPTIONS",
+                    "/v1/control/settings",
+                    host_header=host_hdr,
+                    headers={
+                        **extra_hdrs,
+                        "Access-Control-Request-Method": "POST",
+                        "Access-Control-Request-Headers": "Content-Type, X-Privacy-Client",
+                        "Access-Control-Request-Private-Network": "true",
+                    },
+                )
+                self.assertEqual(st_opt_post, 204, f"{net_label} stripped OPTIONS settings: {raw_opt_post!r}")
+                self.assertEqual(hdrs_opt_post.get("access-control-allow-origin"), "desktopapp://app")
+                self.assertEqual(hdrs_opt_post.get("vary"), "Origin")
+                self.assertEqual(hdrs_opt_post.get("access-control-allow-methods"), "POST, OPTIONS")
+                self.assertEqual(hdrs_opt_post.get("access-control-allow-private-network"), "true")
+                self.assertNotIn("access-control-allow-credentials", hdrs_opt_post)
+
+            # PNA header on Origin-bearing preflight (true emits header; false/duplicate omits it)
+            st_pna, hdrs_pna, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "OPTIONS",
+                "/v1/control/state",
+                headers={
+                    "Origin": "desktopapp://app",
+                    "Access-Control-Request-Private-Network": "TRUE",
+                },
+            )
+            self.assertEqual(st_pna, 204)
+            self.assertEqual(hdrs_pna.get("access-control-allow-origin"), "desktopapp://app")
+            self.assertEqual(hdrs_pna.get("access-control-allow-private-network"), "true")
+
+            st_pna_false, hdrs_pna_false, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "OPTIONS",
+                "/v1/control/state",
+                headers={
+                    "Origin": "desktopapp://app",
+                    "Access-Control-Request-Private-Network": "false",
+                },
+            )
+            self.assertEqual(st_pna_false, 204)
+            self.assertNotIn("access-control-allow-private-network", hdrs_pna_false)
+
+            # 2. Stripped GET /v1/control/state?slim=1 and POST /v1/control/settings -> 200 + ACAO
+            for host_hdr, extra_hdrs, client_val, lockdown_target, net_label in (
+                (None, {}, "desktopapp", True, "loopback"),
+                (ts_host, {"X-Forwarded-For": "100.64.10.20"}, "DesktopApp", False, "tailnet"),
+            ):
+                st_get, hdrs_get, raw_get = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/state?slim=1",
+                    host_header=host_hdr,
+                    headers={**extra_hdrs, "X-Privacy-Client": client_val},
+                )
+                self.assertEqual(st_get, 200, f"{net_label} stripped GET failed: {raw_get!r}")
+                self.assertEqual(hdrs_get.get("access-control-allow-origin"), "desktopapp://app")
+                self.assertEqual(hdrs_get.get("vary"), "Origin")
+                self.assertNotIn("access-control-allow-credentials", hdrs_get)
+                get_body = json.loads(raw_get.decode("utf-8"))
+                self.assertIn("settings", get_body)
+                self.assertNotIn("analytics", get_body)
+
+                st_post, hdrs_post, raw_post = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    host_header=host_hdr,
+                    headers={
+                        **extra_hdrs,
+                        "X-Privacy-Client": client_val,
+                        "Content-Type": "application/json",
+                    },
+                    body=json.dumps({"lockdown": lockdown_target}).encode("utf-8"),
+                )
+                self.assertEqual(st_post, 200, f"{net_label} stripped POST failed: {raw_post!r}")
+                self.assertEqual(hdrs_post.get("access-control-allow-origin"), "desktopapp://app")
+                self.assertEqual(hdrs_post.get("vary"), "Origin")
+                self.assertNotIn("access-control-allow-credentials", hdrs_post)
+                self.assertEqual(
+                    json.loads(raw_post.decode("utf-8"))["settings"]["lockdown"],
+                    lockdown_target,
+                )
+
+            # 3. Evil, null, or empty Origin MUST fail closed with 403 invalid_origin + ZERO CORS headers
+            for bad_origin_label, bad_origin_val in (
+                ("evil", "https://evil.example"),
+                ("null", "null"),
+                ("empty", ""),
+            ):
+                for method, path, body, extra in (
+                    (
+                        "OPTIONS",
+                        "/v1/control/state",
+                        None,
+                        {
+                            "Access-Control-Request-Method": "GET",
+                            "Access-Control-Request-Headers": "x-privacy-client",
+                            "Access-Control-Request-Private-Network": "true",
+                        },
+                    ),
+                    ("GET", "/v1/control/state?slim=1", None, {"X-Privacy-Client": "desktopapp"}),
+                    (
+                        "POST",
+                        "/v1/control/settings",
+                        json.dumps({"lockdown": False}).encode("utf-8"),
+                        {"X-Privacy-Client": "desktopapp", "Content-Type": "application/json"},
+                    ),
+                ):
+                    st_bo, hdrs_bo, raw_bo = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        method,
+                        path,
+                        headers={"Origin": bad_origin_val, **extra},
+                        body=body,
+                    )
+                    self.assertEqual(st_bo, 403, f"Origin={bad_origin_label} {method} {path}")
+                    self.assertEqual(
+                        json.loads(raw_bo.decode("utf-8"))["error"]["code"],
+                        "invalid_origin",
+                    )
+                    self._assert_no_cors_headers(hdrs_bo, f"Origin={bad_origin_label} {method} {path}")
+
+            # 4. Sec-Fetch-Site present (cross-site -> 403 cross_site_blocked; same-origin/same-site/none -> never stripped-match)
+            for method, path, body, extra in (
+                (
+                    "OPTIONS",
+                    "/v1/control/state",
+                    None,
+                    {
+                        "Access-Control-Request-Method": "GET",
+                        "Access-Control-Request-Headers": "x-privacy-client",
+                    },
+                ),
+                ("GET", "/v1/control/state?slim=1", None, {"X-Privacy-Client": "desktopapp"}),
+                (
+                    "POST",
+                    "/v1/control/settings",
+                    json.dumps({"lockdown": False}).encode("utf-8"),
+                    {"X-Privacy-Client": "desktopapp", "Content-Type": "application/json"},
+                ),
+            ):
+                st_cs, hdrs_cs, raw_cs = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    method,
+                    path,
+                    headers={"Sec-Fetch-Site": "cross-site", **extra},
+                    body=body,
+                )
+                self.assertEqual(st_cs, 403, f"Sec-Fetch-Site: cross-site {method} {path}")
+                self.assertEqual(
+                    json.loads(raw_cs.decode("utf-8"))["error"]["code"],
+                    "cross_site_blocked",
+                )
+                self._assert_no_cors_headers(hdrs_cs, f"Sec-Fetch-Site: cross-site {method} {path}")
+
+            for sfs_val in ("same-origin", "same-site", "none", ""):
+                st_opt_sfs, hdrs_opt_sfs, raw_opt_sfs = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "OPTIONS",
+                    "/v1/control/state",
+                    headers={
+                        "Sec-Fetch-Site": sfs_val,
+                        "Access-Control-Request-Method": "GET",
+                        "Access-Control-Request-Headers": "x-privacy-client",
+                    },
+                )
+                self.assertEqual(st_opt_sfs, 403, f"OPTIONS with Sec-Fetch-Site={sfs_val!r}")
+                self.assertEqual(
+                    json.loads(raw_opt_sfs.decode("utf-8"))["error"]["code"],
+                    "invalid_origin",
+                )
+                self._assert_no_cors_headers(hdrs_opt_sfs, f"OPTIONS SFS={sfs_val!r}")
+
+                st_get_sfs, hdrs_get_sfs, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/state?slim=1",
+                    headers={"Sec-Fetch-Site": sfs_val, "X-Privacy-Client": "desktopapp"},
+                )
+                self._assert_no_cors_headers(hdrs_get_sfs, f"loopback GET SFS={sfs_val!r}")
+
+                st_post_sfs, hdrs_post_sfs, raw_post_sfs = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    headers={
+                        "Sec-Fetch-Site": sfs_val,
+                        "X-Privacy-Client": "desktopapp",
+                        "Content-Type": "application/json",
+                    },
+                    body=json.dumps({"lockdown": False}).encode("utf-8"),
+                )
+                self.assertEqual(st_post_sfs, 403, f"POST with Sec-Fetch-Site={sfs_val!r}")
+                self.assertEqual(
+                    json.loads(raw_post_sfs.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+                self._assert_no_cors_headers(hdrs_post_sfs, f"POST SFS={sfs_val!r}")
+
+            # 5. Tailscale Funnel MUST ALWAYS fail closed with 403 loopback_only + ZERO CORS/PNA headers
+            for host_hdr, extra_hdrs, net_label in (
+                (None, {"Tailscale-Funnel-Request": "?1"}, "loopback funnel"),
+                (
+                    ts_host,
+                    {"X-Forwarded-For": "100.64.10.20", "Tailscale-Funnel-Request": "?1"},
+                    "tailnet funnel",
+                ),
+            ):
+                for method, path, body, req_extra in (
+                    (
+                        "OPTIONS",
+                        "/v1/control/state",
+                        None,
+                        {
+                            "Access-Control-Request-Method": "GET",
+                            "Access-Control-Request-Headers": "x-privacy-client",
+                            "Access-Control-Request-Private-Network": "true",
+                        },
+                    ),
+                    ("GET", "/v1/control/state?slim=1", None, {"X-Privacy-Client": "desktopapp"}),
+                    (
+                        "POST",
+                        "/v1/control/settings",
+                        json.dumps({"lockdown": False}).encode("utf-8"),
+                        {"X-Privacy-Client": "desktopapp", "Content-Type": "application/json"},
+                    ),
+                ):
+                    st_fn, hdrs_fn, raw_fn = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        method,
+                        path,
+                        host_header=host_hdr,
+                        headers={**extra_hdrs, **req_extra},
+                        body=body,
+                    )
+                    self.assertEqual(st_fn, 403, f"{net_label} {method} {path}")
+                    self.assertEqual(
+                        json.loads(raw_fn.decode("utf-8"))["error"]["code"],
+                        "loopback_only",
+                    )
+                    self._assert_no_cors_headers(hdrs_fn, f"{net_label} {method} {path}")
+
+            # 6. Wrong/missing/duplicate X-Privacy-Client MUST fail closed (no CORS headers; 403 on tailnet/POST)
+            for case_name, client_hdr in (
+                ("missing", {}),
+                ("empty", {"X-Privacy-Client": ""}),
+                ("wrong", {"X-Privacy-Client": "otherapp"}),
+                ("http_scheme", {"X-Privacy-Client": "http"}),
+                ("comma_folded", {"X-Privacy-Client": "desktopapp, desktopapp"}),
+            ):
+                st_tg, hdrs_tg, raw_tg = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/state?slim=1",
+                    host_header=ts_host,
+                    headers={"X-Forwarded-For": "100.64.10.20", **client_hdr},
+                )
+                self.assertEqual(st_tg, 403, f"tailnet GET bad client={case_name}")
+                self.assertEqual(
+                    json.loads(raw_tg.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+                self._assert_no_cors_headers(hdrs_tg, f"tailnet GET bad client={case_name}")
+
+                st_lg, hdrs_lg, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/state?slim=1",
+                    headers=client_hdr,
+                )
+                self.assertEqual(st_lg, 200)
+                self._assert_no_cors_headers(hdrs_lg, f"loopback GET bad client={case_name}")
+
+                st_lp, hdrs_lp, raw_lp = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    headers={"Content-Type": "application/json", **client_hdr},
+                    body=json.dumps({"lockdown": False}).encode("utf-8"),
+                )
+                self.assertEqual(st_lp, 403, f"loopback POST bad client={case_name}")
+                self.assertEqual(
+                    json.loads(raw_lp.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+                self._assert_no_cors_headers(hdrs_lp, f"loopback POST bad client={case_name}")
+
+            # 7. Invalid token header alongside X-Privacy-Client MUST fail closed with ZERO CORS headers
+            for bad_tok_hdr in (
+                {"X-Privacy-Control-Token": "wrong-token"},
+                {"X-Privacy-Control-Token": ""},
+                {"X-Control-Token": "wrong-alias"},
+            ):
+                st_bt_tg, hdrs_bt_tg, raw_bt_tg = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/state?slim=1",
+                    host_header=ts_host,
+                    headers={
+                        "X-Forwarded-For": "100.64.10.20",
+                        "X-Privacy-Client": "desktopapp",
+                        **bad_tok_hdr,
+                    },
+                )
+                self.assertEqual(st_bt_tg, 403, f"tailnet GET bad token {bad_tok_hdr!r}")
+                self.assertEqual(
+                    json.loads(raw_bt_tg.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+                self._assert_no_cors_headers(hdrs_bt_tg, f"tailnet GET bad token {bad_tok_hdr!r}")
+
+                st_bt_lg, hdrs_bt_lg, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/state?slim=1",
+                    headers={"X-Privacy-Client": "desktopapp", **bad_tok_hdr},
+                )
+                self._assert_no_cors_headers(hdrs_bt_lg, f"loopback GET bad token {bad_tok_hdr!r}")
+
+                st_bt_lp, hdrs_bt_lp, raw_bt_lp = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    headers={
+                        "X-Privacy-Client": "desktopapp",
+                        "Content-Type": "application/json",
+                        **bad_tok_hdr,
+                    },
+                    body=json.dumps({"lockdown": False}).encode("utf-8"),
+                )
+                self.assertEqual(st_bt_lp, 403, f"loopback POST bad token {bad_tok_hdr!r}")
+                self.assertEqual(
+                    json.loads(raw_bt_lp.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+                self._assert_no_cors_headers(hdrs_bt_lp, f"loopback POST bad token {bad_tok_hdr!r}")
+
+            # 8. Non-CORS routes (/v1/audit/recent & /v1/control/config) MUST NEVER receive stripped CORS
+            for non_cors_path, req_method in (
+                ("/v1/audit/recent", "GET"),
+                ("/v1/control/config", "POST"),
+            ):
+                st_nc_opt, hdrs_nc_opt, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "OPTIONS",
+                    non_cors_path,
+                    headers={
+                        "Access-Control-Request-Method": req_method,
+                        "Access-Control-Request-Headers": "x-privacy-client",
+                    },
+                )
+                self.assertEqual(st_nc_opt, 405, f"OPTIONS {non_cors_path}")
+                self._assert_no_cors_headers(hdrs_nc_opt, f"OPTIONS {non_cors_path}")
+
+            st_ar_l, hdrs_ar_l, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/audit/recent",
+                headers={"X-Privacy-Client": "desktopapp"},
+            )
+            self.assertEqual(st_ar_l, 200)
+            self._assert_no_cors_headers(hdrs_ar_l, "loopback GET /v1/audit/recent")
+
+            st_ar_t, hdrs_ar_t, raw_ar_t = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/audit/recent",
+                host_header=ts_host,
+                headers={"X-Forwarded-For": "100.64.10.20", "X-Privacy-Client": "desktopapp"},
+            )
+            self.assertEqual(st_ar_t, 403)
+            self.assertEqual(
+                json.loads(raw_ar_t.decode("utf-8"))["error"]["code"],
+                "invalid_control_token",
+            )
+            self._assert_no_cors_headers(hdrs_ar_t, "tailnet GET /v1/audit/recent")
+
+            st_cc, hdrs_cc, raw_cc = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/config",
+                headers={"X-Privacy-Client": "desktopapp", "Content-Type": "application/json"},
+                body=json.dumps({"lockdown": False}).encode("utf-8"),
+            )
+            self.assertEqual(st_cc, 403)
+            self.assertEqual(
+                json.loads(raw_cc.decode("utf-8"))["error"]["code"],
+                "invalid_control_token",
+            )
+            self._assert_no_cors_headers(hdrs_cc, "POST /v1/control/config")
+
+            # 9. Wrong/missing/duplicate Access-Control-Request-Method on stripped OPTIONS -> 403 invalid_origin
+            for path, bad_acrm in (
+                ("/v1/control/state", None),
+                ("/v1/control/state", "POST"),
+                ("/v1/control/state", "OPTIONS"),
+                ("/v1/control/state", "DELETE"),
+                ("/v1/control/state", "GET, POST"),
+                ("/v1/control/settings", "GET"),
+                ("/v1/control/settings", "PUT"),
+            ):
+                hdrs_req = {"Access-Control-Request-Headers": "x-privacy-client"}
+                if bad_acrm is not None:
+                    hdrs_req["Access-Control-Request-Method"] = bad_acrm
+                st_bm, hdrs_bm, raw_bm = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "OPTIONS",
+                    path,
+                    headers=hdrs_req,
+                )
+                self.assertEqual(st_bm, 403, f"OPTIONS {path} bad ACRM={bad_acrm!r}")
+                self.assertEqual(
+                    json.loads(raw_bm.decode("utf-8"))["error"]["code"],
+                    "invalid_origin",
+                )
+                self._assert_no_cors_headers(hdrs_bm, f"OPTIONS {path} bad ACRM={bad_acrm!r}")
+
+            dup_acrm_req = (
+                f"OPTIONS /v1/control/state HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{srv.port}\r\n"
+                f"Access-Control-Request-Method: GET\r\n"
+                f"Access-Control-Request-Method: GET\r\n"
+                f"Access-Control-Request-Headers: x-privacy-client\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            dup_acrm_resp = _raw_socket_exchange("127.0.0.1", srv.port, dup_acrm_req).decode(
+                "utf-8", errors="replace"
+            )
+            self.assertTrue(dup_acrm_resp.startswith("HTTP/1.1 403 "), dup_acrm_resp[:200])
+            self.assertIn("invalid_origin", dup_acrm_resp)
+            self.assertNotIn("access-control-allow-", dup_acrm_resp.lower())
+
+            # 10. Missing or malformed Access-Control-Request-Headers on stripped OPTIONS -> 403 invalid_origin
+            for bad_acrh in (
+                None,
+                "",
+                "content-type",
+                "x-privacy-client, ",
+                "x-privacy-client, bad header",
+                "x-privacy-client, bad:header",
+                "\x0bx-privacy-client",
+            ):
+                hdrs_req = {"Access-Control-Request-Method": "GET"}
+                if bad_acrh is not None:
+                    hdrs_req["Access-Control-Request-Headers"] = bad_acrh
+                st_bh, hdrs_bh, raw_bh = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "OPTIONS",
+                    "/v1/control/state",
+                    headers=hdrs_req,
+                )
+                self.assertEqual(st_bh, 403, f"OPTIONS bad ACRH={bad_acrh!r}")
+                self.assertEqual(
+                    json.loads(raw_bh.decode("utf-8"))["error"]["code"],
+                    "invalid_origin",
+                )
+                self._assert_no_cors_headers(hdrs_bh, f"OPTIONS bad ACRH={bad_acrh!r}")
+
+        # C. Ambiguous multiple custom desktop origins -> stripped OPTIONS MUST fail closed (never guess!)
+        multi_cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            control_cors_allowed_origins=("desktopapp://app", "otherapp://app"),
+            control_cors_allow_tokenless_desktop=True,
+            audit_ledger_path=self.root / "stripped_multi_audit.jsonl",
+            control_settings_path=self.root / "stripped_multi_ctrl.json",
+        )
+        with PrivacyProxyServer(multi_cfg) as srv:
+            st_mo, hdrs_mo, raw_mo = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "OPTIONS",
+                "/v1/control/state",
+                headers={
+                    "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Headers": "x-privacy-client",
+                },
+            )
+            self.assertEqual(st_mo, 403, "ambiguous multi-origin stripped OPTIONS must fail closed")
+            self.assertEqual(
+                json.loads(raw_mo.decode("utf-8"))["error"]["code"],
+                "invalid_origin",
+            )
+            self._assert_no_cors_headers(hdrs_mo, "ambiguous multi-origin OPTIONS")
+
+            # Unambiguous scheme match on GET/POST still binds to its exact origin
+            st_mg, hdrs_mg, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/state?slim=1",
+                headers={"X-Privacy-Client": "desktopapp"},
+            )
+            self.assertEqual(st_mg, 200)
+            self.assertEqual(hdrs_mg.get("access-control-allow-origin"), "desktopapp://app")
+
+        # D. Same-scheme multiple custom origins -> both OPTIONS and GET/POST MUST fail closed
+        same_scheme_cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            control_cors_allowed_origins=("desktopapp://app", "desktopapp://beta"),
+            control_cors_allow_tokenless_desktop=True,
+            audit_ledger_path=self.root / "stripped_same_scheme_audit.jsonl",
+            control_settings_path=self.root / "stripped_same_scheme_ctrl.json",
+        )
+        with PrivacyProxyServer(same_scheme_cfg) as srv:
+            st_so, hdrs_so, raw_so = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "OPTIONS",
+                "/v1/control/state",
+                headers={
+                    "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Headers": "x-privacy-client",
+                },
+            )
+            self.assertEqual(st_so, 403)
+            self.assertEqual(json.loads(raw_so.decode("utf-8"))["error"]["code"], "invalid_origin")
+            self._assert_no_cors_headers(hdrs_so, "same-scheme ambiguous OPTIONS")
+
+            st_sp, hdrs_sp, raw_sp = _http_raw_request(
                 "127.0.0.1",
                 srv.port,
                 "POST",
                 "/v1/control/settings",
-                headers={
-                    "X-Privacy-Client": "deskapp",
-                    "Content-Type": "application/json",
-                },
+                headers={"X-Privacy-Client": "desktopapp", "Content-Type": "application/json"},
                 body=json.dumps({"lockdown": False}).encode("utf-8"),
             )
-            self.assertEqual(st_no_orig, 403)
+            self.assertEqual(st_sp, 403)
             self.assertEqual(
-                json.loads(raw_no_orig.decode("utf-8"))["error"]["code"],
+                json.loads(raw_sp.decode("utf-8"))["error"]["code"],
                 "invalid_control_token",
             )
-            self._assert_no_cors_headers(hdrs_no_orig, "non-CORS POST without Origin")
+            self._assert_no_cors_headers(hdrs_sp, "same-scheme ambiguous POST")
+
+        # E. Zero custom desktop origins (HTTP loopback only) -> stripped OPTIONS fails closed
+        http_only_cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            control_cors_allowed_origins=("http://localhost:5173",),
+            control_cors_allow_tokenless_desktop=True,
+            audit_ledger_path=self.root / "stripped_httponly_audit.jsonl",
+            control_settings_path=self.root / "stripped_httponly_ctrl.json",
+        )
+        with PrivacyProxyServer(http_only_cfg) as srv:
+            st_ho, hdrs_ho, raw_ho = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "OPTIONS",
+                "/v1/control/state",
+                headers={
+                    "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Headers": "x-privacy-client",
+                },
+            )
+            self.assertEqual(st_ho, 403)
+            self.assertEqual(json.loads(raw_ho.decode("utf-8"))["error"]["code"], "invalid_origin")
+            self._assert_no_cors_headers(hdrs_ho, "http-only stripped OPTIONS")
 
 
 if __name__ == "__main__":
