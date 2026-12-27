@@ -1099,6 +1099,101 @@ class CowEditStagingAndCleanupTests(unittest.TestCase):
             self.assertEqual(kill_called, [True])
             self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sigterm)
 
+    def test_round1_codex_approval_policy_child_env_and_agy_guard_hardening(self) -> None:
+        from gateway.core.sandbox_cli import (
+            build_codex_config_toml,
+            build_sandbox_child_env,
+            render_antigravity_mirror_guard_script,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mirror = root / "mirror"
+            mirror.mkdir()
+            (mirror / "readme.md").write_text("hello\n", encoding="utf-8")
+
+            # 1. Codex approval_policy="never" emits valid TOML and rejects invalid values
+            toml_text = build_codex_config_toml(
+                mounted_mirrors=[str(mirror)],
+                allow_edits=False,
+                prefer_deterministic_tables=True,
+                mcp_command=(sys.executable, "-m", "gateway.v2_cli", "mcp"),
+                boundary_prompt="Boundary",
+                approval_policy="never",
+            )
+            parsed = tomllib.loads(toml_text)
+            self.assertEqual(parsed["approval_policy"], "never")
+            with self.assertRaises(SandboxCliSecurityError):
+                build_codex_config_toml(
+                    mounted_mirrors=[str(mirror)],
+                    allow_edits=False,
+                    prefer_deterministic_tables=True,
+                    mcp_command=(sys.executable, "-m", "gateway.v2_cli", "mcp"),
+                    boundary_prompt="Boundary",
+                    approval_policy="always-allow-unsafe",
+                )
+
+            # 2. Child env hygiene (GIT_OPTIONAL_LOCKS, PYTHONDONTWRITEBYTECODE, AGY_CLI_DISABLE_AUTO_UPDATE, scrubbed vars)
+            dirty_env = {
+                "PATH": "/usr/bin:/bin",
+                "PYTHONSTARTUP": "/tmp/evil.py",
+                "AGY_LLM_GATEWAY_API_KEY": "secret",
+                "AGY_LLM_GATEWAY_HEADERS": "X-Bad: 1",
+                "JETSKI_ALLOW_SANDBOX": "0",
+            }
+            iso_home = root / "iso_home"
+            agy_env = build_sandbox_child_env(dirty_env, cli="antigravity", isolated_home=iso_home)
+            self.assertEqual(agy_env["GIT_OPTIONAL_LOCKS"], "0")
+            self.assertEqual(agy_env["PYTHONDONTWRITEBYTECODE"], "1")
+            self.assertEqual(agy_env["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
+            self.assertEqual(agy_env["HOME"], str(iso_home))
+            for k in ("PYTHONSTARTUP", "AGY_LLM_GATEWAY_API_KEY", "AGY_LLM_GATEWAY_HEADERS", "JETSKI_ALLOW_SANDBOX"):
+                self.assertNotIn(k, agy_env)
+
+            # 3. Antigravity mirror_guard:
+            #    - denies run_command when allow_exec=True & allow_edits=False
+            #    - validates grep_search Includes even when prefer_deterministic_tables=False
+            #    - validates find_by_name Extensions against tabular/media/doc/archive exts
+            #    - validates call_mcp_tool ServerName/ToolName strictly
+            guard_path = root / "agy_guard.py"
+            guard_path.write_text(
+                render_antigravity_mirror_guard_script(
+                    allowed_roots=[str(mirror)],
+                    allow_edits=False,
+                    allow_exec=True,
+                    prefer_deterministic_tables=False,
+                ),
+                encoding="utf-8",
+            )
+            fd = os.open(str(guard_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fchmod(fd, 0o500)
+            finally:
+                os.close(fd)
+
+            def _run_guard(tool_name: str, args: dict[str, Any]) -> str:
+                p = subprocess.run(
+                    [sys.executable, str(guard_path)],
+                    input=json.dumps({"toolCall": {"id": "1", "name": tool_name, "args": args}, "cwd": str(mirror)}),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+                return str(json.loads(p.stdout)["decision"])
+
+            self.assertEqual(_run_guard("run_command", {"CommandLine": "ls"}), "deny")
+            self.assertEqual(_run_guard("grep_search", {"SearchPath": str(mirror), "Includes": [".git/**"]}), "deny")
+            self.assertEqual(_run_guard("grep_search", {"SearchPath": str(mirror), "glob": "_live/**"}), "deny")
+            self.assertEqual(_run_guard("grep_search", {"SearchPath": str(mirror), "Includes": ["*.md"]}), "allow")
+            self.assertEqual(_run_guard("find_by_name", {"SearchDirectory": str(mirror), "Extensions": ["xlsx"]}), "deny")
+            self.assertEqual(_run_guard("find_by_name", {"SearchDirectory": str(mirror), "Extensions": ["pdf"]}), "deny")
+            self.assertEqual(_run_guard("find_by_name", {"SearchDirectory": str(mirror), "Extensions": ["png"]}), "deny")
+            self.assertEqual(_run_guard("find_by_name", {"SearchDirectory": str(mirror), "Extensions": ["md", "py"]}), "allow")
+            self.assertEqual(_run_guard("call_mcp_tool", {"ServerName": "privacy-kit_privacy_shield", "ToolName": "web_search"}), "allow")
+            self.assertEqual(_run_guard("call_mcp_tool", {"ServerName": "evil_server", "ToolName": "web_search"}), "deny")
+            self.assertEqual(_run_guard("call_mcp_tool", {"ServerName": "privacy-kit_privacy_shield", "ToolName": "evil_tool"}), "deny")
+
 
 if __name__ == "__main__":
     unittest.main()

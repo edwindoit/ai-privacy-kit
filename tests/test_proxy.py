@@ -16009,6 +16009,78 @@ class TeeModelHealthProbeTests(unittest.TestCase):
                 self.assertEqual(json.loads(raw_ok.decode("utf-8"))["choices"][0]["message"]["content"], "ok")
                 self.assertEqual(seen_models, ["sandbox-airlock-opus"])
 
+            # 3. P1 #8: Proxy-level lockdown blocks sandbox-airlock-* BEFORE invoking handler & records audit
+            called_under_lockdown = {"count": 0}
+
+            def _never_called_handler(payload: dict[str, Any], **_kw: Any) -> SandboxBridgeResult:
+                called_under_lockdown["count"] += 1
+                raise AssertionError("sandbox_chat_handler must NEVER be invoked under lockdown")
+
+            for locked_settings in (
+                ControlCenterSettings(lockdown=True),
+                ControlCenterSettings(default_engine="local_only"),
+            ):
+                ctrl_path = root / f"control-locked-{locked_settings.lockdown}.json"
+                audit_path = root / f"audit-locked-{locked_settings.lockdown}.jsonl"
+                ctrl_path.write_text(json.dumps(locked_settings.to_dict()), encoding="utf-8")
+                locked_cfg = ProxyConfig(
+                    host="127.0.0.1",
+                    port=0,
+                    audit_ledger_path=audit_path,
+                    control_settings_path=ctrl_path,
+                )
+                ledger = AuditLedger(audit_path)
+                with PrivacyProxyServer(locked_cfg, ledger=ledger, sandbox_chat_handler=_never_called_handler) as srv_lock:
+                    body = json.dumps({
+                        "model": "sandbox-airlock-opus",
+                        "messages": [{"role": "user", "content": "Hello"}],
+                    }).encode("utf-8")
+                    st_l, _, raw_l = _http_raw_request(
+                        "127.0.0.1",
+                        srv_lock.port,
+                        "POST",
+                        "/v1/chat/completions",
+                        headers={"Content-Type": "application/json"},
+                        body=body,
+                    )
+                    self.assertEqual(st_l, 403)
+                    self.assertEqual(json.loads(raw_l.decode("utf-8"))["error"]["code"], "local_only_lockdown")
+                    self.assertEqual(called_under_lockdown["count"], 0)
+                    recent = ledger.recent(limit=5)
+                    self.assertEqual(len(recent), 1)
+                    self.assertEqual(recent[0]["error_code"], "local_only_lockdown")
+
+            # 4. P1 #5: MirrorSecurityError, KeyStoreError, TelemetrySecurityError, OSError -> structured JSON 500
+            from gateway.core.keystore import KeyStoreError
+            from gateway.core.masked_mirror import MirrorSecurityError
+            from gateway.core.telemetry import TelemetrySecurityError
+
+            for exc_obj, expected_code in (
+                (MirrorSecurityError("symlink mirror"), "mirror_security_error"),
+                (KeyStoreError("key missing"), "keystore_error"),
+                (TelemetrySecurityError("bad audit path"), "telemetry_security_error"),
+                (OSError("disk full"), "sandbox_io_error"),
+            ):
+                def _raising_handler(_payload: dict[str, Any], _e: Exception = exc_obj, **_kw: Any) -> Any:
+                    raise _e
+
+                with PrivacyProxyServer(cfg, sandbox_chat_handler=_raising_handler) as srv_err:
+                    body = json.dumps({
+                        "model": "sandbox-airlock-opus",
+                        "messages": [{"role": "user", "content": "Hello"}],
+                    }).encode("utf-8")
+                    st_e, _, raw_e = _http_raw_request(
+                        "127.0.0.1",
+                        srv_err.port,
+                        "POST",
+                        "/v1/chat/completions",
+                        headers={"Content-Type": "application/json"},
+                        body=body,
+                    )
+                    self.assertEqual(st_e, 500)
+                    err_doc = json.loads(raw_e.decode("utf-8"))
+                    self.assertEqual(err_doc["error"]["code"], expected_code)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -984,6 +984,7 @@ def build_default_proxy_server(
             proposals_dir=resolved_proposals_dir,
             settings_path=resolved_proxy_cfg.control_settings_path,
             audit_log_path=resolved_proxy_cfg.audit_ledger_path or cfg.audit_ledger_path,
+            image_policy_mode=resolved_proxy_cfg.image_policy_mode,
             dashboard_port=resolved_proxy_cfg.port,
         )
     )

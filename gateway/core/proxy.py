@@ -214,6 +214,7 @@ from .telemetry import (
     MAX_HIDDEN_ITEMS_PER_EVENT,
     MAX_RECENT_LIMIT,
     SENSITIVE_FINGERPRINT_LABELS,
+    TelemetrySecurityError,
     build_audit_record,
     format_leaves_machine_summary,
     generate_trace_id,
@@ -11648,8 +11649,26 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         request_id: str,
         trace_id: str,
     ) -> None:
-        handler = self._state.sandbox_chat_handler
         raw_model = str(payload.get("model") or "").strip()
+        ctrl_settings = self._state.control_store.get()
+        if is_local_only_lockdown(ctrl_settings) or ctrl_settings.default_engine == "local_only":
+            self._record_routing_failure(
+                request_id=request_id,
+                trace_id=trace_id,
+                preset=Preset.SAFE_FRONTIER,
+                sensitivity=SensitivityLevel.HIGH,
+                outcome="blocked_policy",
+                error_code="local_only_lockdown",
+                latency_ms=(time.monotonic() - started) * 1000.0,
+            )
+            raise _HttpRequestError(
+                403,
+                "privacy_policy_error",
+                "local_only_lockdown",
+                "Cloud sandbox models are blocked while Local-Only Lockdown or default_engine='local_only' is active.",
+            )
+
+        handler = self._state.sandbox_chat_handler
         if handler is None:
             self._record_routing_failure(
                 request_id=request_id,
@@ -11681,10 +11700,26 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         def _on_sse_chunk(item: Mapping[str, Any] | str) -> None:
             self._write_sse(item)
 
+        def _fail_or_sse(
+            http_status: int,
+            error_type: str,
+            error_code: str,
+            message: str,
+            cause: BaseException,
+        ) -> None:
+            clean_msg = sanitize_audit_text(message, max_length=240)
+            if sse_started:
+                try:
+                    self._emit_sse_error("openai", error_code=error_code, message=clean_msg)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+            raise _HttpRequestError(http_status, error_type, error_code, clean_msg) from cause
+
         try:
             result = handler(
                 payload,
-                settings=self._state.control_store.get(),
+                settings=ctrl_settings,
                 request_id=request_id,
                 trace_id=trace_id,
                 mirrors_root=self._state.mirrors_root,
@@ -11693,21 +11728,27 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 audit_ledger=self._state.ledger,
                 shield_event_log=self._state.shield_event_log,
                 vision_reader=self._state.vision_reader or self._state.default_vision_reader,
+                proxy_image_policy_mode=self._state.config.image_policy_mode,
                 mirror_keystore=self._state.mirror_keystore,
                 mirror_keystore_dir=self._state.mirror_keystore_dir,
                 on_sse_start=_on_sse_start,
                 on_sse_chunk=_on_sse_chunk,
             )
         except SandboxBridgeError as exc:
-            if sse_started:
-                self._emit_sse_error("openai", error_code=exc.error_code, message=str(exc))
-                return
-            raise _HttpRequestError(
-                exc.http_status,
-                exc.error_type,
-                exc.error_code,
-                str(exc),
-            ) from exc
+            _fail_or_sse(exc.http_status, exc.error_type, exc.error_code, str(exc), exc)
+            return
+        except MirrorSecurityError as exc:
+            _fail_or_sse(500, "privacy_policy_error", "mirror_security_error", str(exc), exc)
+            return
+        except KeyStoreError as exc:
+            _fail_or_sse(500, "server_error", "keystore_error", str(exc), exc)
+            return
+        except TelemetrySecurityError as exc:
+            _fail_or_sse(500, "privacy_policy_error", "telemetry_security_error", str(exc), exc)
+            return
+        except OSError as exc:
+            _fail_or_sse(500, "server_error", "sandbox_io_error", f"Sandbox I/O error: {exc}", exc)
+            return
 
         if isinstance(result, SandboxBridgeResult):
             if result.streamed:

@@ -73,7 +73,6 @@ from .control_center import (
 from .keystore import MirrorKeyStore, resolve_default_keystore
 from .masked_mirror import (
     MirrorProjectEntry,
-    MirrorProjectRegistry,
     MirrorSecurityError,
     ProjectPseudonymStore,
     StagedProposal,
@@ -97,6 +96,7 @@ from .sandbox_cli import (
     claude_tool_policy,
     copy_codex_auth_if_present,
     is_seatbelt_available,
+    load_onboarded_mirrors,
     render_antigravity_mirror_guard_script,
     snapshot_cow_tree,
     stage_cow_edits,
@@ -122,6 +122,7 @@ from .telemetry import (
 )
 from .tool_restore import ToolProtocolError, parse_image_data_uri
 from .vision_reader import (
+    ImagePolicyMode,
     LocalVisionReader,
     VisionReaderConfig,
     VisionReaderError,
@@ -152,8 +153,103 @@ _HARD_FLOOR_LABELS: frozenset[str] = frozenset(HARD_LOCKED_STRIP_ENTITIES) | fro
 )
 _MAX_STDERR_BYTES = 64 * 1024
 _MAX_ACTIVE_JSON_BYTES = 64 * 1024
+_MAX_AGY_OAUTH_TOKEN_BYTES = 1024 * 1024
 _MAX_SSE_EVENT_LINE_BYTES = 2 * 1024 * 1024
+_STDIN_FEED_CHUNK_BYTES = 16 * 1024
 _SESSION_PID_FILENAME = ".pid"
+
+_SHELL_METACHARS: frozenset[str] = frozenset(";|&$`'\"()<>*?[]\\\n\r")
+_IMAGE_POLICY_STRICTNESS: dict[str, int] = {"permissive": 0, "balanced": 1, "strict": 2}
+_ALLOWED_AGY_MCP_SERVERS: frozenset[str] = frozenset({"privacy_shield", "privacy-kit_privacy_shield"})
+_ALLOWED_PRIVACY_MCP_SHORT_NAMES: frozenset[str] = frozenset(PRIVACY_MCP_TOOL_NAMES)
+_ALLOWED_AGY_MCP_TOOL_NAMES: frozenset[str] = frozenset(
+    {f"mcp__privacy_shield__{name}" for name in PRIVACY_MCP_TOOL_NAMES}
+    | {f"mcp_privacy_shield_{name}" for name in PRIVACY_MCP_TOOL_NAMES}
+    | {f"mcp_privacy-kit_privacy_shield_{name}" for name in PRIVACY_MCP_TOOL_NAMES}
+    | {f"mcp__privacy-kit_privacy_shield__{name}" for name in PRIVACY_MCP_TOOL_NAMES}
+)
+_ANTIGRAVITY_READ_TOOLS: frozenset[str] = frozenset({
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "list_dir",
+    "grep_search",
+    "find_by_name",
+})
+_ANTIGRAVITY_EDIT_TOOLS: frozenset[str] = frozenset({
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+})
+# Built-in tool names advertised by installed Antigravity CLI 1.6.4 `init.tools`.
+# Any non-builtin / third-party / inherited global MCP tool not in `_ALLOWED_AGY_MCP_TOOL_NAMES`
+# fails closed in `_validate_antigravity_init_event`.
+_ANTIGRAVITY_KNOWN_BUILTIN_TOOLS: frozenset[str] = (
+    _ANTIGRAVITY_READ_TOOLS
+    | _ANTIGRAVITY_EDIT_TOOLS
+    | frozenset({
+        "ask_custom_permission",
+        "ask_permission",
+        "ask_question",
+        "browser_click_element",
+        "browser_drag_pixel_to_pixel",
+        "browser_get_dom",
+        "browser_get_network_request",
+        "browser_input",
+        "browser_list_network_requests",
+        "browser_mouse_down",
+        "browser_mouse_up",
+        "browser_move_mouse",
+        "browser_press_key",
+        "browser_refresh_page",
+        "browser_resize_window",
+        "browser_scroll",
+        "browser_scroll_dom",
+        "browser_select_option",
+        "browser_subagent",
+        "call_mcp_tool",
+        "capture_browser_console_logs",
+        "capture_browser_screenshot",
+        "click_browser_pixel",
+        "command_status",
+        "define_subagent",
+        "delete_knowledge",
+        "execute_browser_javascript",
+        "finish",
+        "generate_image",
+        "invoke_subagent",
+        "list_browser_pages",
+        "list_permissions",
+        "list_plugin_accounts",
+        "list_resources",
+        "manage_inbox",
+        "manage_subagents",
+        "manage_task",
+        "notebook_edit",
+        "notebook_execution",
+        "open_browser_url",
+        "read_browser_page",
+        "read_resource",
+        "read_url_content",
+        "run_command",
+        "run_workflow",
+        "schedule",
+        "search_marketplace",
+        "search_web",
+        "sed_file",
+        "send_command_input",
+        "send_message",
+        "wait",
+        "wait_5_seconds",
+    })
+)
+
+
+class _ClientDisconnectedError(Exception):
+    """Internal sentinel raised ONLY when an SSE socket write hits BrokenPipe/ConnectionReset."""
 
 
 # ---------------------------------------------------------------------------
@@ -247,35 +343,35 @@ SANDBOX_BRIDGE_MODELS: dict[str, SandboxBridgeModelSpec] = {
     "sandbox-airlock-neon": SandboxBridgeModelSpec(
         model_id="sandbox-airlock-neon",
         cli="antigravity",
-        cli_model="neon",
+        cli_model="gemini-4-neon",
         default_effort="high",
         description="Sandboxed Antigravity CLI (Neon) with Masked Mirror confinement",
     ),
     "sandbox-airlock-neon-high": SandboxBridgeModelSpec(
         model_id="sandbox-airlock-neon-high",
         cli="antigravity",
-        cli_model="neon",
+        cli_model="gemini-4-neon",
         default_effort="high",
         description="Sandboxed Antigravity CLI (Neon, high effort) with Masked Mirror confinement",
     ),
     "sandbox-airlock-neon-xhigh": SandboxBridgeModelSpec(
         model_id="sandbox-airlock-neon-xhigh",
         cli="antigravity",
-        cli_model="neon",
+        cli_model="gemini-4-neon",
         default_effort="xhigh",
         description="Sandboxed Antigravity CLI (Neon, extra-high effort) with Masked Mirror confinement",
     ),
     "sandbox-airlock-helium": SandboxBridgeModelSpec(
         model_id="sandbox-airlock-helium",
         cli="antigravity",
-        cli_model="helium",
+        cli_model="gemini-helium",
         default_effort="medium",
         description="Sandboxed Antigravity CLI (Helium) with Masked Mirror confinement",
     ),
     "sandbox-airlock-gemini": SandboxBridgeModelSpec(
         model_id="sandbox-airlock-gemini",
         cli="antigravity",
-        cli_model="neon",
+        cli_model="gemini-helium",
         default_effort="high",
         description="Sandboxed Antigravity CLI (Gemini) with Masked Mirror confinement",
     ),
@@ -449,16 +545,22 @@ class StreamingTextRehydrator:
             if token not in merged:
                 merged[token] = real_val
 
-        # Session vault mappings take highest precedence, then mirror pseudonym & relpath maps,
+        # Session vault mappings take highest precedence, then mirror pseudonym & unambiguous relpath maps,
         # then explicit overrides.
         if airlock_session is not None:
             for tok, real in airlock_session.vault.mask_to_real.items():
                 _register(tok, real)
+        mir_rel_targets: dict[str, set[str]] = {}
         for store in mirror_stores:
             for tok, real in store.mask_to_real.items():
                 _register(tok, real)
             for mir_rel, real_rel in store.mirror_relpath_to_real_relpath.items():
-                _register(mir_rel, real_rel)
+                if mir_rel and real_rel and mir_rel != real_rel:
+                    mir_rel_targets.setdefault(mir_rel, set()).add(real_rel)
+        # Skip ambiguous bare relpaths that collide across multiple mounted mirrors.
+        for mir_rel, real_rels in mir_rel_targets.items():
+            if len(real_rels) == 1:
+                _register(mir_rel, next(iter(real_rels)))
         if mask_to_real:
             for tok, real in mask_to_real.items():
                 _register(tok, real)
@@ -505,13 +607,13 @@ def validate_custom_mcp_command(raw_command: str) -> Path:
     """Strictly validate env-only `AI_PRIVACY_KIT_MCP_COMMAND` (`O_NOFOLLOW`, owner, perms).
 
     Requirements (fail closed on any violation):
-    - Non-empty absolute path string with zero control characters and no `..` traversal.
+    - Non-empty absolute path string with zero whitespace, control chars, shell metachars, or `..`.
     - Non-symlink regular file (`O_NOFOLLOW | O_NONBLOCK` + `fstat`).
     - Owned by current effective UID (`os.geteuid()`).
     - Executable by owner (`mode & 0o100 != 0` and `os.access(..., os.X_OK)`).
     - NOT group- or world-writable (`mode & 0o022 == 0`).
     """
-    if not isinstance(raw_command, str) or not raw_command.strip():
+    if not isinstance(raw_command, str) or not raw_command:
         raise SandboxBridgeSecurityError(
             f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must be a non-empty absolute executable path.",
             http_status=500,
@@ -525,15 +627,28 @@ def validate_custom_mcp_command(raw_command: str) -> Path:
             error_type="server_error",
             error_code="invalid_mcp_command",
         )
-    cleaned = raw_command.strip()
-    if cleaned.startswith("~"):
+    if any(ch.isspace() for ch in raw_command):
+        raise SandboxBridgeSecurityError(
+            f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must not contain whitespace.",
+            http_status=500,
+            error_type="server_error",
+            error_code="invalid_mcp_command",
+        )
+    if any(ch in _SHELL_METACHARS for ch in raw_command):
+        raise SandboxBridgeSecurityError(
+            f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must not contain shell metacharacters.",
+            http_status=500,
+            error_type="server_error",
+            error_code="invalid_mcp_command",
+        )
+    if raw_command.startswith("~"):
         raise SandboxBridgeSecurityError(
             f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must be an explicit absolute path (no '~').",
             http_status=500,
             error_type="server_error",
             error_code="invalid_mcp_command",
         )
-    path = Path(cleaned)
+    path = Path(raw_command)
     if not path.is_absolute():
         raise SandboxBridgeSecurityError(
             f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must be an absolute path.",
@@ -662,21 +777,80 @@ def _antigravity_platform_candidates(platform_name: str | None = None) -> tuple[
     return tuple(ordered)
 
 
-def _is_safe_executable_regular_file(path: Path, *, contained_in: Path | None = None) -> bool:
+def _validate_antigravity_binary_nofollow(
+    path: Path,
+    *,
+    contained_in: Path | None = None,
+    strict_raise: bool = False,
+    label: str = "antigravity binary",
+) -> str | None:
+    """Validate an Antigravity binary path fail-closed (`O_NOFOLLOW`, owner UID, mode & 0o022 == 0)."""
+    def _fail(msg: str) -> None:
+        if strict_raise:
+            raise SandboxBridgeSecurityError(
+                msg,
+                http_status=500,
+                error_type="server_error",
+                error_code="invalid_antigravity_bin",
+            )
+
+    if not path.is_absolute() or ".." in path.parts:
+        _fail(f"{label} must be a clean absolute path.")
+        return None
     try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return False
-    if not os.access(str(path), os.X_OK):
-        return False
+        reject_symlinks(path, error_cls=SandboxBridgeSecurityError, label=label)
+        parent_fd, leaf_name = open_parent_dir_nofollow(
+            path,
+            create_missing=False,
+            error_cls=SandboxBridgeSecurityError,
+            label=label,
+        )
+    except FileNotFoundError:
+        return None
+    except SandboxBridgeSecurityError:
+        if strict_raise:
+            raise
+        return None
+    except OSError as exc:
+        _fail(f"Unable to inspect {label}: {exc}")
+        return None
+
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            _fail(f"Refusing {label} (symlink or unreadable): {exc}")
+            return None
+        try:
+            st = os.fstat(fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+    if not stat.S_ISREG(st.st_mode):
+        _fail(f"{label} must point to a regular file.")
+        return None
+    if hasattr(os, "geteuid") and st.st_uid not in (os.geteuid(), 0):
+        _fail(f"{label} must be owned by the current user or root.")
+        return None
+    mode_bits = stat.S_IMODE(st.st_mode)
+    if (mode_bits & 0o022) != 0:
+        _fail(f"{label} must not be group- or world-writable.")
+        return None
+    if (mode_bits & 0o111) == 0 or not os.access(str(path), os.X_OK):
+        _fail(f"{label} must be executable.")
+        return None
+    target_real = os.path.realpath(str(path))
     if contained_in is not None:
         base_real = os.path.realpath(str(contained_in))
-        target_real = os.path.realpath(str(path))
         if target_real != base_real and not target_real.startswith(base_real + os.sep):
-            return False
-    return True
+            _fail(f"{label} escapes allowed base directory.")
+            return None
+    return target_real
 
 
 def discover_antigravity_binary(
@@ -692,16 +866,26 @@ def discover_antigravity_binary(
     eff_home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
 
     override = eff_env.get(AI_PRIVACY_KIT_ANTIGRAVITY_BIN_ENV)
-    if override is not None and override.strip():
-        raw = override.strip()
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+    if override is not None and override != "":
+        if (
+            any(ord(ch) < 32 or ord(ch) == 127 for ch in override)
+            or any(ch.isspace() for ch in override)
+            or any(ch in _SHELL_METACHARS for ch in override)
+        ):
             raise SandboxBridgeSecurityError(
-                f"{AI_PRIVACY_KIT_ANTIGRAVITY_BIN_ENV} must not contain control characters.",
+                f"{AI_PRIVACY_KIT_ANTIGRAVITY_BIN_ENV} must not contain control characters, whitespace, or shell metacharacters.",
                 http_status=500,
                 error_type="server_error",
                 error_code="invalid_antigravity_bin",
             )
-        p = Path(raw)
+        if override.startswith("~"):
+            raise SandboxBridgeSecurityError(
+                f"{AI_PRIVACY_KIT_ANTIGRAVITY_BIN_ENV} must be an explicit absolute path (no '~').",
+                http_status=500,
+                error_type="server_error",
+                error_code="invalid_antigravity_bin",
+            )
+        p = Path(override)
         if not p.is_absolute() or ".." in p.parts:
             raise SandboxBridgeSecurityError(
                 f"{AI_PRIVACY_KIT_ANTIGRAVITY_BIN_ENV} must be a clean absolute path.",
@@ -709,19 +893,28 @@ def discover_antigravity_binary(
                 error_type="server_error",
                 error_code="invalid_antigravity_bin",
             )
-        if not os.path.isfile(str(p)) or not os.access(str(p), os.X_OK):
-            return None
-        return str(p)
+        return _validate_antigravity_binary_nofollow(
+            p,
+            strict_raise=True,
+            label=AI_PRIVACY_KIT_ANTIGRAVITY_BIN_ENV,
+        )
 
     for name in ("antigravity", "agy"):
         found = eff_which(name)
         if found:
-            return found
+            validated = _validate_antigravity_binary_nofollow(
+                Path(found),
+                strict_raise=False,
+                label=f"PATH {name}",
+            )
+            if validated:
+                return validated
 
     t3_root = eff_home / ".t3" / "tools" / "antigravity-acp"
     try:
+        reject_symlinks(t3_root, error_cls=SandboxBridgeSecurityError, label="antigravity tools root")
         root_st = os.lstat(t3_root)
-    except OSError:
+    except (OSError, SandboxBridgeSecurityError):
         return None
     if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
         return None
@@ -729,8 +922,9 @@ def discover_antigravity_binary(
     for plat_dir_name in _antigravity_platform_candidates(platform_name):
         plat_dir = t3_root / plat_dir_name
         try:
+            reject_symlinks(plat_dir, error_cls=SandboxBridgeSecurityError, label="antigravity platform dir")
             pst = os.lstat(plat_dir)
-        except OSError:
+        except (OSError, SandboxBridgeSecurityError):
             continue
         if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
             continue
@@ -759,8 +953,14 @@ def discover_antigravity_binary(
             plat_dir / "versions" / release_id / "antigravity",
             plat_dir / release_id / "antigravity",
         ):
-            if _is_safe_executable_regular_file(cand, contained_in=plat_dir):
-                return str(cand)
+            validated = _validate_antigravity_binary_nofollow(
+                cand,
+                contained_in=plat_dir,
+                strict_raise=False,
+                label="antigravity T3 binary",
+            )
+            if validated:
+                return validated
     return None
 
 
@@ -838,53 +1038,9 @@ def _fchmod_dir_nofollow(path: Path, mode: int, *, label: str = "directory") -> 
         os.close(fd)
 
 
-def _restore_writable_dirs_nofollow(root: Path, *, allowed_parent: Path) -> None:
-    """Restore `0700` permissions on `0500` subdirs via `O_NOFOLLOW` + `fchmod` prior to cleanup."""
-    parent_real = os.path.realpath(str(allowed_parent))
-    root_real = os.path.realpath(str(root))
-    if root_real == parent_real or not root_real.startswith(parent_real + os.sep):
-        return
-
-    def _walk_fd(dir_fd: int) -> None:
-        try:
-            os.fchmod(dir_fd, 0o700)
-        except OSError:
-            pass
-        try:
-            names = os.listdir(dir_fd)
-        except OSError:
-            return
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        for name in names:
-            try:
-                st = os.lstat(name, dir_fd=dir_fd)
-            except OSError:
-                continue
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                continue
-            try:
-                child_fd = os.open(name, flags, dir_fd=dir_fd)
-            except OSError:
-                continue
-            try:
-                _walk_fd(child_fd)
-            finally:
-                os.close(child_fd)
-
-    try:
-        root_fd = open_dir_nofollow(root, error_cls=SandboxBridgeSecurityError, label="session dir")
-    except (FileNotFoundError, SandboxBridgeSecurityError, OSError):
-        return
-    try:
-        _walk_fd(root_fd)
-    finally:
-        os.close(root_fd)
-
-
 def _cleanup_session_dir(session_dir: Path, *, base_real: Path) -> None:
     if not session_dir.exists():
         return
-    _restore_writable_dirs_nofollow(session_dir, allowed_parent=base_real)
     try:
         _safe_rmtree_nofollow(session_dir, allowed_parent=base_real)
     except (OSError, MirrorSecurityError) as exc:
@@ -897,47 +1053,76 @@ def _cleanup_session_dir(session_dir: Path, *, base_real: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _load_onboarded_mirrors_optional(
-    mirrors_root: Path | None,
-) -> tuple[MirrorProjectEntry, ...]:
-    """Load onboarded mirrors if present; return empty tuple when no mirrors are onboarded yet."""
-    if mirrors_root is None:
-        return ()
-    reject_symlinks(mirrors_root, error_cls=SandboxBridgeSecurityError, label="mirrors_root")
-    registry_path = mirrors_root / MirrorProjectRegistry.FILENAME
-    reject_symlinks(registry_path, error_cls=SandboxBridgeSecurityError, label="mirror registry")
-    try:
-        st = os.lstat(registry_path)
-    except FileNotFoundError:
-        return ()
-    except OSError as exc:
-        raise SandboxBridgeSecurityError(f"Unable to inspect mirror registry: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise SandboxBridgeSecurityError("Refusing symlink or non-regular mirror registry.")
+def _stricter_image_policy_mode(
+    a: ImagePolicyMode,
+    b: ImagePolicyMode,
+) -> ImagePolicyMode:
+    return a if _IMAGE_POLICY_STRICTNESS[a] >= _IMAGE_POLICY_STRICTNESS[b] else b
 
-    reg = MirrorProjectRegistry.load_or_create(mirrors_root)
-    valid: list[MirrorProjectEntry] = []
-    for entry in reg.list_entries():
-        mpath = Path(entry.mirror_root).expanduser()
-        reject_symlinks(mpath, error_cls=SandboxBridgeSecurityError, label=f"mirror {entry.project_id}")
-        try:
-            mst = os.lstat(mpath)
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise SandboxBridgeSecurityError(
-                f"Unable to inspect mirror {entry.project_id!r}: {exc}"
-            ) from exc
-        if stat.S_ISLNK(mst.st_mode) or not stat.S_ISDIR(mst.st_mode):
-            raise SandboxBridgeSecurityError(
-                f"Masked mirror for project {entry.project_id!r} is not a real directory."
+
+def _resolve_safe_vision_reader(
+    vision_reader: LocalVisionReader | None,
+    *,
+    settings: ControlCenterSettings,
+    proxy_image_policy_mode: ImagePolicyMode | None = None,
+) -> tuple[Any, ImagePolicyMode]:
+    """Return `(effective_vision_reader, strictest_policy_mode)` with TEE endpoints stripped when disallowed."""
+    eff_policy: ImagePolicyMode = parse_image_policy_mode(settings.image_policy_mode)
+    if proxy_image_policy_mode is not None:
+        eff_policy = _stricter_image_policy_mode(
+            eff_policy,
+            parse_image_policy_mode(proxy_image_policy_mode),
+        )
+    if vision_reader is not None:
+        cfg = getattr(vision_reader, "config", None)
+        cfg_policy = getattr(cfg, "policy_mode", None)
+        if isinstance(cfg_policy, str) and cfg_policy.strip():
+            eff_policy = _stricter_image_policy_mode(
+                eff_policy,
+                parse_image_policy_mode(cfg_policy),
             )
-        if entry.source_root and os.path.realpath(entry.source_root) == os.path.realpath(str(mpath)):
-            raise SandboxBridgeSecurityError(
-                f"Refusing to mount raw source folder for project {entry.project_id!r}."
+
+    if vision_reader is None:
+        return (
+            LocalVisionReader(
+                VisionReaderConfig(
+                    policy_mode=eff_policy,
+                    endpoints=(),
+                    enable_ocr_fallback=settings.enable_ocr_fallback,
+                )
+            ),
+            eff_policy,
+        )
+
+    if not is_tee_vision_allowed(settings):
+        cfg = getattr(vision_reader, "config", None)
+        vclient = getattr(vision_reader, "vision_client", None)
+        raw_cfg_eps = getattr(cfg, "endpoints", None) if cfg is not None else None
+        raw_client_eps = getattr(vclient, "endpoints", None) if vclient is not None else None
+        cfg_eps = tuple(raw_cfg_eps) if isinstance(raw_cfg_eps, (tuple, list)) else ()
+        client_eps = tuple(raw_client_eps) if isinstance(raw_client_eps, (tuple, list)) else ()
+        has_tee = any(bool(getattr(ep, "is_tee_proxy", False)) for ep in (*cfg_eps, *client_eps))
+        if has_tee:
+            source_eps = client_eps if client_eps else cfg_eps
+            non_tee_eps = tuple(ep for ep in source_eps if not bool(getattr(ep, "is_tee_proxy", False)))
+            base_cfg = cfg if isinstance(cfg, VisionReaderConfig) else VisionReaderConfig(
+                policy_mode=eff_policy,
+                enable_ocr_fallback=settings.enable_ocr_fallback,
             )
-        valid.append(entry)
-    return tuple(valid)
+            new_cfg = dataclasses.replace(
+                base_cfg,
+                policy_mode=eff_policy,
+                endpoints=non_tee_eps,
+            )
+            post_fn = getattr(vclient, "_post_fn", None) if vclient is not None else None
+            ocr_fn = getattr(vision_reader, "_ocr_fn", None)
+            prompt = getattr(vision_reader, "prompt", None)
+            kwargs: dict[str, Any] = {"post_fn": post_fn, "ocr_fn": ocr_fn}
+            if isinstance(prompt, str) and prompt.strip():
+                kwargs["prompt"] = prompt
+            return LocalVisionReader(new_cfg, **kwargs), eff_policy
+
+    return vision_reader, eff_policy
 
 
 def _load_mirror_pseudonym_stores(
@@ -1026,7 +1211,9 @@ def _extract_and_validate_openai_messages(
     raw_messages: Any,
     *,
     settings: ControlCenterSettings,
+    airlock_session: AirlockSession,
     vision_reader: LocalVisionReader | None = None,
+    proxy_image_policy_mode: ImagePolicyMode | None = None,
 ) -> tuple[list[tuple[str, str]], int]:
     """Validate OpenAI `messages`, reject SSRF image URLs, and describe inline images locally."""
     if not isinstance(raw_messages, list) or not raw_messages:
@@ -1037,7 +1224,8 @@ def _extract_and_validate_openai_messages(
             error_code="invalid_messages",
         )
 
-    eff_vision = vision_reader
+    eff_vision: Any = None
+    eff_policy_mode: ImagePolicyMode | None = None
     images_processed_local = 0
     turns: list[tuple[str, str]] = []
 
@@ -1101,7 +1289,7 @@ def _extract_and_validate_openai_messages(
                     else:
                         url_val = blk.get("url")
                     try:
-                        mime_type, img_bytes = parse_image_data_uri(url_val)
+                        img_bytes, mime_type = parse_image_data_uri(url_val)
                     except ToolProtocolError as exc:
                         raise SandboxBridgeError(
                             str(exc),
@@ -1110,28 +1298,19 @@ def _extract_and_validate_openai_messages(
                             error_code=exc.error_code,
                         ) from exc
 
-                    policy_mode = parse_image_policy_mode(settings.image_policy_mode)
-                    if policy_mode == "block":
-                        raise SandboxBridgeError(
-                            "Inline images are blocked by image_policy_mode='block'.",
-                            http_status=403,
-                            error_type="privacy_policy_error",
-                            error_code="image_policy_blocked",
-                        )
-                    if eff_vision is None:
-                        eff_vision = LocalVisionReader(
-                            VisionReaderConfig(
-                                policy_mode=policy_mode,
-                                endpoints=(),
-                                enable_ocr_fallback=settings.enable_ocr_fallback,
-                            )
+                    if eff_vision is None or eff_policy_mode is None:
+                        eff_vision, eff_policy_mode = _resolve_safe_vision_reader(
+                            vision_reader,
+                            settings=settings,
+                            proxy_image_policy_mode=proxy_image_policy_mode,
                         )
                     try:
                         res = eff_vision.read_image_bytes(
                             img_bytes,
                             declared_mime_type=mime_type,
+                            session=airlock_session,
                             question="Describe this image accurately, preserving visible text and labels.",
-                            policy_mode=policy_mode,
+                            policy_mode=eff_policy_mode,
                         )
                     except (VisionSecurityError, VisionReaderError) as exc:
                         raise SandboxBridgeError(
@@ -1177,14 +1356,18 @@ def _format_and_mask_conversation(
     settings: ControlCenterSettings,
     mirror_stores: Sequence[ProjectPseudonymStore] = (),
 ) -> tuple[str, dict[str, int], dict[str, int], list[LocalHiddenItem], int]:
-    """Mask every conversation turn, enforce custom strip terms + leak guard, and assemble prompt."""
-    relpath_replacements: list[tuple[str, str]] = []
-    seen_real_rel: set[str] = set()
+    """Mask every conversation turn (2-pass cross-turn), enforce custom strip + leak guard."""
+    real_rel_targets: dict[str, set[str]] = {}
     for store in mirror_stores:
         for real_rel, mir_rel in store.real_relpath_to_mirror_relpath.items():
-            if real_rel and mir_rel and real_rel != mir_rel and real_rel not in seen_real_rel:
-                seen_real_rel.add(real_rel)
-                relpath_replacements.append((real_rel, mir_rel))
+            if real_rel and mir_rel and real_rel != mir_rel:
+                real_rel_targets.setdefault(real_rel, set()).add(mir_rel)
+    # Skip ambiguous bare relpaths when multiple mirrors map the same filename differently.
+    relpath_replacements: list[tuple[str, str]] = [
+        (real_rel, next(iter(mir_rels)))
+        for real_rel, mir_rels in real_rel_targets.items()
+        if len(mir_rels) == 1
+    ]
     relpath_replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
 
     masked_sections: list[str] = []
@@ -1199,7 +1382,7 @@ def _format_and_mask_conversation(
     else:
         turns_with_extra = list(turns)
 
-    single_user_only = len(turns_with_extra) == 1 and turns_with_extra[0][0] == "user"
+    prepared_turns: list[tuple[str, str]] = []
     for role, raw_text in turns_with_extra:
         if not raw_text:
             continue
@@ -1207,6 +1390,24 @@ def _format_and_mask_conversation(
         for real_rel, mir_rel in relpath_replacements:
             if real_rel in prepared_text:
                 prepared_text = prepared_text.replace(real_rel, mir_rel)
+        prepared_turns.append((role, prepared_text))
+
+    # Pass 1 (multi-turn): register anchored entities across all turns into the shared vault
+    # so later anchored entities propagate back to earlier unanchored mentions.
+    if len(prepared_turns) > 1:
+        for _role, prepared_text in prepared_turns:
+            try:
+                airlock_session.mask(prepared_text)
+            except AirlockSecurityError as exc:
+                raise SandboxBridgeSecurityError(
+                    f"Blocked before cloud launch: {exc}",
+                    http_status=403,
+                    error_type="privacy_policy_error",
+                    error_code="outbound_leak_blocked",
+                ) from exc
+
+    single_user_only = len(turns_with_extra) == 1 and turns_with_extra[0][0] == "user"
+    for role, prepared_text in prepared_turns:
         try:
             res = airlock_session.mask(prepared_text)
         except AirlockSecurityError as exc:
@@ -1300,7 +1501,9 @@ class _PreparedCliTurn:
     env: dict[str, str]
     stdin_payload: bytes
     allowed_claude_tools: frozenset[str] = frozenset()
+    allowed_antigravity_tools: frozenset[str] = frozenset()
     allowed_mirror_roots: tuple[str, ...] = ()
+    allowed_agy_roots: tuple[str, ...] = ()
 
 
 def _prepare_claude_turn(
@@ -1462,6 +1665,7 @@ def _prepare_codex_turn(
         boundary_prompt=boundary_prompt,
         effort=effort,
         mcp_env=mcp_env,
+        approval_policy="never",
     )
 
     codex_home = session_dir / "codex_home"
@@ -1516,6 +1720,87 @@ def _prepare_codex_turn(
     )
 
 
+def _read_antigravity_oauth_token_bytes(source_home: Path) -> bytes | None:
+    """Safely read ONLY the Antigravity OAuth token file (`O_NOFOLLOW`, owner-verified), or None."""
+    cur_uid = os.getuid() if hasattr(os, "getuid") else None
+
+    def _try_read(token_path: Path) -> bytes | None:
+        try:
+            raw, st = read_regular_file_stat_nofollow(
+                token_path,
+                max_bytes=_MAX_AGY_OAUTH_TOKEN_BYTES,
+                error_cls=SandboxBridgeSecurityError,
+                label="antigravity-oauth-token",
+            )
+        except FileNotFoundError:
+            return None
+        except (OSError, SandboxBridgeSecurityError):
+            return None
+        if cur_uid is not None and st.st_uid != cur_uid:
+            raise SandboxBridgeSecurityError(
+                "Refusing to read antigravity-oauth-token not owned by current user.",
+                http_status=500,
+                error_type="server_error",
+                error_code="invalid_antigravity_auth",
+            )
+        return raw if raw else None
+
+    primary = source_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    found = _try_read(primary)
+    if found is not None:
+        return found
+
+    t3_providers = source_home / ".t3" / "userdata" / "providers" / "antigravity"
+    try:
+        reject_symlinks(t3_providers, error_cls=SandboxBridgeSecurityError, label="antigravity providers dir")
+        pst = os.lstat(t3_providers)
+    except (OSError, SandboxBridgeSecurityError):
+        return None
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+        return None
+    if cur_uid is not None and pst.st_uid != cur_uid:
+        return None
+
+    try:
+        entries = sorted(os.listdir(t3_providers))
+    except OSError:
+        return None
+    for name in entries:
+        sub = t3_providers / name
+        try:
+            sst = os.lstat(sub)
+        except OSError:
+            continue
+        if stat.S_ISLNK(sst.st_mode) or not stat.S_ISDIR(sst.st_mode):
+            continue
+        if cur_uid is not None and sst.st_uid != cur_uid:
+            continue
+        cand = sub / "antigravity-acp" / "antigravity-oauth-token"
+        found = _try_read(cand)
+        if found is not None:
+            return found
+    return None
+
+
+def _copy_antigravity_oauth_token_if_present(
+    *,
+    source_home: Path,
+    dest_agy_cli_dir: Path,
+) -> bool:
+    raw = _read_antigravity_oauth_token_bytes(source_home)
+    if raw is None:
+        return False
+    atomic_write_nofollow(
+        dest_agy_cli_dir / "antigravity-oauth-token",
+        raw,
+        file_mode=0o600,
+        dir_mode=0o700,
+        error_cls=SandboxBridgeSecurityError,
+        label="antigravity-oauth-token",
+    )
+    return True
+
+
 def _prepare_antigravity_turn(
     *,
     cli_binary: str,
@@ -1525,6 +1810,7 @@ def _prepare_antigravity_turn(
     project_ids: Sequence[str],
     settings: ControlCenterSettings,
     session_dir: Path,
+    home_dir: Path,
     base_env: Mapping[str, str],
     mcp_command: Sequence[str],
     mcp_env: Mapping[str, str],
@@ -1533,7 +1819,8 @@ def _prepare_antigravity_turn(
 ) -> _PreparedCliTurn:
     resolved_mirrors = tuple(os.path.realpath(m) for m in mounted_mirrors)
     allow_edits = bool(settings.sandbox_allow_edits and project_ids)
-    allow_exec = bool(settings.sandbox_allow_exec)
+    # Never allow shell exec on Antigravity read-only turns.
+    allow_exec = bool(settings.sandbox_allow_exec and allow_edits)
     boundary_prompt = build_boundary_prompt(
         cli="claude",
         projects=project_ids or ("ephemeral-workspace",),
@@ -1564,6 +1851,30 @@ def _prepare_antigravity_turn(
     rules_dir = plugin_dir / "rules"
     _ensure_dir_nofollow(agy_workspace, mode=0o700, label="agy_workspace")
     _ensure_dir_nofollow(rules_dir, mode=0o700, label="agy plugin rules")
+    agy_workspace_real = os.path.realpath(str(agy_workspace))
+
+    # Isolated ephemeral `HOME` (`0700`) inside `session_dir` so Antigravity NEVER inherits
+    # global `~/.gemini/config/{mcp_config.json,hooks.json,plugins/}` or `~/.gemini/antigravity-cli/settings.json`.
+    agy_home = session_dir / "agy_home"
+    agy_cli_dir = agy_home / ".gemini" / "antigravity-cli"
+    agy_cfg_dir = agy_home / ".gemini" / "config"
+    _ensure_dir_nofollow(agy_home, mode=0o700, label="agy isolated home")
+    _ensure_dir_nofollow(agy_cli_dir, mode=0o700, label="agy cli dir")
+    _ensure_dir_nofollow(agy_cfg_dir, mode=0o700, label="agy config dir")
+    _copy_antigravity_oauth_token_if_present(
+        source_home=home_dir,
+        dest_agy_cli_dir=agy_cli_dir,
+    )
+
+    trusted_workspaces = [agy_workspace_real, *resolved_mirrors]
+    atomic_write_nofollow(
+        agy_cli_dir / "settings.json",
+        (json.dumps({"trustedWorkspaces": trusted_workspaces}, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        file_mode=0o600,
+        dir_mode=0o700,
+        error_cls=SandboxBridgeSecurityError,
+        label="agy isolated settings.json",
+    )
 
     guard_cmd = f"{shlex.quote(python_executable)} {shlex.quote(str(guard_file))}"
     hooks_payload = {
@@ -1628,11 +1939,40 @@ def _prepare_antigravity_turn(
     for ro_dir in (rules_dir, plugin_dir, agents_dir / "plugins", agents_dir):
         _fchmod_dir_nofollow(ro_dir, 0o500, label="agy .agents dir")
 
+    # Empirically verified against `antigravity 1.6.4` `permission_grant_store.go`:
+    # accepted permission grant actions are `read_url`, `execute_url`, `download_url`,
+    # `write_file`, `command`, and `mcp(<server>/<tool>)`. Built-in web/browser/subagent/
+    # workflow/swarm tools are additionally blocked by BOTH `mirror_guard.py` PreToolUse
+    # hook AND the stream-json `step_update` fail-closed monitor.
+    agy_allow_grants: list[str] = []
+    for tool_name in PRIVACY_MCP_TOOL_NAMES:
+        agy_allow_grants.append(f"mcp(privacy-kit_privacy_shield/{tool_name})")
+        agy_allow_grants.append(f"mcp(privacy-kit/{tool_name})")
+        agy_allow_grants.append(f"mcp(privacy_shield/{tool_name})")
+
+    agy_deny_grants: list[str] = [
+        "read_url(*)",
+        "execute_url(*)",
+        "download_url(*)",
+    ]
+    if not allow_edits:
+        agy_deny_grants.append("write_file(*)")
+    if not allow_exec or not allow_edits:
+        agy_deny_grants.append("command(*)")
+
     agy_settings_file = session_dir / "agy_settings.json"
-    agy_settings_payload = {
-        "enableTerminalSandbox": True,
+    agy_settings_payload: dict[str, Any] = {
+        "agentMode": "auto" if allow_edits else "plan",
+        "toolPermission": "proceed-in-sandbox",
         "allowNonWorkspaceAccess": False,
+        "enableTerminalSandbox": True,
         "disableSlashCommands": True,
+        "trustedWorkspaces": trusted_workspaces,
+        "permissions": {
+            "allow": agy_allow_grants,
+            "ask": [],
+            "deny": agy_deny_grants,
+        },
     }
     atomic_write_nofollow(
         agy_settings_file,
@@ -1669,13 +2009,22 @@ def _prepare_antigravity_turn(
     stdin_obj = {"event": "user", "message": {"content": masked_prompt}}
     stdin_bytes = (json.dumps(stdin_obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
+    allowed_agy_tools = (
+        set(_ANTIGRAVITY_READ_TOOLS)
+        | (set(_ANTIGRAVITY_EDIT_TOOLS) if allow_edits else set())
+        | ({"run_command"} if allow_exec else set())
+        | set(_ALLOWED_AGY_MCP_TOOL_NAMES)
+    )
+
     return _PreparedCliTurn(
         cli="antigravity",
         argv=tuple(argv),
-        cwd=str(agy_workspace),
-        env=build_sandbox_child_env(base_env, cli="claude"),
+        cwd=agy_workspace_real,
+        env=build_sandbox_child_env(base_env, cli="antigravity", isolated_home=agy_home),
         stdin_payload=stdin_bytes,
+        allowed_antigravity_tools=frozenset(allowed_agy_tools),
         allowed_mirror_roots=resolved_mirrors,
+        allowed_agy_roots=(agy_workspace_real, *resolved_mirrors),
     )
 
 
@@ -1701,55 +2050,233 @@ def _validate_claude_init_event(
     allowed_tools: frozenset[str],
     allowed_roots: Sequence[str],
 ) -> None:
-    """Fail closed if Claude `system/init` advertises any unauthorized tool or directory."""
+    """Fail closed if Claude `system/init` violates sandbox, permissionMode, MCP, tool, or dir invariants."""
+    if event.get("sandbox_enabled") is not True:
+        raise SandboxBridgeSecurityError(
+            "Claude sandbox init did not confirm sandbox_enabled=true; aborting fail-closed.",
+            http_status=500,
+            error_type="privacy_policy_error",
+            error_code="sandbox_init_violation",
+        )
+    if event.get("permissionMode") != "dontAsk":
+        raise SandboxBridgeSecurityError(
+            "Claude sandbox init reported unexpected permissionMode; aborting fail-closed.",
+            http_status=500,
+            error_type="privacy_policy_error",
+            error_code="sandbox_init_violation",
+        )
+
     raw_tools = event.get("tools")
-    if isinstance(raw_tools, list):
-        for tool in raw_tools:
-            if not isinstance(tool, str) or not tool.strip():
-                continue
-            tname = tool.strip()
-            if tname.startswith("mcp__privacy_shield__"):
-                continue
-            if tname not in allowed_tools:
+    if not isinstance(raw_tools, list):
+        raise SandboxBridgeSecurityError(
+            "Claude sandbox init missing tools list; aborting fail-closed.",
+            http_status=500,
+            error_type="privacy_policy_error",
+            error_code="sandbox_init_violation",
+        )
+    for tool in raw_tools:
+        if not isinstance(tool, str) or not tool.strip():
+            raise SandboxBridgeSecurityError(
+                "Claude sandbox init advertised invalid tool entry; aborting fail-closed.",
+                http_status=500,
+                error_type="privacy_policy_error",
+                error_code="sandbox_init_violation",
+            )
+        tname = tool.strip()
+        if tname not in allowed_tools:
+            raise SandboxBridgeSecurityError(
+                f"Claude sandbox init advertised unauthorized tool {tname!r}; aborting fail-closed.",
+                http_status=500,
+                error_type="privacy_policy_error",
+                error_code="sandbox_init_violation",
+            )
+
+    if "mcp_servers" in event and event.get("mcp_servers") is not None:
+        raw_servers = event.get("mcp_servers")
+        if not isinstance(raw_servers, list):
+            raise SandboxBridgeSecurityError(
+                "Claude sandbox init reported malformed mcp_servers; aborting fail-closed.",
+                http_status=500,
+                error_type="privacy_policy_error",
+                error_code="sandbox_init_violation",
+            )
+        for srv in raw_servers:
+            srv_name = srv.get("name") if isinstance(srv, Mapping) else (srv if isinstance(srv, str) else None)
+            if not isinstance(srv_name, str) or srv_name.strip() != "privacy_shield":
                 raise SandboxBridgeSecurityError(
-                    f"Claude sandbox init advertised unauthorized tool {tname!r}; aborting fail-closed.",
+                    f"Claude sandbox init loaded unauthorized MCP server {srv_name!r}; aborting fail-closed.",
                     http_status=500,
                     error_type="privacy_policy_error",
                     error_code="sandbox_init_violation",
                 )
 
-    for dir_key in ("cwd",):
-        dval = event.get(dir_key)
-        if isinstance(dval, str) and dval.strip() and allowed_roots:
-            if not _path_within_roots(dval, allowed_roots):
+    cwd_val = event.get("cwd")
+    if allowed_roots:
+        if not isinstance(cwd_val, str) or not cwd_val.strip() or not _path_within_roots(cwd_val, allowed_roots):
+            raise SandboxBridgeSecurityError(
+                "Claude sandbox init reported cwd outside mounted masked mirrors; aborting fail-closed.",
+                http_status=500,
+                error_type="privacy_policy_error",
+                error_code="sandbox_init_violation",
+            )
+        if "original_cwd" in event and event.get("original_cwd") is not None:
+            orig_cwd = event.get("original_cwd")
+            if not isinstance(orig_cwd, str) or not orig_cwd.strip() or not _path_within_roots(orig_cwd, allowed_roots):
                 raise SandboxBridgeSecurityError(
-                    "Claude sandbox init reported cwd outside mounted masked mirrors; aborting fail-closed.",
+                    "Claude sandbox init reported original_cwd outside mounted masked mirrors; aborting fail-closed.",
                     http_status=500,
                     error_type="privacy_policy_error",
                     error_code="sandbox_init_violation",
                 )
 
-    for list_key in ("directories", "additionalDirectories", "allowedDirectories"):
+    for list_key in ("additional_directories", "additionalDirectories", "directories", "allowedDirectories"):
+        if list_key not in event or event.get(list_key) is None:
+            continue
         dlist = event.get(list_key)
-        if isinstance(dlist, list) and allowed_roots:
+        if not isinstance(dlist, list):
+            raise SandboxBridgeSecurityError(
+                f"Claude sandbox init reported malformed {list_key}; aborting fail-closed.",
+                http_status=500,
+                error_type="privacy_policy_error",
+                error_code="sandbox_init_violation",
+            )
+        if allowed_roots:
             for item in dlist:
-                if isinstance(item, str) and item.strip() and not _path_within_roots(item, allowed_roots):
+                if not isinstance(item, str) or not item.strip() or not _path_within_roots(item, allowed_roots):
                     raise SandboxBridgeSecurityError(
-                        "Claude sandbox init reported directory outside mounted masked mirrors; aborting fail-closed.",
+                        f"Claude sandbox init reported {list_key} entry outside mounted masked mirrors; aborting fail-closed.",
                         http_status=500,
                         error_type="privacy_policy_error",
                         error_code="sandbox_init_violation",
                     )
 
 
+def _validate_antigravity_init_event(
+    event: Mapping[str, Any],
+    *,
+    allowed_roots: Sequence[str],
+) -> None:
+    """Fail closed if Antigravity `init` violates permission_mode, cwd, or loaded MCP/tool invariants."""
+    init_obj = event.get("init")
+    if not isinstance(init_obj, Mapping):
+        raise SandboxBridgeSecurityError(
+            "Antigravity sandbox init payload missing 'init' object; aborting fail-closed.",
+            http_status=500,
+            error_type="privacy_policy_error",
+            error_code="sandbox_init_violation",
+        )
+    if init_obj.get("permission_mode") != "proceed-in-sandbox":
+        raise SandboxBridgeSecurityError(
+            "Antigravity sandbox init did not confirm permission_mode='proceed-in-sandbox'; aborting fail-closed.",
+            http_status=500,
+            error_type="privacy_policy_error",
+            error_code="sandbox_init_violation",
+        )
+    cwd_val = init_obj.get("cwd")
+    if allowed_roots:
+        if not isinstance(cwd_val, str) or not cwd_val.strip() or not _path_within_roots(cwd_val, allowed_roots):
+            raise SandboxBridgeSecurityError(
+                "Antigravity sandbox init reported cwd outside confined workspace/mirrors; aborting fail-closed.",
+                http_status=500,
+                error_type="privacy_policy_error",
+                error_code="sandbox_init_violation",
+            )
+    raw_tools = init_obj.get("tools")
+    if not isinstance(raw_tools, list):
+        raise SandboxBridgeSecurityError(
+            "Antigravity sandbox init missing tools list; aborting fail-closed.",
+            http_status=500,
+            error_type="privacy_policy_error",
+            error_code="sandbox_init_violation",
+        )
+    for tool in raw_tools:
+        if not isinstance(tool, str) or not tool.strip():
+            raise SandboxBridgeSecurityError(
+                "Antigravity sandbox init advertised invalid tool entry; aborting fail-closed.",
+                http_status=500,
+                error_type="privacy_policy_error",
+                error_code="sandbox_init_violation",
+            )
+        tname = tool.strip()
+        if tname not in _ANTIGRAVITY_KNOWN_BUILTIN_TOOLS and tname not in _ALLOWED_AGY_MCP_TOOL_NAMES:
+            raise SandboxBridgeSecurityError(
+                f"Antigravity sandbox init advertised unauthorized/global tool {tname!r}; aborting fail-closed.",
+                http_status=500,
+                error_type="privacy_policy_error",
+                error_code="sandbox_init_violation",
+            )
+    if "mcp_servers" in init_obj and init_obj.get("mcp_servers") is not None:
+        raw_servers = init_obj.get("mcp_servers")
+        if not isinstance(raw_servers, list):
+            raise SandboxBridgeSecurityError(
+                "Antigravity sandbox init reported malformed mcp_servers; aborting fail-closed.",
+                http_status=500,
+                error_type="privacy_policy_error",
+                error_code="sandbox_init_violation",
+            )
+        for srv in raw_servers:
+            srv_name = srv.get("name") if isinstance(srv, Mapping) else (srv if isinstance(srv, str) else None)
+            if not isinstance(srv_name, str) or srv_name.strip() not in _ALLOWED_AGY_MCP_SERVERS:
+                raise SandboxBridgeSecurityError(
+                    f"Antigravity sandbox init loaded unauthorized MCP server {srv_name!r}; aborting fail-closed.",
+                    http_status=500,
+                    error_type="privacy_policy_error",
+                    error_code="sandbox_init_violation",
+                )
+
+
+def _validate_antigravity_tool_step(
+    step_update: Mapping[str, Any],
+    *,
+    allowed_tools: frozenset[str],
+) -> None:
+    tool_info = step_update.get("tool_info")
+    info_map = tool_info if isinstance(tool_info, Mapping) else {}
+    tool_name = str(step_update.get("tool_name") or info_map.get("name") or "").strip()
+    if not tool_name:
+        raise SandboxBridgeSecurityError(
+            "Antigravity sandbox executed unnamed tool step; aborting fail-closed.",
+            http_status=500,
+            error_type="privacy_policy_error",
+            error_code="sandbox_tool_violation",
+        )
+    if tool_name == "call_mcp_tool":
+        params = info_map.get("parameters")
+        if not isinstance(params, Mapping):
+            raise SandboxBridgeSecurityError(
+                "Antigravity sandbox call_mcp_tool missing parameters; aborting fail-closed.",
+                http_status=500,
+                error_type="privacy_policy_error",
+                error_code="sandbox_tool_violation",
+            )
+        srv = str(params.get("ServerName") or "").strip()
+        mtool = str(params.get("ToolName") or "").strip()
+        if srv in _ALLOWED_AGY_MCP_SERVERS and mtool in _ALLOWED_PRIVACY_MCP_SHORT_NAMES:
+            return
+        raise SandboxBridgeSecurityError(
+            f"Antigravity sandbox called unauthorized MCP tool {srv!r}/{mtool!r}; aborting fail-closed.",
+            http_status=500,
+            error_type="privacy_policy_error",
+            error_code="sandbox_tool_violation",
+        )
+    if tool_name not in allowed_tools:
+        raise SandboxBridgeSecurityError(
+            f"Antigravity sandbox attempted unauthorized tool {tool_name!r}; aborting fail-closed.",
+            http_status=500,
+            error_type="privacy_policy_error",
+            error_code="sandbox_tool_violation",
+        )
+
+
 @dataclass
 class _CliStreamState:
+    init_validated: bool = False
     streamed_any_delta: bool = False
     codex_item_lengths: dict[str, int] = field(default_factory=dict)
-    agy_emitted_len: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     error_message: str | None = None
+    error_is_transient: bool = False
 
 
 def _extract_content_text(content: Any) -> str:
@@ -1774,7 +2301,9 @@ def _parse_cli_ndjson_event(
     state: _CliStreamState,
     *,
     allowed_claude_tools: frozenset[str] = frozenset(),
+    allowed_antigravity_tools: frozenset[str] = frozenset(),
     allowed_mirror_roots: Sequence[str] = (),
+    allowed_agy_roots: Sequence[str] = (),
 ) -> str:
     """Parse one NDJSON stdout event and return any newly emitted raw assistant text delta."""
     etype = str(event.get("type") or "").strip().lower()
@@ -1787,7 +2316,19 @@ def _parse_cli_ndjson_event(
                 allowed_tools=allowed_claude_tools,
                 allowed_roots=allowed_mirror_roots,
             )
+            state.init_validated = True
             return ""
+        if etype == "error":
+            err = event.get("error")
+            state.error_message = str(err.get("message") if isinstance(err, Mapping) else err or "Claude CLI error")
+            return ""
+        if etype in ("stream_event", "content_block_delta", "assistant", "result") and not state.init_validated:
+            raise SandboxBridgeSecurityError(
+                "Claude sandbox emitted output before validated system/init event; aborting fail-closed.",
+                http_status=500,
+                error_type="privacy_policy_error",
+                error_code="sandbox_init_violation",
+            )
         if etype == "stream_event":
             inner = event.get("event")
             if isinstance(inner, Mapping):
@@ -1830,10 +2371,6 @@ def _parse_cli_ndjson_event(
                 state.streamed_any_delta = True
                 return event["result"]
             return ""
-        if etype == "error":
-            err = event.get("error")
-            state.error_message = str(err.get("message") if isinstance(err, Mapping) else err or "Claude CLI error")
-            return ""
         return ""
 
     if cli == "codex":
@@ -1868,16 +2405,30 @@ def _parse_cli_ndjson_event(
             if isinstance(usage, Mapping):
                 state.prompt_tokens = int(usage.get("input_tokens") or state.prompt_tokens)
                 state.completion_tokens = int(usage.get("output_tokens") or state.completion_tokens)
+            # Clear transient reconnect notices when the turn recovered and completed cleanly.
+            if state.error_is_transient:
+                state.error_message = None
+                state.error_is_transient = False
             return ""
         if etype in ("turn.failed", "error"):
             err = event.get("error")
-            state.error_message = str(
+            msg = str(
                 err.get("message") if isinstance(err, Mapping) else (event.get("message") or err or "Codex CLI error")
             )
+            state.error_message = msg
+            state.error_is_transient = (etype == "error") and ("reconnecting" in msg.lower())
             return ""
         return ""
 
-    # Antigravity `stream-json` events
+    # Real Antigravity 1.6.4 `stream-json` wire format (`init`, `step_update`, `result`, `error`)
+    if ev_name == "init":
+        _validate_antigravity_init_event(
+            event,
+            allowed_roots=allowed_agy_roots or allowed_mirror_roots,
+        )
+        state.init_validated = True
+        return ""
+
     if ev_name == "error" or etype == "error":
         err = event.get("error")
         state.error_message = str(
@@ -1885,55 +2436,64 @@ def _parse_cli_ndjson_event(
         )
         return ""
 
-    td = event.get("text_delta")
-    if isinstance(td, str) and td:
-        state.streamed_any_delta = True
-        state.agy_emitted_len += len(td)
-        return td
+    if ev_name in ("step_update", "result") and not state.init_validated:
+        raise SandboxBridgeSecurityError(
+            "Antigravity sandbox emitted output before validated init event; aborting fail-closed.",
+            http_status=500,
+            error_type="privacy_policy_error",
+            error_code="sandbox_init_violation",
+        )
 
-    if etype == "content_block_delta":
-        delta = event.get("delta")
-        if isinstance(delta, Mapping) and isinstance(delta.get("text"), str) and delta["text"]:
-            state.streamed_any_delta = True
-            state.agy_emitted_len += len(delta["text"])
-            return delta["text"]
-
-    if ev_name in ("assistant", "text_delta", "message_delta") or etype in ("assistant", "text_delta", "message_delta"):
-        delta = event.get("delta")
-        if isinstance(delta, str) and delta:
-            state.streamed_any_delta = True
-            state.agy_emitted_len += len(delta)
-            return delta
-        if isinstance(delta, Mapping) and isinstance(delta.get("text"), str) and delta["text"]:
-            state.streamed_any_delta = True
-            state.agy_emitted_len += len(delta["text"])
-            return delta["text"]
-        msg = event.get("message")
-        if isinstance(msg, Mapping):
-            full_txt = _extract_content_text(msg.get("content"))
-            if full_txt and len(full_txt) > state.agy_emitted_len:
-                chunk = full_txt[state.agy_emitted_len :]
-                state.agy_emitted_len = len(full_txt)
+    if ev_name == "step_update":
+        su = event.get("step_update")
+        if not isinstance(su, Mapping):
+            return ""
+        if su.get("subagent_info"):
+            raise SandboxBridgeSecurityError(
+                "Antigravity sandbox attempted subagent execution; aborting fail-closed.",
+                http_status=500,
+                error_type="privacy_policy_error",
+                error_code="sandbox_tool_violation",
+            )
+        step_type = str(su.get("step_type") or "").strip().lower()
+        if step_type == "tool":
+            _validate_antigravity_tool_step(
+                su,
+                allowed_tools=allowed_antigravity_tools,
+            )
+            return ""
+        if step_type == "agent_response":
+            usage = su.get("usage")
+            if isinstance(usage, Mapping):
+                state.prompt_tokens = int(usage.get("input_tokens") or usage.get("prompt_tokens") or state.prompt_tokens)
+                state.completion_tokens = int(
+                    usage.get("output_tokens") or usage.get("completion_tokens") or state.completion_tokens
+                )
+            td = su.get("text_delta")
+            if isinstance(td, str) and td:
                 state.streamed_any_delta = True
-                return chunk
-        if isinstance(event.get("text"), str) and event["text"] and not state.streamed_any_delta:
-            state.streamed_any_delta = True
-            state.agy_emitted_len += len(event["text"])
-            return event["text"]
+                return td
+        return ""
 
-    if ev_name == "result" or etype == "result":
-        usage = event.get("usage")
+    if ev_name == "result":
+        res_obj = event.get("result")
+        if not isinstance(res_obj, Mapping):
+            return ""
+        usage = res_obj.get("usage")
         if isinstance(usage, Mapping):
             state.prompt_tokens = int(usage.get("input_tokens") or usage.get("prompt_tokens") or state.prompt_tokens)
             state.completion_tokens = int(
                 usage.get("output_tokens") or usage.get("completion_tokens") or state.completion_tokens
             )
-        err = event.get("error")
-        if err and not state.streamed_any_delta:
-            state.error_message = str(err.get("message") if isinstance(err, Mapping) else err)
+        status = str(res_obj.get("status") or "").strip().upper()
+        err = res_obj.get("error")
+        if status == "ERROR" or err:
+            state.error_message = str(
+                err.get("message") if isinstance(err, Mapping) else (err or "Antigravity CLI returned ERROR status")
+            )
             return ""
         if not state.streamed_any_delta:
-            fallback_txt = event.get("result") or event.get("text")
+            fallback_txt = res_obj.get("response")
             if isinstance(fallback_txt, str) and fallback_txt:
                 state.streamed_any_delta = True
                 return fallback_txt
@@ -1976,6 +2536,7 @@ def _run_streaming_cli_subprocess(
     rehydrator: StreamingTextRehydrator,
     max_wall_seconds: float,
     on_text_delta: Callable[[str], None] | None = None,
+    collect_full_text: bool = True,
     popen_fn: Callable[..., Any] | None = None,
 ) -> tuple[str, int, int]:
     """Run the sandboxed CLI, stream rehydrated assistant text deltas, and enforce wall timeout."""
@@ -2011,8 +2572,31 @@ def _run_streaming_cli_subprocess(
         except OSError:
             pass
 
+    def _feed_stdin() -> None:
+        pipe = getattr(proc, "stdin", None)
+        if pipe is None:
+            return
+        try:
+            view = memoryview(prepared.stdin_payload)
+            offset = 0
+            total = len(view)
+            while offset < total:
+                chunk = view[offset : offset + _STDIN_FEED_CHUNK_BYTES]
+                pipe.write(chunk)
+                offset += len(chunk)
+            pipe.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
     stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
     stderr_thread.start()
+    stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+    stdin_thread.start()
 
     state = _CliStreamState()
     emitted_parts: list[str] = []
@@ -2023,7 +2607,8 @@ def _run_streaming_cli_subprocess(
             return
         rehydrated = rehydrator.feed(raw_delta)
         if rehydrated:
-            emitted_parts.append(rehydrated)
+            if collect_full_text:
+                emitted_parts.append(rehydrated)
             if on_text_delta is not None:
                 on_text_delta(rehydrated)
 
@@ -2043,25 +2628,14 @@ def _run_streaming_cli_subprocess(
             obj,
             state,
             allowed_claude_tools=prepared.allowed_claude_tools,
+            allowed_antigravity_tools=prepared.allowed_antigravity_tools,
             allowed_mirror_roots=prepared.allowed_mirror_roots,
+            allowed_agy_roots=prepared.allowed_agy_roots,
         )
         if delta:
             _emit_raw_delta(delta)
 
     try:
-        # Write masked prompt on stdin and close stdin immediately.
-        if proc.stdin is not None:
-            try:
-                proc.stdin.write(prepared.stdin_payload)
-                proc.stdin.flush()
-            except BrokenPipeError:
-                pass
-            finally:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-
         stdout_pipe = proc.stdout
         if stdout_pipe is not None:
             has_fileno = False
@@ -2088,7 +2662,6 @@ def _run_streaming_cli_subprocess(
                         events = sel.select(timeout=min(0.25, remaining))
                         if not events:
                             if proc.poll() is not None:
-                                # Drain any final buffered bytes before exiting loop.
                                 tail = os.read(stdout_fd, 65536)
                                 if tail:
                                     buf.extend(tail)
@@ -2118,8 +2691,18 @@ def _run_streaming_cli_subprocess(
                 finally:
                     sel.close()
             else:
-                # Supports in-memory mock pipes (e.g. io.BytesIO) in unit tests.
-                for raw_line in iter(stdout_pipe.readline, b""):
+                # Supports in-memory mock pipes (e.g. io.BytesIO) in unit tests with bounded line reads.
+                while True:
+                    raw_line = stdout_pipe.readline(_MAX_SSE_EVENT_LINE_BYTES + 1)
+                    if not raw_line:
+                        break
+                    if len(raw_line) > _MAX_SSE_EVENT_LINE_BYTES:
+                        raise SandboxBridgeError(
+                            "Sandboxed CLI emitted an oversized output line.",
+                            http_status=502,
+                            error_type="upstream_error",
+                            error_code="sandbox_output_too_large",
+                        )
                     if time.monotonic() >= deadline:
                         raise SandboxBridgeError(
                             f"Sandboxed {prepared.cli} CLI exceeded wall-clock timeout ({int(max_wall_seconds)}s).",
@@ -2140,6 +2723,7 @@ def _run_streaming_cli_subprocess(
                 error_code="sandbox_timeout",
             ) from exc
 
+        stdin_thread.join(timeout=1.0)
         stderr_thread.join(timeout=1.0)
 
         if state.error_message:
@@ -2163,17 +2747,22 @@ def _run_streaming_cli_subprocess(
                 error_code="sandbox_cli_failed",
             )
 
+        if prepared.cli in ("claude", "antigravity") and not state.init_validated:
+            raise SandboxBridgeSecurityError(
+                f"Sandboxed {prepared.cli} CLI exited without emitting a validated init event; aborting fail-closed.",
+                http_status=500,
+                error_type="privacy_policy_error",
+                error_code="sandbox_init_violation",
+            )
+
         final_tail = rehydrator.finish()
         if final_tail:
-            emitted_parts.append(final_tail)
+            if collect_full_text:
+                emitted_parts.append(final_tail)
             if on_text_delta is not None:
                 on_text_delta(final_tail)
 
-        return "".join(emitted_parts), state.prompt_tokens, state.completion_tokens
-    except (BrokenPipeError, ConnectionResetError, OSError):
-        rehydrator.abort()
-        _kill_process_group(proc)
-        raise
+        return ("".join(emitted_parts) if collect_full_text else ""), state.prompt_tokens, state.completion_tokens
     except BaseException:
         rehydrator.abort()
         _kill_process_group(proc)
@@ -2187,6 +2776,7 @@ def _run_streaming_cli_subprocess(
                     pipe.close()
                 except OSError:
                     pass
+        stdin_thread.join(timeout=0.5)
         stderr_thread.join(timeout=0.5)
 
 
@@ -2214,6 +2804,7 @@ def _record_bridge_telemetry(
     leak_guard_passed: bool,
     error_code: str | None = None,
     proposal_id: str | None = None,
+    warnings: Sequence[str] = (),
 ) -> None:
     reversibly_masked = sum(int(v) for v in entities_masked_counts.values())
     permanently_removed = sum(int(v) for v in permanently_removed_counts.values())
@@ -2276,7 +2867,7 @@ def _record_bridge_telemetry(
             latency_ms=latency_ms,
             entities_masked_counts=merged_counts,
             provider_calls_metadata=(call_meta,),
-            warnings=(),
+            warnings=tuple(warnings),
             leak_guard_passed=leak_guard_passed,
         )
         audit_ledger.record(
@@ -2344,6 +2935,7 @@ class SandboxBridgeHandler:
         session_base_dir: Path | str | None = None,
         python_executable: str | None = None,
         vision_reader: LocalVisionReader | None = None,
+        image_policy_mode: ImagePolicyMode | None = None,
         dashboard_port: int = DEFAULT_DASHBOARD_PORT,
     ) -> None:
         self.mirrors_root = (
@@ -2375,6 +2967,9 @@ class SandboxBridgeHandler:
         self.session_base_dir = Path(session_base_dir).expanduser() if session_base_dir is not None else None
         self.python_executable = python_executable
         self.vision_reader = vision_reader
+        self.image_policy_mode = (
+            parse_image_policy_mode(image_policy_mode) if image_policy_mode is not None else None
+        )
         self.dashboard_port = int(dashboard_port)
 
     def __call__(
@@ -2390,6 +2985,7 @@ class SandboxBridgeHandler:
         audit_ledger: AuditLedger | None = None,
         shield_event_log: LocalShieldEventLog | None = None,
         vision_reader: LocalVisionReader | None = None,
+        proxy_image_policy_mode: ImagePolicyMode | None = None,
         mirror_keystore: MirrorKeyStore | None = None,
         mirror_keystore_dir: Path | None = None,
         on_sse_start: Callable[[Mapping[str, str]], None] | None = None,
@@ -2406,6 +3002,7 @@ class SandboxBridgeHandler:
             audit_ledger=audit_ledger,
             shield_event_log=shield_event_log,
             vision_reader=vision_reader,
+            proxy_image_policy_mode=proxy_image_policy_mode,
             mirror_keystore=mirror_keystore,
             mirror_keystore_dir=mirror_keystore_dir,
             on_sse_start=on_sse_start,
@@ -2425,6 +3022,7 @@ class SandboxBridgeHandler:
         audit_ledger: AuditLedger | None = None,
         shield_event_log: LocalShieldEventLog | None = None,
         vision_reader: LocalVisionReader | None = None,
+        proxy_image_policy_mode: ImagePolicyMode | None = None,
         mirror_keystore: MirrorKeyStore | None = None,
         mirror_keystore_dir: Path | None = None,
         on_sse_start: Callable[[Mapping[str, str]], None] | None = None,
@@ -2563,15 +3161,11 @@ class SandboxBridgeHandler:
                 error_code="sandbox_unavailable",
             )
 
-        # 5. Validate messages & process inline base64 images locally (no SSRF, no raw image egress)
-        turns, images_processed_local = _extract_and_validate_openai_messages(
-            payload.get("messages"),
-            settings=ctrl,
-            vision_reader=eff_vision,
-        )
-
-        # 6. Load mirrors & pseudonym stores, build seeded AirlockSession, mask + leak guard BEFORE CLI discovery/spawn
-        entries = _load_onboarded_mirrors_optional(eff_mirrors_root)
+        # 5. Load mirrors & pseudonym stores, build shared seeded AirlockSession BEFORE inline image processing
+        try:
+            entries = load_onboarded_mirrors(eff_mirrors_root, allow_empty=True)
+        except SandboxCliSecurityError as exc:
+            raise SandboxBridgeSecurityError(str(exc)) from exc
         mirror_stores = _load_mirror_pseudonym_stores(
             entries,
             keystore=eff_keystore,
@@ -2582,6 +3176,19 @@ class SandboxBridgeHandler:
             mirror_stores,
             session_id=f"bridge:{eff_req_id}",
         )
+
+        # 6. Validate messages & process inline base64 images locally using shared AirlockSession
+        eff_proxy_img_policy = (
+            proxy_image_policy_mode if proxy_image_policy_mode is not None else self.image_policy_mode
+        )
+        turns, images_processed_local = _extract_and_validate_openai_messages(
+            payload.get("messages"),
+            settings=ctrl,
+            airlock_session=airlock_session,
+            vision_reader=eff_vision,
+            proxy_image_policy_mode=eff_proxy_img_policy,
+        )
+
         try:
             (
                 masked_prompt,
@@ -2679,9 +3286,16 @@ class SandboxBridgeHandler:
             "X-Privacy-Sandbox-Cli": spec.cli,
         }
         bytes_outbound = len(masked_prompt.encode("utf-8"))
+        oracle_warnings: list[str] = []
+
+        def _on_oracle_block(_info: dict[str, Any]) -> None:
+            if "rehydration_oracle_blocked" not in oracle_warnings:
+                oracle_warnings.append("rehydration_oracle_blocked")
+
         rehydrator = StreamingTextRehydrator(
             airlock_session=airlock_session,
             mirror_stores=mirror_stores,
+            on_oracle_block=_on_oracle_block,
         )
 
         sse_started = False
@@ -2692,7 +3306,18 @@ class SandboxBridgeHandler:
             if stream and not sse_started:
                 sse_started = True
                 if on_sse_start is not None:
-                    on_sse_start(privacy_headers)
+                    try:
+                        on_sse_start(privacy_headers)
+                    except (BrokenPipeError, ConnectionResetError) as exc:
+                        raise _ClientDisconnectedError() from exc
+
+        def _write_sse_item(item: Mapping[str, Any] | str) -> None:
+            if on_sse_chunk is None:
+                return
+            try:
+                on_sse_chunk(item)
+            except (BrokenPipeError, ConnectionResetError) as exc:
+                raise _ClientDisconnectedError() from exc
 
         def _emit_sse_text(text_chunk: str) -> None:
             nonlocal first_chunk_sent
@@ -2703,16 +3328,23 @@ class SandboxBridgeHandler:
             if not first_chunk_sent:
                 delta_obj["role"] = "assistant"
                 first_chunk_sent = True
-            if on_sse_chunk is not None:
-                on_sse_chunk(
-                    {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created_ts,
-                        "model": response_model,
-                        "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
-                    }
-                )
+            _write_sse_item(
+                {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": response_model,
+                    "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                }
+            )
+
+        def _collect_warnings() -> tuple[str, ...]:
+            warns = list(oracle_warnings)
+            if rehydrator.rehydration_oracle_blocked_count > 0:
+                if "rehydration_oracle_blocked" not in warns:
+                    warns.append("rehydration_oracle_blocked")
+                warns.append(f"rehydration_oracle_blocked_count={rehydrator.rehydration_oracle_blocked_count}")
+            return tuple(warns)
 
         staged: StagedProposal | None = None
         final_text = ""
@@ -2724,12 +3356,15 @@ class SandboxBridgeHandler:
                 cow_paths: dict[str, Path] = {}
                 pre_snapshots: dict[str, dict[str, tuple[int, bytes]]] = {}
                 mounted_mirrors: list[str] = []
+                # Always mount APFS CoW clones for editable turns AND all Antigravity turns
+                # so canonical read-only mirrors are never exposed to writable Seatbelt mounts.
+                use_cow_mounts = bool(entries) and (allow_edits or spec.cli == "antigravity")
 
                 if not entries:
                     empty_ws = session_dir / "empty_workspace"
                     _ensure_dir_nofollow(empty_ws, mode=0o500, label="empty workspace")
                     mounted_mirrors.append(str(empty_ws))
-                elif allow_edits:
+                elif use_cow_mounts:
                     cow_base = session_dir / "cow"
                     _ensure_dir_nofollow(cow_base, mode=0o700, label="cow base dir")
                     for entry in entries:
@@ -2741,7 +3376,8 @@ class SandboxBridgeHandler:
                                     prefix=f"{entry.project_id}-",
                                 )
                             )
-                            pre_snapshots[entry.project_id] = snapshot_cow_tree(cow_clone)
+                            if allow_edits:
+                                pre_snapshots[entry.project_id] = snapshot_cow_tree(cow_clone)
                         cow_paths[entry.project_id] = cow_clone
                         mounted_mirrors.append(str(cow_clone))
                 else:
@@ -2792,6 +3428,7 @@ class SandboxBridgeHandler:
                         project_ids=project_ids,
                         settings=ctrl,
                         session_dir=session_dir,
+                        home_dir=eff_home,
                         base_env=eff_env,
                         mcp_command=mcp_command,
                         mcp_env=mcp_env,
@@ -2804,6 +3441,7 @@ class SandboxBridgeHandler:
                     rehydrator=rehydrator,
                     max_wall_seconds=float(ctrl.sandbox_max_wall_seconds),
                     on_text_delta=_emit_sse_text if stream else None,
+                    collect_full_text=(not stream),
                     popen_fn=self.popen_fn,
                 )
 
@@ -2814,6 +3452,7 @@ class SandboxBridgeHandler:
                         pre_snapshots,
                         proposals_dir=eff_proposals_dir,
                         keystore=eff_keystore,
+                        keystore_dir=eff_keystore_dir,
                     )
                     if staged is not None:
                         footer = (
@@ -2821,35 +3460,33 @@ class SandboxBridgeHandler:
                             f"`{staged.proposal_id}` (`privacy-kit proposals review {staged.proposal_id}` "
                             f"or http://{DEFAULT_DASHBOARD_HOST}:{self.dashboard_port}/#proposals)."
                         )
-                        final_text += footer
-                        if stream:
+                        if not stream:
+                            final_text += footer
+                        else:
                             _emit_sse_text(footer)
 
             if stream:
                 _ensure_sse_started()
                 if not first_chunk_sent:
-                    # Emit empty assistant role delta if model produced no visible text.
-                    if on_sse_chunk is not None:
-                        on_sse_chunk(
-                            {
-                                "id": completion_id,
-                                "object": "chat.completion.chunk",
-                                "created": created_ts,
-                                "model": response_model,
-                                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
-                            }
-                        )
-                if on_sse_chunk is not None:
-                    on_sse_chunk(
+                    _write_sse_item(
                         {
                             "id": completion_id,
                             "object": "chat.completion.chunk",
                             "created": created_ts,
                             "model": response_model,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
                         }
                     )
-                    on_sse_chunk("[DONE]")
+                _write_sse_item(
+                    {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": response_model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    }
+                )
+                _write_sse_item("[DONE]")
 
             _record_bridge_telemetry(
                 audit_ledger=audit_ledger,
@@ -2868,6 +3505,7 @@ class SandboxBridgeHandler:
                 images_processed_local=images_processed_local,
                 leak_guard_passed=True,
                 proposal_id=staged.proposal_id if staged is not None else None,
+                warnings=_collect_warnings(),
             )
 
             if stream:
@@ -2920,6 +3558,7 @@ class SandboxBridgeHandler:
                 images_processed_local=images_processed_local,
                 leak_guard_passed=(exc.error_code != "outbound_leak_blocked"),
                 error_code=exc.error_code,
+                warnings=_collect_warnings(),
             )
             if stream and sse_started and on_sse_chunk is not None:
                 try:
@@ -2941,7 +3580,7 @@ class SandboxBridgeHandler:
                     privacy_headers=privacy_headers,
                 )
             raise
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except _ClientDisconnectedError:
             _record_bridge_telemetry(
                 audit_ledger=audit_ledger,
                 shield_event_log=shield_event_log,
@@ -2959,6 +3598,7 @@ class SandboxBridgeHandler:
                 images_processed_local=images_processed_local,
                 leak_guard_passed=True,
                 error_code="client_disconnected",
+                warnings=_collect_warnings(),
             )
             return SandboxBridgeResult(
                 streamed=True,
