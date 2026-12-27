@@ -3527,7 +3527,13 @@ def _git_ref_exists(mirror_root: Path, ref: str) -> bool:
 
 
 def _git_dirty_mirror_paths(mirror_root: Path, base_ref: str | None) -> set[str]:
-    """Return mirror relative paths that differ from `base_ref` or are untracked."""
+    """Return mirror relative paths that differ from `base_ref` or are untracked.
+
+    Returns an empty set when `HEAD` is unborn (no baseline commit exists to diff
+    user edits against).
+    """
+    if _git_head_sha(mirror_root) is None:
+        return set()
     dirty: set[str] = set()
     if base_ref and _git_ref_exists(mirror_root, base_ref):
         diff_res = _run_git(
@@ -4244,6 +4250,8 @@ def sync_project_mirror(
     _validate_config_roots(config, require_source_exists=True)
     _ensure_dir_nofollow(config.state_dir, mode=0o700, label="state_dir")
     _ensure_mirror_git_repo(config.mirror_root)
+    existing_head_sha = _git_head_sha(config.mirror_root)
+    unborn_head = existing_head_sha is None
 
     warnings: list[str] = []
     store = ProjectPseudonymStore.load_or_create(
@@ -4332,7 +4340,7 @@ def sync_project_mirror(
     has_prior_state = bool(store.file_manifest or store.base_commit_sha or store.real_to_mask)
     policy_changed = has_prior_state and (store.policy_fingerprint != cur_policy_fp)
 
-    effective_force = bool(force_full or force_full_rebuild or store.needs_full_rebuild)
+    effective_force = bool(force_full or force_full_rebuild or store.needs_full_rebuild or unborn_head)
     purge_git_history = bool(store.needs_full_rebuild)
 
     if config.mode == "ephemeral":
@@ -4344,6 +4352,11 @@ def sync_project_mirror(
         effective_force = True
         purge_git_history = True
         warnings.append("Mirror masking/exclusion policy changed; rebuilding mirror and purging prior git history.")
+    elif unborn_head and has_prior_state:
+        purge_git_history = True
+        warnings.append(
+            "Mirror git repository had an unborn HEAD; forcing full re-verification and fresh base commit."
+        )
 
     if effective_force:
         store.real_relpath_to_mirror_relpath.clear()
@@ -4352,17 +4365,20 @@ def sync_project_mirror(
         store.mirror_stem_to_real_stem.clear()
         store.file_manifest.clear()
 
-    if purge_git_history:
-        _reset_mirror_git_history(config.mirror_root)
-        store.base_commit_sha = None
+    # Defer `_reset_mirror_git_history()` until step 6 (right before `git add -A` + `git commit`)
+    # so any mid-sync failure leaves the prior valid `HEAD` intact. When `HEAD` is unborn, there
+    # is no baseline commit to diff user edits against, so do not mark untracked files dirty.
+    if unborn_head:
+        dirty_mirror_paths: set[str] = set()
+    else:
+        dirty_mirror_paths = _git_dirty_mirror_paths(
+            config.mirror_root,
+            store.base_commit_sha or MIRROR_BRANCH_NAME,
+        )
 
-    dirty_mirror_paths = _git_dirty_mirror_paths(
-        config.mirror_root,
-        store.base_commit_sha or MIRROR_BRANCH_NAME,
-    )
-
-    # Ensure we are on `mirror-base` branch if the repo already has commits.
-    if _git_ref_exists(config.mirror_root, MIRROR_BRANCH_NAME):
+    # Ensure we are on `mirror-base` branch if the repo already has commits
+    # (skip when purging git history, which re-initializes `mirror-base` right before commit).
+    if not purge_git_history and not unborn_head and _git_ref_exists(config.mirror_root, MIRROR_BRANCH_NAME):
         cur_branch_res = _run_git(config.mirror_root, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
         if cur_branch_res.returncode == 0 and str(cur_branch_res.stdout).strip() != MIRROR_BRANCH_NAME:
             _run_git(config.mirror_root, ["checkout", MIRROR_BRANCH_NAME])
@@ -4685,9 +4701,24 @@ def sync_project_mirror(
         elif pruned and deleted_files == 0:
             deleted_files += 0  # Rebuild cleanup already accounted for.
 
-    # 6. Commit cleanly onto `mirror-base` if dirty (or create initial base commit).
+    # 6. Purge prior git history (if requested) right before committing so the unborn-HEAD
+    # window is minimized and any mid-sync failure leaves the prior valid HEAD intact.
+    git_dir = config.mirror_root / ".git"
+    has_stale_unborn_index = unborn_head and (
+        os.path.lexists(git_dir / "index") or os.path.lexists(git_dir / "index.lock")
+    )
+    if purge_git_history or has_stale_unborn_index:
+        _reset_mirror_git_history(config.mirror_root)
+        store.base_commit_sha = None
+
+    # Commit cleanly onto `mirror-base` if dirty (or create initial base commit when HEAD is unborn).
     committed = False
     has_head = _git_head_sha(config.mirror_root) is not None
+    if not has_head:
+        sym_res = _run_git(config.mirror_root, ["symbolic-ref", "--quiet", "HEAD"], check=False)
+        if sym_res.returncode != 0 or str(sym_res.stdout).strip() != f"refs/heads/{MIRROR_BRANCH_NAME}":
+            _run_git(config.mirror_root, ["symbolic-ref", "HEAD", f"refs/heads/{MIRROR_BRANCH_NAME}"])
+
     status_res = _run_git(config.mirror_root, ["status", "--porcelain"])
     is_dirty = bool(str(status_res.stdout).strip())
 
