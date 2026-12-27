@@ -378,7 +378,7 @@ This is a checklist in the Dashboard: **Agents & Guard** (stage 4), http://127.0
 |---|---|---|
 | `claude` | https://claude.ai/settings/data-privacy-controls | Turn off "Help improve Claude" |
 | `openai` | https://chatgpt.com/#settings/DataControls | Turn off "Improve the model for everyone" |
-| `google` | https://myactivity.google.com/product/gemini | Turn off "Gemini Apps Activity" |
+| `google` | https://myactivity.google.com/product/gemini | Turn off "Gemini Apps Activity" (or "Gemini History") |
 | `openrouter` | https://openrouter.ai/settings/privacy | Turn on "Zero Data Retention endpoints only", and turn off both logging options |
 | `cursor` | https://cursor.com/dashboard?tab=settings | Turn on "Privacy Mode" |
 | `grok` | https://grok.com (Profile, Settings, Data Controls) | Turn off "Improve the model", personalization, and link sharing |

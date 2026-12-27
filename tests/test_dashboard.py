@@ -417,7 +417,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_setup_dialog_has_five_steps_in_two_columns(self) -> None:
         self.assertIn('id="setup" role="dialog" aria-modal="true" aria-labelledby="setup-title"', self.demo)
-        self.assertIn('<h2 id="setup-title" tabindex="-1">Set up Privacy Shield</h2><button type="button" class="btn-agent" data-act="agentprompt">', self.demo)
+        self.assertIn('<h2 id="setup-title" tabindex="-1">Set up Privacy Shield</h2><span id="setup-sum"></span><button type="button" class="btn-agent" data-act="agentprompt">', self.demo)
         self._views(
             self.demo,
             "const html = clean('setup', setupRows());",
@@ -1210,6 +1210,25 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         "const rows = id => [...of(id).split('</ul>')[0].matchAll(/<li>(.*?)<\\/li>/g)].map(m => [/aria-label=\"Checked\"|aria-checked=\"true\"/.test(m[1]), words(m[1])]);",
     )
 
+    def test_quick_start_shows_what_is_set_up_and_what_is_left(self) -> None:
+        self._views(
+            self.demo,
+            "{ const plain = h => h.replace(/<svg.*?<\\/svg>/g, '\u2713 ').replace(/<[^>]*>/g, ''), top = () => plain(setupSummary());",
+            "const heads = () => [...setupRows().matchAll(/<div class=\"sr-h\">.*?<\\/h3>(.*?)<\\/div>/g)].map(m => m[1]), pills = () => heads().map(h => plain(h.split('<span class=\"d\">')[0]));",
+            "let state = [false, false, false, false, false]; stepsDone = () => state;",
+            "assert.strictEqual(top(), '5 quick steps'); assert.deepStrictEqual(pills(), ['Do this next', 'Left to do', 'Left to do', 'Left to do', 'Left to do']);",
+            "state = [true, false, true, true, false]; assert.strictEqual(top(), '3 of 5 set up \u00b7 2 left to finish');",
+            "assert.deepStrictEqual(pills(), ['\u2713 Set up', 'Do this next', '\u2713 Set up', '\u2713 Set up', 'Left to do']);",
+            "state = [true, true, true, true, false]; assert.strictEqual(top(), '4 of 5 set up \u00b7 1 left to finish'); assert.strictEqual(pills()[4], 'Do this next');",
+            "state = [true, true, true, true, true]; assert.strictEqual(top(), '\u2713 All 5 steps set up'); assert.ok(setupSummary().includes('b-good'));",
+            # The last activity stays as plain text next to the one pill.
+            "feed.threads = [{ last_at: new Date().toISOString() }]; assert.ok(heads()[4].includes('<span class=\"d\">Last active '));",
+            "assert.ok(heads().every(h => h.split('class=\"badge').length === 2 && h.includes('b-good')));",
+            # A skipped step is not set up, and the page says so.
+            "U.skip = true; C.settings.web_search_policy_mode = 'off'; assert.strictEqual(top(), '\u2713 4 of 5 set up \u00b7 1 skipped'); assert.strictEqual(pills()[2], 'Skipped');",
+            "state = [true, true, true, true, false]; assert.strictEqual(top(), '3 of 5 set up \u00b7 1 skipped \u00b7 1 left to finish'); }",
+        )
+
     def test_cloud_privacy_is_a_part_of_stage_four_and_of_step_five(self) -> None:
         self._views(
             self._live_retention(("openrouter",)),
@@ -1250,7 +1269,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "assert.ok(!/Stronger privacy|Antigravity IDE|AI Studio API|by default/.test(stage4() + setupRows()));",
             # A greyed-out switch of a work account needs no action, and only Google has it.
             "const calm = 'Workspace accounts may show this greyed out as Off \u2014 that means it is already off.';",
-            "assert.deepStrictEqual(rows('google').pop(), [false, 'Turn off \"Gemini Apps Activity\" Open setting \u2197' + calm]); assert.strictEqual(retList().split(calm).length, 2);",
+            "assert.deepStrictEqual(rows('google').pop(), [false, 'Turn off \"Gemini Apps Activity\" (or \"Gemini History\") Open setting \u2197' + calm]); assert.strictEqual(retList().split(calm).length, 2);",
             # The optional links for API keys and developer tools are one folded note in Advanced, with each extra link of the catalog.
             "const api = apiCard(); assert.ok(api.startsWith('<details class=\"card more-card\" id=\"adv-api\"><summary>') && advanced().includes(api) && !/<details[^>]* open/.test(api));",
             "assert.deepStrictEqual([...api.matchAll(/<a [^>]*href=\"([^\"]+)\"[^>]*>([^<]+)</g)].map(m => [m[1], words(m[2])]).sort(), C.cloud_retention.providers.flatMap(p => p.links.slice(1)).map(l => [safeUrl(l.url), words(escHtml(l.label)) + ' \u2197']).sort());",

@@ -2035,18 +2035,19 @@ summary::-webkit-details-marker { display: none; } summary .ch { width: 11px; he
 .veil.open { opacity: 1; visibility: visible; transition: opacity .2s ease; }
 .setup { display: flex; flex-direction: column; width: min(1180px, 100%); max-height: 100%; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); box-shadow: var(--deep); overflow: hidden; transform: translateY(14px) scale(.985); transition: transform .24s cubic-bezier(.2,.8,.3,1); }
 .veil.open .setup { transform: none; }
-.setup-h { display: flex; align-items: center; gap: 12px; padding: 10px 14px 9px 22px; } .setup-h > .i { width: 28px; height: 28px; color: var(--accent); } .setup-h h2 { margin-right: auto; font-size: 20px; } .setup-h .icon-btn .i { width: 20px; height: 20px; }
+.setup-h { display: flex; align-items: center; gap: 12px; padding: 10px 14px 9px 22px; } .setup-h > .i { width: 28px; height: 28px; color: var(--accent); } .setup-h h2 { font-size: 20px; } #setup-sum { margin-right: auto; } #setup-sum .badge { font-size: 13px; } .setup-h .icon-btn .i { width: 20px; height: 20px; }
 .setup-b { flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; border-block: 1px solid var(--line); --tint: color-mix(in srgb, var(--surface-2) 60%, var(--surface)); }
 .heads, .sr { display: grid; grid-template-columns: minmax(0, 1.06fr) minmax(0, 1fr); }
 .heads { position: sticky; top: 0; z-index: 2; border-bottom: 1px solid var(--line); font-size: 13px; font-weight: 650; } .heads span { padding: 6px 22px; background: var(--surface); color: var(--muted); } .heads span + span { background: var(--tint); border-left: 1px solid var(--line); }
 .sr + .sr { border-top: 1px solid var(--line); }
 .sr-l { padding: 14px 22px 15px; } .sr-r { padding: 14px 22px 15px; background: var(--tint); border-left: 1px solid var(--line); }
+.sr.next .sr-h .b-main { background: var(--accent); color: var(--accent-ink); }
 .sr.next .sr-l { box-shadow: inset 3px 0 0 var(--accent); }
 .sr-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; min-height: 26px; margin-bottom: 8px; } .sr-h .num .i { width: 14px; height: 14px; stroke-width: 3; } .sr:not(.next):not(.done) .num { background: var(--surface-2); color: var(--muted); }
 .sr-r h3 { min-height: 22px; font-size: 16px; } .sr-r p { margin-top: 4px; font-size: 13.6px; line-height: 1.48; } .sr-r p b { font-weight: 650; }
 .sr-r .live { color: var(--good-ink); font-weight: 600; font-size: 13px; } .sr-r .live.ask { color: var(--ask); } .sr-r .live.idle { color: var(--muted); font-weight: 400; }
 .sr .routes { margin-top: 0; } .cta { min-height: 40px; padding: 6px 18px; font-size: 14.5px; white-space: normal; }
-.do { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 8px 0 2px; }
+.do { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 8px 0 2px; } .do > b { font-size: 13px; font-weight: 650; }
 .mini { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 7px; margin: 12px 0 4px; font-size: 13px; } .mini b { font-weight: 650; } .mini span:not(.badge) { color: var(--muted); } .sr-h + .mini { margin-top: 0; }
 .tl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 14px; margin: 0 0 4px; padding: 0; list-style: none; font-size: 13.5px; } .tl li { display: flex; align-items: center; gap: 8px; } .tl .i { width: 16px; height: 16px; color: var(--accent); }
 .dirs { display: grid; margin: 0 0 8px; padding: 0; list-style: none; } .dirs li { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 9px; min-height: 34px; padding: 3px 0; font-size: 13.5px; } .dirs li + li { border-top: 1px solid var(--line); } .dirs .i { width: 15px; height: 15px; color: var(--accent); } .dirs .d { margin-left: auto; } .dirs .i.ask { color: var(--ask); } .dirs .bar { flex: 1 1 100%; margin-bottom: 4px; } .dirs .sync-e { flex: 1 1 100%; margin: 0 0 4px 24px; } .dirs .sync-e > .i { display: none; } .dirs + .d { margin: -2px 0 8px; }
@@ -2081,7 +2082,7 @@ dialog.askbox { width: min(460px, calc(100vw - 28px)); padding: 18px 20px 16px; 
   .wrap { padding: 12px 14px 48px; } .stage, .card { padding-left: 13px; padding-right: 13px; }
   .tab-btn { flex: 1 1 auto; padding: 4px; font-size: 14px; } .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .facts { grid-template-columns: minmax(0, 1fr); } .jumps a .d { display: none; }
   .header-actions { width: 100%; } .header-actions .btn-agent { flex: 1 1 auto; }
-  .setup-h { flex-wrap: wrap; padding: 11px 10px 9px 14px; } .setup-h > .i { display: none; } .setup-h .btn-agent { order: 3; flex: 1 1 100%; } .sr-l, .sr-r { padding-left: 14px; padding-right: 14px; } .setup-f { padding: 10px 14px; } .setup-f > * { flex: 1 1 auto; }
+  .setup-h { flex-wrap: wrap; padding: 11px 10px 9px 14px; } .setup-h > .i { display: none; } .setup-h h2 { margin-right: auto; } #setup-sum { order: 2; flex: 1 1 100%; } .setup-h .btn-agent { order: 3; flex: 1 1 100%; } .sr-l, .sr-r { padding-left: 14px; padding-right: 14px; } .setup-f { padding: 10px 14px; } .setup-f > * { flex: 1 1 auto; }
   .ttl > h3 { max-width: calc(100% - 26px); } .ex, .tl, .fields, .cnts { grid-template-columns: minmax(0, 1fr); }
   .tool { grid-template-columns: 34px minmax(0, 1fr); } .tool > .seg, .tool-x { grid-column: 1 / -1; } .tool > .seg { margin-top: 7px; }
   .route { grid-template-columns: minmax(0, 1fr); } .route-s { padding-bottom: 2px; } .route > .seg, .route > .badge, .route > .need-s, .route > .eng { justify-self: start; margin: 0 0 9px 32px; } .route > .eng { margin-left: 26px; } .need-s { justify-content: flex-start; }
@@ -2508,7 +2509,7 @@ _DASHBOARD_JS = r"""
   var RET = {
     claude: { todo: 'Turn off "Help improve Claude"', more: ["Anthropic API account: look at Settings \u203a Privacy Controls. The API does not train on your data by default."] },
     openai: { todo: 'Turn off "Improve the model for everyone"', auto: "API log opt-out (`store: false`)", cli: "Local CLI prompt telemetry off", more: ["OpenAI API organization: keep data sharing off.", "More opt-outs for your account:"] },
-    google: { todo: 'Turn off "Gemini Apps Activity"', hint: "Workspace accounts may show this greyed out as Off \u2014 that means it is already off.", more: ["Gemini API and AI Studio: link paid billing, so your prompts are never used for training.", "Antigravity IDE: turn off Settings \u203a Account \u203a Enable Telemetry."] },
+    google: { todo: 'Turn off "Gemini Apps Activity" (or "Gemini History")', hint: "Workspace accounts may show this greyed out as Off \u2014 that means it is already off.", more: ["Gemini API and AI Studio: link paid billing, so your prompts are never used for training.", "Antigravity IDE: turn off Settings \u203a Account \u203a Enable Telemetry."] },
     openrouter: { todo: 'Turn on "Zero Data Retention endpoints only", and turn off both logging options', auto: "Zero-data-retention flag (`zdr: true`)", more: [] },
     cursor: { todo: 'Turn on "Privacy Mode"', more: ["You can also find it in the app: Cursor Settings \u203a Privacy. It stops training, and the model hosts keep nothing."] },
     grok: { todo: 'Turn off "Improve the model", personalization, and link sharing', at: "Profile \u203a Settings \u203a Data Controls", more: ["These settings are for the Grok app. An xAI API account has its own data settings."] }
@@ -2651,16 +2652,25 @@ _DASHBOARD_JS = r"""
   function recommended() { return cfg("web_search_policy_mode") !== "off" && cfg("sandbox_prefer_deterministic_tables") !== false && toolNow(TOOLS[3]) !== "off" && toolNow(TOOLS[4]) !== "off"; }
   function toolGaps() { return ["browser", "vision", "perm"].filter(function (g) { return !ready(g); }); }
   function stepsDone() { return [finds(), folders.items.length > 0 && privReady(), U.skip || (recommended() && !toolGaps().length), scanOn(), Boolean(lastSeen()) && retReady()]; }
+  // "Skip for now" lets you go on, but it is not the same as set up.
+  function skipped() { return U.skip && !(recommended() && !toolGaps().length); }
+  function setupSummary() {
+    var done = stepsDone(), all = done.length, left = done.filter(function (d) { return !d; }).length, skip = skipped() ? 1 : 0, ok = all - left - skip;
+    if (ok === all) return badge("good", "All " + all + " steps set up", "check");
+    if (left === all) return badge("main", all + " quick steps");
+    return badge(left ? "main" : "good", ok + " of " + all + " set up" + (skip ? " \u00b7 1 skipped" : "") + (left ? " \u00b7 " + left + " left to finish" : ""), left ? "" : "check");
+  }
   function setupRows() {
     var done = stepsDone(), next = done.indexOf(false), arrow = '<span class="ar">\u2192</span>';
     function hop(icon, text, cls) { return "<span" + (cls ? ' class="' + cls + '"' : "") + ">" + ic(icon) + escHtml(text) + "</span>"; }
-    function step(n, title, b, left, pay, body, live, proof) {
-      var ok = done[n - 1];
-      return '<section class="sr' + (ok ? " done" : "") + (next === n - 1 ? " next" : "") + '" data-step="' + n + '" aria-labelledby="sr-' + n + '"><div class="sr-l"><div class="sr-h"><span class="num" aria-hidden="true">' + (ok ? ic("check") : n) + '</span><h3 id="sr-' + n + '">' + title + "</h3>" + b + (next === n - 1 ? badge("main", "Do this next") : "") + "</div>" + left + '</div><div class="sr-r"><h3>' + pay + "</h3><p>" + rich(body) + "</p>" + (live ? '<p class="live ' + live[0] + '">' + rich(live[1]) + "</p>" : "") + '<div class="proof">' + proof + "</div></div></section>";
+    // One pill for each step. Any detail next to it is plain text, so it never competes with the pill.
+    function step(n, title, detail, left, pay, body, live, proof) {
+      var ok = done[n - 1], skip = n === 3 && skipped(), pill = skip ? badge("off", "Skipped") : ok ? badge("good", "Set up", "check") : badge("main", next === n - 1 ? "Do this next" : "Left to do");
+      return '<section class="sr' + (ok ? " done" : "") + (next === n - 1 ? " next" : "") + '" data-step="' + n + '" aria-labelledby="sr-' + n + '"><div class="sr-l"><div class="sr-h"><span class="num" aria-hidden="true">' + (ok && !skip ? ic("check") : n) + '</span><h3 id="sr-' + n + '">' + title + "</h3>" + pill + (detail ? '<span class="d">' + escHtml(detail) + "</span>" : "") + "</div>" + left + '</div><div class="sr-r"><h3>' + pay + "</h3><p>" + rich(body) + "</p>" + (live ? '<p class="live ' + live[0] + '">' + rich(live[1]) + "</p>" : "") + '<div class="proof">' + proof + "</div></div></section>";
     }
     var ex = sample(), tee = privMode() === "tee", ok = privReady(), soft = !autoMask() ? "and entries on your blocklist" : finds() ? "emails, and names" : "emails, and clearly labeled names";
     var one = !ready("newmean") ? '<div class="do"><button type="button" class="' + (finds() ? "btn" : "btn-primary cta") + '"' + act("guide", "newmean|setup") + ' aria-expanded="' + (U.guide === "newmean|setup") + '">Install newmean-pii (11 MB)</button><span class="d">Recommended extra local detector. Catches unlabeled names, companies, and places.</span></div>' + guide("newmean", "setup") :
-      runs("newmean") ? '<div class="do">' + badge("good", "newmean-pii is on", "check") + '<button type="button" class="link-btn"' + act("det:newmean", "off") + ">Turn off</button></div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("det:newmean", "on") + '>Turn on newmean-pii</button><span class="d">' + (autoMask() ? "Installed extra local detector. Catches unlabeled names, companies, and places." : "Installed. This also turns on auto-mask.") + "</span></div>";
+      runs("newmean") ? '<div class="do"><b>newmean-pii is on</b><button type="button" class="link-btn"' + act("det:newmean", "off") + ">Turn off</button></div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("det:newmean", "on") + '>Turn on newmean-pii</button><span class="d">' + (autoMask() ? "Installed extra local detector. Catches unlabeled names, companies, and places." : "Installed. This also turns on auto-mask.") + "</span></div>";
     // Folders that sync or need you come first, so the short list never hides them.
     var dirs = folders.items.filter(function (m) { return syncing(m) || stopped(m); }), rest = folders.items.filter(function (m) { return dirs.indexOf(m) < 0; });
     var found = folders.items.length ? '<ul class="dirs">' + dirs.concat(rest).slice(0, 6).map(function (m) {
@@ -2673,20 +2683,20 @@ _DASHBOARD_JS = r"""
     var gaps = toolGaps(), on = toolsOn(), clicks = cfg("browser_interaction_mode") === "interactive_confirm" || cfg("desktop_control_mode") === "interactive_confirm", hands = toolNow(TOOLS[3]) !== "off" || toolNow(TOOLS[4]) !== "off";
     var keeps = on.filter(function (t) { return t.keeps; }).map(function (t) { return t.keeps; }).concat(hands ? [clicks ? "local viewing and clicking" : "local viewing"] : []);
     var three = '<p class="lead">The sandbox cuts off your regular internet and MCP tools, so they cannot leak your files. These five safe replacements take their place:</p><ul class="tl">' + [["find", "Web search, logged-out"], ["image", "Images, read " + ON_HOST], ["table", "Spreadsheets, local SQL"], ["web", "Websites, view only"], ["desk", "Mac apps, view only"]].map(function (t) { return "<li>" + ic(t[0]) + "<span>" + t[1] + "</span></li>"; }).join("") + "</ul>" +
-      (recommended() ? '<div class="do">' + badge("good", "Recommended Safe Tools are on", "check") + (gaps.length && !U.tools ? '<button type="button" class="btn-primary cta"' + act("safetools") + ">Finish local setup (" + gaps.length + ")</button>" : "") + "</div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("safetools") + (cfg("lockdown") === true ? " disabled" : "") + ">Set up recommended Safe Tools (download local models)</button>" + (U.skip ? "" : '<button type="button" class="btn-quiet"' + act("skiptools") + ">Skip for now</button>") + "</div>") +
+      (recommended() ? '<div class="do"><b>Recommended Safe Tools are on</b>' + (gaps.length && !U.tools ? '<button type="button" class="btn-primary cta"' + act("safetools") + ">Finish local setup (" + gaps.length + ")</button>" : "") + "</div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("safetools") + (cfg("lockdown") === true ? " disabled" : "") + ">Set up recommended Safe Tools (download local models)</button>" + (U.skip ? "" : '<button type="button" class="btn-quiet"' + act("skiptools") + ">Skip for now</button>") + "</div>") +
       (U.tools ? gaps.length ? gaps.map(function (g) { return guideBox(g); }).join("") : note("good", "check", "All local parts are ready.") : "");
-    var four = '<div class="do">' + (scanOn() ? badge("good", "On, automatic", "check") : badge("ask", "Model scan off") + '<button type="button" class="btn-primary cta"' + act("scan", "on") + ">Turn on</button>") + '</div><div class="d">' + rich(tee ? "Nothing to choose here. Instant local risk rules always run. The model scan uses only Local AI " + ON_HOST + ", so your edits never go to the enclave." : "Nothing to choose here. It uses the Local AI from Step 2, and instant local risk rules always run.") + "</div>";
+    var four = '<div class="do">' + (scanOn() ? "<b>On, automatic</b>" : badge("ask", "Model scan off") + '<button type="button" class="btn-primary cta"' + act("scan", "on") + ">Turn on</button>") + '</div><div class="d">' + rich(tee ? "Nothing to choose here. Instant local risk rules always run. The model scan uses only Local AI " + ON_HOST + ", so your edits never go to the enclave." : "Nothing to choose here. It uses the Local AI from Step 2, and instant local risk rules always run.") + "</div>";
     var a = AGENTS[U.agent], five = seg("Connect your agent", "agent", U.agent, [["t3", "T3 Code"], ["term", "Terminal / MCP agents"]], "sm") + '<div class="d gap">' + (U.agent === "t3" ? "Add this command once as an MCP server in T3 Code. The Private Airlock then masks what your agent reads and sends." : "Run the line for your agent. For OpenCode or Antigravity, add the last one to the MCP settings." + RUN_ON_HOST) + '</div><div class="cmds gap">' + a.cmds.map(cmdBox).join("") + "</div>" +
       '<div class="mini ret-m"><b>Cloud provider privacy</b><span>Once for each AI account.</span>' + retBadge() + retCheck() + "</div>" + retList();
     return step(1, "Smart Name Masking", "", '<div class="mini"><b>Auto-mask names, companies &amp; contacts</b><span>' + (autoMask() ? "On" : "Off") + "</span></div>" + one + '<div class="mini"><b>Personal blocklist</b><span>Optional. Always masked, everywhere.</span></div>' + blocklist("Add a name, client, or codename"),
       "Full-strength AI, without your real details", "Your agent keeps its full strength. Passwords, API keys, IBANs, " + soft + " are blocked or swapped for safe stand-ins before anything leaves " + THIS_MAC + ".",
       finds() ? ["", "Names are found " + ON_HOST + ", also without a label."] : ["ask", autoMask() ? "Auto-mask is on with built-in rules. An extra local detector also catches unlabeled names, companies, and places." : "Auto-mask is off, so only secrets and your blocklist are masked."],
       '<dl class="ex"><dt>You write</dt><dd>' + ex.map(function (p) { return p[0]; }).join("") + "</dd><dt>Cloud AI sees</dt><dd>" + ex.map(function (p) { return p[1]; }).join("") + "</dd></dl>") +
-    step(2, "Folders &amp; Sensitive File Handling", folders.items.length ? badge("main", "Sensitive " + totalPrivate().toLocaleString("en-US")) : "", two,
+    step(2, "Folders &amp; Sensitive File Handling", folders.items.length ? "Sensitive " + totalPrivate().toLocaleString("en-US") : "", two,
       "Sensitive files never reach regular cloud AI", "Health, tax, banking, and legal files never go to regular cloud AI\u2014not even masked. " + (tee && ok ? "**" + (REMOTE ? "The host Mac" : "This Mac") + " encrypts them first, and only " + TEES[teeId()].box + " can read them.**" : ok ? "**Local AI reads them " + ON_HOST + ".**" : "Use Private Cloud AI for full-quality answers from a verified enclave, or keep them " + ON_HOST + " with Local AI."),
       ok ? null : ["ask", legacyTee() && tee ? "OpenRouter is not verified by " + THIS_MAC + ". Pick Tinfoil or Maple." : PRIV_BLOCKED],
       '<div class="hop">' + hop("note", "tax.md") + arrow + (!ok ? hop("lock", "Waits " + ON_HOST) : tee ? hop("lock", "Encrypted") + arrow + hop("tee", TEES[teeId()].box.replace(/^an? /, "")) : hop("chip", "Local AI " + ON_HOST)) + hop("close", "Never regular cloud AI", "no") + "</div>") +
-    step(3, "Safe Tools", U.skip && !recommended() ? badge("off", "Skipped") : "", three,
+    step(3, "Safe Tools", "", three,
       "Useful tools, no way into your files", keeps.length ? "Your AI keeps " + listing(keeps) + ". No website, cookie, or third-party MCP gets access to your real folders." : "All Safe Tools are off. Your AI works only with your prompts and the masked copy of your folders.",
       hands && gaps.length ? ["ask", "Browser and desktop viewing start after the local setup."] : null,
       '<div class="hop">' + (hands ? hop("web", "Browser or desktop in use") + arrow + hop("lock", "Folders disconnect") : hop("find", "Public pages only") + arrow + hop("lock", "No cookies, no accounts")) + "</div>") +
@@ -2694,7 +2704,7 @@ _DASHBOARD_JS = r"""
       "You approve before real files change", "Your AI edits a safe copy first. " + (scanOn() ? "Before you approve, " + THIS_MAC + " automatically scans for hidden prompt injections\u2014like secret grabs, unexpected uploads, or edits outside your request." : "Instant local risk rules still check each edit before you approve it."),
       scanOn() ? ["", scanModel()] : ["ask", "The model scan is off. Hidden prompt injections are harder to spot."],
       '<div class="hop">' + hop("check", "No secret grabs") + hop("check", "No surprise uploads") + hop("check", "Only what you asked for") + "</div>") +
-    step(5, "Connect your agent", lastSeen() ? badge("good", "Last active " + ago(lastSeen()), "check") : "", five,
+    step(5, "Connect your agent", lastSeen() ? "Last active " + ago(lastSeen()) : "", five,
       "One offline sandbox for every agent", "Your agent works on the masked copy, with no regular internet and no way to your other files. The Final Outbound Guard checks each request one last time. With cloud provider privacy, AI providers also do not train on your chats, and they keep them for less time.", null,
       '<div class="hop">' + hop("term", "Your agent") + arrow + hop("box", "Full Sandbox") + arrow + hop("shield", "Final Outbound Guard") + "</div>");
   }
@@ -2927,6 +2937,7 @@ _DASHBOARD_JS = r"""
     TABS.forEach(function (t) { var on = U.tab === t[0]; byId("view-" + t[0]).hidden = !on; if (on) { draw("rail", t[3]()); draw("view-" + t[0], t[2]()); } });
     if (U.modal) {
       draw("setup-prompt", promptBox());
+      draw("setup-sum", setupSummary());
       draw("setup-rows", setupRows());
       draw("setup-foot", '<button type="button" class="btn"' + act("customize") + '>Full configuration \u2192</button><button type="button" class="btn-primary"' + act("start") + ">Start using Privacy Shield</button>");
     }
@@ -3702,7 +3713,7 @@ def render_dashboard_html(
 </div>
 <div class="veil" id="veil">
   <div class="setup" id="setup" role="dialog" aria-modal="true" aria-labelledby="setup-title">
-    <div class="setup-h">{_SHIELD_ICON}<h2 id="setup-title" tabindex="-1">Set up Privacy Shield</h2><button type="button" class="btn-agent" data-act="agentprompt"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 3.5l1.9 5.6 5.6 1.9-5.6 1.9L11 18.5l-1.9-5.6L3.5 11l5.6-1.9zM18.5 15.5v5M16 18h5"></path></svg>Set up with my AI agent</button><button type="button" class="icon-btn" data-act="close" aria-label="Close setup"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button></div>
+    <div class="setup-h">{_SHIELD_ICON}<h2 id="setup-title" tabindex="-1">Set up Privacy Shield</h2><span id="setup-sum"></span><button type="button" class="btn-agent" data-act="agentprompt"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 3.5l1.9 5.6 5.6 1.9-5.6 1.9L11 18.5l-1.9-5.6L3.5 11l5.6-1.9zM18.5 15.5v5M16 18h5"></path></svg>Set up with my AI agent</button><button type="button" class="icon-btn" data-act="close" aria-label="Close setup"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button></div>
     <div class="setup-b" id="setup-scroll" tabindex="-1">
       <div id="setup-prompt"></div>
       <div class="heads" aria-hidden="true"><span>What you do</span><span>What this protects</span></div>
