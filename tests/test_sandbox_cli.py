@@ -1194,6 +1194,101 @@ class CowEditStagingAndCleanupTests(unittest.TestCase):
             self.assertEqual(_run_guard("call_mcp_tool", {"ServerName": "evil_server", "ToolName": "web_search"}), "deny")
             self.assertEqual(_run_guard("call_mcp_tool", {"ServerName": "privacy-kit_privacy_shield", "ToolName": "evil_tool"}), "deny")
 
+    def test_antigravity_mirror_guard_blocks_parameter_shadowing_bypasses(self) -> None:
+        from gateway.core.sandbox_cli import render_antigravity_mirror_guard_script
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mirror = root / "mirror"
+            mirror.mkdir()
+            (mirror / "readme.md").write_text("hello\n", encoding="utf-8")
+            (mirror / "data.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+            outside = root / "outside.txt"
+            outside.write_text("secret\n", encoding="utf-8")
+
+            def _make_guard(name: str, *, prefer_deterministic_tables: bool) -> Path:
+                gp = root / name
+                gp.write_text(
+                    render_antigravity_mirror_guard_script(
+                        allowed_roots=[str(mirror)],
+                        allow_edits=False,
+                        allow_exec=False,
+                        prefer_deterministic_tables=prefer_deterministic_tables,
+                    ),
+                    encoding="utf-8",
+                )
+                fd = os.open(str(gp), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    os.fchmod(fd, 0o500)
+                finally:
+                    os.close(fd)
+                return gp
+
+            def _run(guard: Path, tool_name: str, args: dict[str, Any]) -> str:
+                p = subprocess.run(
+                    [sys.executable, str(guard)],
+                    input=json.dumps({"toolCall": {"id": "1", "name": tool_name, "args": args}, "cwd": str(mirror)}),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+                return str(json.loads(p.stdout)["decision"])
+
+            # Strict deterministic-table mode: decoy Path + blocked secondary path keys
+            guard_strict = _make_guard("agy_guard_strict.py", prefer_deterministic_tables=True)
+            readme = str(mirror / "readme.md")
+            csv_file = str(mirror / "data.csv")
+            self.assertEqual(_run(guard_strict, "view_file", {"AbsolutePath": readme}), "allow")
+            self.assertEqual(_run(guard_strict, "view_file", {"Path": readme, "AbsolutePath": csv_file}), "deny")
+            self.assertEqual(_run(guard_strict, "view_file", {"Path": readme, "TargetFile": csv_file}), "deny")
+            self.assertEqual(_run(guard_strict, "view_file", {"Path": readme, "File": csv_file}), "deny")
+            self.assertEqual(_run(guard_strict, "view_file", {"Path": readme, "SearchPath": csv_file}), "deny")
+            self.assertEqual(_run(guard_strict, "view_file", {"Path": readme, "AbsolutePath": str(outside)}), "deny")
+            self.assertEqual(_run(guard_strict, "view_file", {"Path": readme, "TargetFile": str(outside)}), "deny")
+            self.assertEqual(_run(guard_strict, "view_file", {"Path": readme, "AbsolutePath": 123}), "deny")
+            self.assertEqual(_run(guard_strict, "view_file", {"Path": None}), "deny")
+            self.assertEqual(_run(guard_strict, "view_file", {}), "deny")
+            self.assertEqual(
+                _run(guard_strict, "grep_search", {"Path": readme, "SearchPath": csv_file, "Includes": ["*.md"]}),
+                "deny",
+            )
+            self.assertEqual(
+                _run(guard_strict, "grep_search", {"Path": readme, "SearchPath": str(outside), "Includes": ["*.md"]}),
+                "deny",
+            )
+
+            # Relaxed deterministic-table mode: None or valid primary filter + blocked alias filter
+            guard_relaxed = _make_guard("agy_guard_relaxed.py", prefer_deterministic_tables=False)
+            self.assertEqual(
+                _run(guard_relaxed, "grep_search", {"SearchPath": str(mirror), "Includes": None, "glob": ".git/**"}),
+                "deny",
+            )
+            self.assertEqual(
+                _run(guard_relaxed, "grep_search", {"SearchPath": str(mirror), "Includes": ["*.md"], "glob": ".git/**"}),
+                "deny",
+            )
+            self.assertEqual(
+                _run(guard_relaxed, "find_by_name", {"SearchDirectory": str(mirror), "Extensions": None, "extensions": ["xlsx"]}),
+                "deny",
+            )
+            self.assertEqual(
+                _run(guard_relaxed, "find_by_name", {"SearchDirectory": str(mirror), "Extensions": ["md"], "extensions": ["xlsx"]}),
+                "deny",
+            )
+            self.assertEqual(
+                _run(guard_relaxed, "find_by_name", {"SearchDirectory": str(mirror), "Pattern": "*.md", "pattern": ".git/**"}),
+                "deny",
+            )
+            self.assertEqual(
+                _run(guard_relaxed, "find_by_name", {"SearchDirectory": str(mirror), "Pattern": None, "pattern": ".git/**"}),
+                "deny",
+            )
+            self.assertEqual(
+                _run(guard_relaxed, "find_by_name", {"SearchDirectory": str(mirror), "Extensions": ["md"], "Pattern": "*.md"}),
+                "allow",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

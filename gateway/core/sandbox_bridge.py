@@ -1866,7 +1866,9 @@ def _prepare_antigravity_turn(
         dest_agy_cli_dir=agy_cli_dir,
     )
 
-    trusted_workspaces = [agy_workspace_real, *resolved_mirrors]
+    # Trust ONLY the isolated `agy_workspace_real` — never mirrored repos passed via `--add-dir`,
+    # so untrusted `.agents/` plugins/hooks inside mirrored repositories cannot be auto-trusted.
+    trusted_workspaces = [agy_workspace_real]
     atomic_write_nofollow(
         agy_cli_dir / "settings.json",
         (json.dumps({"trustedWorkspaces": trusted_workspaces}, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
@@ -2661,12 +2663,8 @@ def _run_streaming_cli_subprocess(
                             )
                         events = sel.select(timeout=min(0.25, remaining))
                         if not events:
-                            if proc.poll() is not None:
-                                tail = os.read(stdout_fd, 65536)
-                                if tail:
-                                    buf.extend(tail)
-                                else:
-                                    break
+                            if proc.poll() is not None and not sel.select(timeout=0):
+                                break
                             continue
                         chunk = os.read(stdout_fd, 65536)
                         if not chunk:

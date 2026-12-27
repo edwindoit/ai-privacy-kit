@@ -1055,7 +1055,8 @@ class SandboxBridgeCliRunnersAndCoWTests(unittest.TestCase):
             self.assertTrue(agy_seen["token_copied"])
             self.assertEqual(agy_seen["token_mode"], 0o600)
             self.assertFalse(agy_seen["global_mcp_leaked"])
-            self.assertIn(agy_seen["cwd"], agy_seen["home_settings"]["trustedWorkspaces"])
+            self.assertEqual(agy_seen["home_settings"]["trustedWorkspaces"], [agy_seen["cwd"]])
+            self.assertEqual(agy_seen["settings"]["trustedWorkspaces"], [agy_seen["cwd"]])
             self.assertEqual(agy_seen["settings"]["agentMode"], "plan")
             self.assertEqual(agy_seen["settings"]["toolPermission"], "proceed-in-sandbox")
             self.assertTrue(agy_seen["settings"]["enableTerminalSandbox"])
@@ -1707,6 +1708,85 @@ class SandboxBridgeRound1RegressionTests(unittest.TestCase):
                 )
             m_rdk.assert_called_once()
             self.assertEqual(m_rdk.call_args.kwargs.get("key_file_dir"), ks_dir)
+
+    def test_exited_child_with_grandchild_holding_stdout_does_not_hang(self) -> None:
+        import signal
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            pid_file = root / "grandchild.pid"
+            child_script = root / "spawn_grandchild.py"
+            child_script.write_text(
+                textwrap.dedent(
+                    """\
+                    import json, os, subprocess, sys
+
+                    pid_file = sys.argv[1]
+                    cwd = os.getcwd()
+                    # Spawn a grandchild that inherits stdout and keeps it open for 20s,
+                    # while closing stdin/stderr so only stdout stays held open.
+                    gc = subprocess.Popen(
+                        [sys.executable, "-c", "import time; time.sleep(20)"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=None,
+                        stderr=subprocess.DEVNULL,
+                        close_fds=False,
+                    )
+                    with open(pid_file, "w", encoding="utf-8") as fh:
+                        fh.write(str(gc.pid))
+                    sys.stdout.write(json.dumps({
+                        "type": "system",
+                        "subtype": "init",
+                        "cwd": cwd,
+                        "original_cwd": cwd,
+                        "sandbox_enabled": True,
+                        "permissionMode": "dontAsk",
+                        "tools": ["Read", "Grep", "Glob"],
+                        "mcp_servers": [{"name": "privacy_shield", "status": "connected"}],
+                    }) + "\\n")
+                    sys.stdout.write(json.dumps({
+                        "type": "content_block_delta",
+                        "delta": {"type": "text_delta", "text": "Grandchild stdout open ok."},
+                    }) + "\\n")
+                    sys.stdout.flush()
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            def _grandchild_popen(_argv: list[str], **kw: Any) -> subprocess.Popen[bytes]:
+                return subprocess.Popen(
+                    [sys.executable, str(child_script), str(pid_file)],
+                    cwd=kw["cwd"],
+                    env=kw["env"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+
+            handler = self._make_handler(root, popen_fn=_grandchild_popen)
+            short_settings = ControlCenterSettings(sandbox_allow_edits=False)
+            object.__setattr__(short_settings, "sandbox_max_wall_seconds", 3)
+
+            t0 = time.monotonic()
+            try:
+                res = handler.handle_chat_completion(
+                    {"model": "sandbox-airlock-opus", "messages": [{"role": "user", "content": "Hi"}]},
+                    settings=short_settings,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual(res.response_body["choices"][0]["message"]["content"], "Grandchild stdout open ok.")
+                # Must finish promptly without hanging on blocking os.read past wall timeout
+                self.assertLess(elapsed, 2.5)
+            finally:
+                if pid_file.exists():
+                    try:
+                        gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                        os.kill(gc_pid, signal.SIGTERM)
+                    except (OSError, ValueError):
+                        pass
 
 
 if __name__ == "__main__":

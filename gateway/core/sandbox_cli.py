@@ -1232,62 +1232,102 @@ def _handle_antigravity_payload(payload: dict) -> None:
             deny("run_command is blocked unless both allow_exec and allow_edits are enabled.")
         allow()
 
-    raw_target = (
-        tool_args.get("Path")
-        or tool_args.get("AbsolutePath")
-        or tool_args.get("TargetFile")
-        or tool_args.get("SearchPath")
-        or tool_args.get("DirectoryPath")
-        or tool_args.get("SearchDirectory")
-        or tool_args.get("file_path")
-        or tool_args.get("path")
+    path_keys = (
+        "Path",
+        "AbsolutePath",
+        "TargetFile",
+        "File",
+        "SearchPath",
+        "DirectoryPath",
+        "SearchDirectory",
+        "file_path",
+        "path",
     )
+    candidate_paths: list[str] = []
+    for path_key in path_keys:
+        if path_key not in tool_args:
+            continue
+        raw_val = tool_args[path_key]
+        if raw_val is None:
+            continue
+        if not isinstance(raw_val, str):
+            deny(f"Non-string path argument {path_key!r} is blocked.")
+        if raw_val.strip():
+            candidate_paths.append(raw_val)
+        elif tool_name in AGY_DIRECT_FILE_TOOLS:
+            deny(f"Empty path argument {path_key!r} is blocked.")
+        else:
+            candidate_paths.append(cwd)
+
     if tool_name in AGY_DIRECT_FILE_TOOLS:
-        real_target = _check_path_contained(raw_target, cwd)
-        blocked_kind = _is_blocked_media_or_doc(real_target)
-        if blocked_kind == "image/media":
-            deny(f"Direct {tool_name} on image/media files is blocked; use privacy_shield read_image.")
-        if blocked_kind == "document/archive":
-            deny(f"Direct {tool_name} on documents/archives is blocked; use privacy_shield read_document.")
-        if _is_tabular_file(real_target):
-            deny(f"Direct {tool_name} on tabular files is blocked; use privacy_shield analyze_table.")
+        if not candidate_paths:
+            deny("Missing required path argument.")
+        for candidate in candidate_paths:
+            real_target = _check_path_contained(candidate, cwd)
+            blocked_kind = _is_blocked_media_or_doc(real_target)
+            if blocked_kind == "image/media":
+                deny(f"Direct {tool_name} on image/media files is blocked; use privacy_shield read_image.")
+            if blocked_kind == "document/archive":
+                deny(f"Direct {tool_name} on documents/archives is blocked; use privacy_shield read_document.")
+            if _is_tabular_file(real_target):
+                deny(f"Direct {tool_name} on tabular files is blocked; use privacy_shield analyze_table.")
         allow()
 
-    effective = raw_target if (isinstance(raw_target, str) and raw_target.strip()) else cwd
-    real_target = _check_path_contained(effective, cwd)
-    if _is_tabular_file(real_target):
-        deny("Direct search targeting a tabular file is blocked; use privacy_shield analyze_table.")
+    effective_targets = candidate_paths or [cwd]
+    real_targets: list[str] = []
+    for candidate in effective_targets:
+        real_target = _check_path_contained(candidate, cwd)
+        if _is_tabular_file(real_target):
+            deny("Direct search targeting a tabular file is blocked; use privacy_shield analyze_table.")
+        real_targets.append(real_target)
+
     if tool_name == "grep_search":
-        if _is_blocked_media_or_doc(real_target):
-            deny("Direct grep_search targeting a media/document file is blocked; use Privacy Shield Safe Tools.")
-        includes = tool_args.get("Includes") if "Includes" in tool_args else tool_args.get("glob")
-        if includes is not None:
+        for real_target in real_targets:
+            if _is_blocked_media_or_doc(real_target):
+                deny("Direct grep_search targeting a media/document file is blocked; use Privacy Shield Safe Tools.")
+        has_valid_filter = False
+        for field_name in ("Includes", "glob"):
+            includes = tool_args.get(field_name)
+            if includes is None:
+                continue
             if isinstance(includes, list):
                 if includes:
                     for pat in includes:
                         if not isinstance(pat, str):
-                            deny("Non-string entry in grep_search Includes is blocked.")
-                        _validate_glob_pattern(pat, field_name="Includes", block_media_doc=PREFER_DETERMINISTIC_TABLES)
+                            deny(f"Non-string entry in grep_search {field_name} is blocked.")
+                        _validate_glob_pattern(pat, field_name=field_name, block_media_doc=PREFER_DETERMINISTIC_TABLES)
+                    has_valid_filter = True
                 elif PREFER_DETERMINISTIC_TABLES:
-                    deny("Unfiltered grep_search is blocked; pass explicit non-tabular Includes glob (e.g. '*.md').")
+                    deny(f"Unfiltered grep_search is blocked; pass explicit non-tabular {field_name} glob (e.g. '*.md').")
             elif isinstance(includes, str):
                 if includes.strip():
-                    _validate_glob_pattern(includes, field_name="Includes", block_media_doc=PREFER_DETERMINISTIC_TABLES)
+                    _validate_glob_pattern(includes, field_name=field_name, block_media_doc=PREFER_DETERMINISTIC_TABLES)
+                    has_valid_filter = True
                 elif PREFER_DETERMINISTIC_TABLES:
-                    deny("Unfiltered grep_search is blocked; pass explicit non-tabular Includes glob (e.g. '*.md').")
+                    deny(f"Unfiltered grep_search is blocked; pass explicit non-tabular {field_name} glob (e.g. '*.md').")
             else:
-                deny("grep_search Includes/glob must be a string or list of strings.")
-        elif PREFER_DETERMINISTIC_TABLES:
+                deny(f"grep_search {field_name} must be a string or list of strings.")
+        if PREFER_DETERMINISTIC_TABLES and not has_valid_filter:
             deny("Unfiltered grep_search is blocked; pass explicit non-tabular Includes glob (e.g. '*.md').")
         allow()
     if tool_name == "find_by_name":
-        raw_exts = tool_args.get("Extensions") if "Extensions" in tool_args else tool_args.get("extensions")
-        if raw_exts is not None:
-            _validate_find_extensions(raw_exts)
-        raw_pat = tool_args.get("Pattern") or tool_args.get("pattern")
-        if isinstance(raw_pat, str) and raw_pat.strip():
-            _validate_glob_pattern(raw_pat, field_name="Pattern", block_media_doc=False)
-        elif PREFER_DETERMINISTIC_TABLES:
+        for ext_field in ("Extensions", "extensions"):
+            raw_exts = tool_args.get(ext_field)
+            if raw_exts is not None:
+                _validate_find_extensions(raw_exts)
+        has_valid_pattern = False
+        for pat_field in ("Pattern", "pattern"):
+            raw_pat = tool_args.get(pat_field)
+            if raw_pat is None:
+                continue
+            if not isinstance(raw_pat, str):
+                deny(f"Non-string find_by_name {pat_field} is blocked.")
+            if raw_pat.strip():
+                _validate_glob_pattern(raw_pat, field_name=pat_field, block_media_doc=False)
+                has_valid_pattern = True
+            elif PREFER_DETERMINISTIC_TABLES:
+                deny(f"find_by_name requires an explicit non-tabular {pat_field} (e.g. '*.md').")
+        if PREFER_DETERMINISTIC_TABLES and not has_valid_pattern:
             deny("find_by_name requires an explicit non-tabular Pattern (e.g. '*.md').")
         allow()
     allow()
