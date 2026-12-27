@@ -453,6 +453,9 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             f"assert.strictEqual(REPO, {json.dumps(PROJECT_URL)});",
             f"assert.ok({json.dumps(readme)}.includes(AGENT_PROMPT), 'the README does not hold this prompt');",
             "assert.ok(AGENT_PROMPT.includes(REPO) && AGENT_PROMPT.includes('llms-install.md'));",
+            # One short, human request. The commands are in the guide, not in the prompt.
+            "assert.ok(/one step at a time in plain English/.test(AGENT_PROMPT) && /ask before each change\\.$/.test(AGENT_PROMPT) && AGENT_PROMPT.length < 300);",
+            "assert.ok(!/--|privacy-kit (setup|init|doctor|selftest)|\\[recommended\\]/.test(AGENT_PROMPT));",
         )
 
     def test_source_names_no_owner_or_private_connector(self) -> None:
@@ -561,7 +564,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "assert.strictEqual(nav.split('<span class=\"num\">').length, 6);",
             "assert.deepStrictEqual([...nav.replace(/<\\/?span[^>]*>/g, '').matchAll(/>(\\d [^<]+)<\\/a>/g)].map(m => m[1]), ['1 Masking', '2 Folders', '3 Safe Tools', '4 Agents &#38; Guard', '5 Review &#38; Apply']);",
             "assert.strictEqual(html.split('<section class=\"stage\"').length, 6);",
-            "assert.strictEqual((configRail().match(/<g class=\"node/g) || []).length, 5); assert.ok(!html.includes('<g class=\"node'));",
+            "assert.strictEqual((configRail().match(/<g class=\"node[^>]*data-act=\"stage\"/g) || []).length, 5); assert.ok(!html.includes('<g class=\"node'));",
             "assert.ok(!/data-v=\"models\"|Fold all|Pending edits|Code repo|Notes vault|Read-only link/.test(configRail() + html));",
             # Stage 4 only reports. These choices are not part of the page.
             "const four = stage4(); assert.ok(!/role=\"switch\"|class=\"seg/.test(four));",
@@ -995,6 +998,59 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "assert.ok(webLink('https://example.com/a', 'x').startsWith('<a ')); assert.ok(!retStep('See http://example.com and javascript:alert(1)').includes('<a '));",
             "assert.strictEqual(retStep('A <b> & https://example.com/x).'), 'A &#60;b&#62; &#38; ' + link('https://example.com/x', 'example.com/x') + ').');",
         )
+
+    def test_cloud_privacy_is_visible_in_the_stage_bar_and_on_the_map(self) -> None:
+        parts = (
+            "const jump = () => /<a class=\"cp\".*?<\\/a>/.exec(config())[0], box = () => (/<g class=\"node[^>]*data-act=\"retention\".*?<\\/g>/.exec(mapSvg()) || [''])[0];",
+            "const chip = () => (/<span class=\"badge b-(\\w+)\">(?:<svg.*?<\\/svg>)?([^<]*)</.exec(jump()) || []).slice(1), lines = () => [...box().matchAll(/<text[^>]*>([^<]+)</g)].map(m => m[1]), view = () => /viewBox=\"([^\"]+)\" role/.exec(mapSvg())[1];",
+        )
+        self._views(
+            self.demo,
+            *parts,
+            # After the five stages, in the same bar. The card itself stays folded.
+            "const nav = config().split('</nav>')[0]; assert.ok(nav.indexOf('</span> Review &#38; Apply</a>') > 0 && nav.endsWith(jump()));",
+            "assert.ok(jump().includes('href=\"#retention\" data-act=\"retention\" aria-label=\"Cloud privacy, 1/3 done\"') && jump().includes('Cloud privacy<'));",
+            "assert.deepStrictEqual(chip(), ['ask', '1/3']); assert.ok(!/<details[^>]*id=\"retention\"[^>]* open/.test(config()));",
+            "assert.ok(box().startsWith('<g class=\"node\" role=\"link\" tabindex=\"0\"') && /aria-label=\"Go to Minimal Cloud Data Retention[^\"]*1\\/3 done\\.\"/.test(box()));",
+            "assert.deepStrictEqual(lines(), ['Frontier (Masked)', 'sees stand-ins only', 'cloud privacy: 1/3 done']);",
+            # The box and the drawing grow for the second line, so nothing is cut off.
+            "const y = Number([...box().matchAll(/<text x=\"\\d+\" y=\"(\\d+)\"/g)].pop()[1]), r = /<rect class=\"bx \" x=\"\\d+\" y=\"(\\d+)\" width=\"\\d+\" height=\"(\\d+)\"/.exec(box()), low = Number(r[1]) + Number(r[2]);",
+            "assert.ok(low - y >= 8, 'text too close to the edge'); assert.strictEqual(view(), '0 0 420 ' + (low + 8));",
+            # Both links mark the same place, and no stage is marked with them.
+            "U.spy = CLOUD; assert.ok(jump().includes('aria-current=\"true\"') && box().startsWith('<g class=\"node now\"')); assert.strictEqual((config() + mapSvg()).match(/aria-current=\"true\"|class=\"node now\"|class=\"num now\"/g).length, 2); U.spy = 1;",
+            # Only the cloud box that gets masked text is a link. The bar keeps its link in each lane.
+            "for (const e of ['local_only', 'tee_or_zdr']) { C.settings.default_engine = e; assert.ok(!box() && jump().includes('1/3') && view() === '0 0 420 660', e); }",
+        )
+        done = ("claude", "openai", "google", "openrouter")
+        self._views(
+            self._live_retention(done),
+            *parts,
+            # Your accounts are done, but a local tool still sends telemetry: that is not "done".
+            "const left = retention().fix; assert.ok(left > 1); assert.deepStrictEqual(chip(), ['ask', left + ' fixes left']); assert.ok(lines().includes('cloud privacy: ' + left + ' fixes left'));",
+            "C.cloud_retention.summary.cli_needs_fix_count = 1; assert.strictEqual(chip()[1], '1 fix left');",
+            "C.cloud_retention.summary.cli_needs_fix_count = 0; assert.deepStrictEqual(chip(), ['good', '']); assert.ok(jump().includes('aria-label=\"Cloud privacy, done\"') && lines().includes('cloud privacy: done'));",
+        )
+        # No providers, or a shared copy that hides them: the links stay, without a status.
+        for page in (self._live_retention(connected=False), render_dashboard_html([])):
+            self._views(page, *parts, "assert.ok(jump().includes('aria-label=\"Cloud privacy\"')); assert.deepStrictEqual([chip(), lines(), view()], [[], ['Frontier (Masked)', 'sees stand-ins only'], '0 0 420 660']);")
+
+    def test_each_link_to_cloud_privacy_opens_the_card_and_moves_the_focus(self) -> None:
+        self._actions(
+            self._live_retention(),
+            "const did = [], summary = { focus: o => did.push(['focus', o.preventScroll]) }, card = { open: false, querySelector: q => q === 'summary' ? summary : null, scrollIntoView: o => did.push(['scroll', o.block]) };",
+            "document.getElementById = () => card; globalThis.window = { matchMedia: () => ({ matches: true }) };",
+            "U.tab = 'activity'; ACTS.retention(null, '', null, { preventDefault: () => did.push('prevent') });",
+            "assert.ok(card.open && U.tab === 'config' && U.spy === CLOUD); assert.deepStrictEqual(did, ['prevent', ['focus', true], ['scroll', 'start']]); assert.deepStrictEqual(sent, []);",
+        )
+        listeners = _js_block("// ---- Listeners", "// ---- Start ----")
+        self.assertIn('if (node && (e.key === "Enter" || e.key === " ")) { ACTS[node.getAttribute("data-act")]', listeners)
+        self.assertIn('if (location.hash === "#retention") showRetention();', listeners)
+        start = _DASHBOARD_JS[_DASHBOARD_JS.index("  // ---- Start ----"):]
+        self.assertIn('if (location.hash === "#retention") showRetention("auto");', start)
+        # The folded card is never the current place while you scroll.
+        self.assertIn('config: ".stage, #retention[open]"', _DASHBOARD_JS)
+        # The bar never scrolls sideways, because a link outside the screen is a hidden link.
+        self.assertNotRegex(_DASHBOARD_CSS, r"\.stage-nav \{[^}]*(?:overflow-x|nowrap)")
 
     def test_retention_buttons_save_check_and_fix_through_the_gateway(self) -> None:
         fixed = self._retention()

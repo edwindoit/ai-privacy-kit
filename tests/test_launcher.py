@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import http.server
+import io
 import json
 import os
 from pathlib import Path
 import plistlib
+import re
+import shlex
 import socket
 import stat
 import subprocess
@@ -50,6 +54,8 @@ from gateway.core import (  # noqa: E402
     write_launchagent_plist,
 )
 from gateway.core import launcher as launcher_mod  # noqa: E402
+from gateway.core.diagnostics import CLOUD_RETENTION_PROVIDERS  # noqa: E402
+from gateway import v2_cli  # noqa: E402
 
 
 class _LoopbackHttpFixture:
@@ -1114,6 +1120,9 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             "http://127.0.0.1:8787/#setup",
         ):
             self.assertIn(required, llms_install, f"llms-install.md missing required section/term: {required!r}")
+        # The rules come before the first step.
+        rules = [llms_install.index(h) for h in ("## Strict Safety Rules", "## How to Talk to the User", "### Step 1 ")]
+        self.assertEqual(rules, sorted(rules))
         banned_terms = (" ".join(("Proxy", "Hygiene")), "-".join(("allow", "oauth", "unproxied")))
         for term in banned_terms:
             self.assertNotIn(term, llms_install)
@@ -1138,6 +1147,52 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
         for term in banned_terms:
             self.assertNotIn(term, readme)
         self.assertTrue((REPO_ROOT / "docs" / "custom-tools.md").is_file())
+
+    def test_llms_install_is_a_plain_english_conversation_with_one_question_per_turn(self) -> None:
+        guide = (REPO_ROOT / "llms-install.md").read_text(encoding="utf-8")
+        steps, reference = guide.split("# Technical Reference (For You, the Agent)")
+        self.assertEqual(re.findall(r"^### Step (\d) ", steps, re.M), list("123456"))
+        for rule in ("hand-edit agent dotfiles", "read, print, log, or copy credentials", "Stop on any error", "Wait for the user's clear \"yes\""):
+            self.assertIn(rule, steps)
+
+        # What the agent says: quoted lines, one block per turn.
+        turns = [re.sub(r"^> ?", "", b, flags=re.M) for b in re.findall(r"(?:^>.*\n?)+", steps, re.M)]
+        self.assertGreaterEqual(len(turns), 9)
+        jargon = re.compile(r"(?<!`)--\w|Seatbelt|LaunchAgent|\bMCP\b|\bWall [123]\b|t3_mcp|pseudonym|\bdoctor\b|\bselftest\b|\bport\b|\bTEE\b|\benclave\b", re.IGNORECASE)
+        for turn in turns:
+            spoken = re.sub(r"`[^`]*`|https?://\S+", "", turn)  # A command to paste and a link may hold technical words.
+            self.assertIsNone(jargon.search(spoken), turn)
+            self.assertLessEqual(len(re.findall(r"\?(?=\s|\*|$)", spoken)), 1, f"more than one question: {turn}")
+        self.assertGreaterEqual(sum("(Recommended" in t for t in turns), 8)
+
+        # Real names never go into the chat, and the safe copy is usable after connecting.
+        self.assertIn("Never run `privacy-kit mirror diff`, `privacy-kit mirror apply`, or `privacy-kit proposals show` yourself.", steps)
+        self.assertEqual(reference.count("privacy-kit mcp --allow-edits\n"), 2)
+
+    def test_llms_install_commands_and_provider_links_exist(self) -> None:
+        guide = (REPO_ROOT / "llms-install.md").read_text(encoding="utf-8")
+        parser = v2_cli.build_v2_parser()
+        lines = {m.strip() for m in re.findall(r"privacy-kit [a-z][^`\n|]*", guide)}
+        checked = 0
+        for line in sorted(lines):
+            argv = shlex.split(line.split("#")[0].split("&&")[0])[1:]
+            if not argv or argv[0] not in ("setup", "service", "mirror", "retention", "config", "proposals", "mcp", "doctor", "selftest", "serve"):
+                continue
+            argv = ["prop_1" if a == "<proposal_id>" else "folder" if a == "<dir>" else a for a in argv]
+            with self.subTest(line=line), contextlib.redirect_stderr(io.StringIO()) as err:
+                if argv in (["config", "set"], ["mirror", "apply"], ["mirror", "diff"], ["proposals", "show"], ["proposals", "apply"]):
+                    continue  # Named in a sentence, without its arguments.
+                try:
+                    parser.parse_args(argv)
+                except SystemExit:
+                    self.fail(f"`{line}` is not a valid command: {err.getvalue()}")
+                checked += 1
+        self.assertGreaterEqual(checked, 12)
+
+        rows = dict(re.findall(r"^\| `(\w+)` \| (https://[^\s|]+)", guide, re.M))
+        self.assertEqual(set(rows), {p["id"] for p in CLOUD_RETENTION_PROVIDERS})
+        for provider in CLOUD_RETENTION_PROVIDERS:
+            self.assertEqual(rows[provider["id"]], provider["links"][0]["url"])
 
 
 if __name__ == "__main__":

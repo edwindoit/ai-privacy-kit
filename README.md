@@ -12,9 +12,11 @@ Privacy Shield runs on your own device. It gives the agent a masked copy of your
 
 ### Path 1 — Paste 1 Prompt Into Your AI Agent (Recommended)
 
-Paste this prompt into **T3 Code**, **Claude Code**, **Codex**, or **OpenCode** (no PyPI release or manual clone needed):
+Paste this prompt into **T3 Code**, **Claude Code**, **Codex**, or **OpenCode** and answer a few simple questions:
 
-> Read `https://github.com/edwindoit/ai-privacy-kit/blob/main/llms-install.md` first and follow its strict rules. Install `ai-privacy-kit[recommended]` directly from `https://github.com/edwindoit/ai-privacy-kit`, run `privacy-kit setup --yes --no-open --no-service` (or `privacy-kit init --yes` followed by `privacy-kit doctor && privacy-kit selftest`), summarize the pass/fail results, and **stop for my approval** before onboarding folders, installing the background service, or editing any agent config.
+> Help me install and set up Privacy Shield using `https://github.com/edwindoit/ai-privacy-kit/blob/main/llms-install.md`. Walk me through it one step at a time in plain English (no jargon), explain what you did, and ask before each change.
+
+Your agent installs Privacy Shield, helps you pick folders, shows you how to make your AI accounts keep less, and connects your AI app. You approve each step.
 
 ### Path 2 — Run 1 Command in Terminal (Interactive Wizard → Browser Handoff)
 
@@ -184,7 +186,7 @@ python3 -W error -m gateway.privacy_bench.span_eval --json
 
 ## Repository Guide
 
-- **[llms-install.md](llms-install.md)** — Agent-readable install, verification, and T3 Code setup rules
+- **[llms-install.md](llms-install.md)** — Step-by-step setup conversation, safety rules, and technical reference for AI agents
 - **[AGENT-GUIDE.md](AGENT-GUIDE.md)** — Honest assessment rubric for AI agents evaluating fit
 - **[docs/custom-tools.md](docs/custom-tools.md)** — How to build your own safe tool or MCP plugin (with ~40-line Python template)
 - **[docs/01-is-this-for-you.md](docs/01-is-this-for-you.md)** — Trade-off decision tree (Local AI, Verified E2EE TEE, Policy ZDR, Masked Frontier)

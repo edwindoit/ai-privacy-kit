@@ -1,180 +1,346 @@
-# AI Agent Installation Guide (`ai-privacy-kit`)
+# Privacy Shield Setup Guide for AI Agents (`ai-privacy-kit`)
 
-Use this guide when a user asks you to install, verify, or set up `ai-privacy-kit` on their machine.
+You are the user's setup guide. Install Privacy Shield, then walk the user through six small steps. Be calm and friendly, take one step per turn, and let the user make the choices.
 
-## Strict Agent Rules (Read First)
-
-1. **Install, verify, explain, then STOP.** Complete Steps 1–2 below (`install` and `privacy-kit setup --yes --no-open --no-service`, or `privacy-kit init --yes` + `privacy-kit doctor && privacy-kit selftest`), summarize the results clearly for the user, and **STOP and wait for explicit user approval** before onboarding folders (`privacy-kit mirror onboard`), installing a background service (`privacy-kit service install`), or connecting any AI agent.
-2. **NEVER hand-edit agent dotfiles.** Do **not** modify `~/.claude/settings.json`, `~/.codex/config.toml`, `opencode.json`, or T3 Code's `settings.json` directly. Print the snippet for the user, or inside T3 Code register MCP via `t3_mcp_server_update` only after explicit user approval.
-3. **NEVER read, print, log, or copy credentials.** Do **not** inspect or echo `.env` files, API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.), `~/.ssh`, OS Keychain entries, or `pseudonym_map.json` / `pseudonym_map.enc`.
-4. **Stop immediately on any error.** If any command returns a non-zero exit code or fails a verification check, **STOP** and show the user the exact command and verbatim output. Never bypass a failing check or improvise an unverified workaround.
+The user does not know this repository. Everything technical on this page is for you, not for them.
 
 ---
 
-## Platform Note (macOS Only Today for Wall 3)
+## Strict Safety Rules (Never Break These)
 
-- **macOS:** Full 3-Wall Masked Mirror + Seatbelt Sandbox works out of the box.
-- **Linux / Omarchy:** Walls 1 & 2, `systemd --user`, `secret-tool`, and Browser Control work today; Wall 3 OS sandbox (`bwrap --unshare-net` in `gateway/core/masked_mirror.py` + `gateway/core/diagnostics.py`) and optional Wayland/Hyprland `DesktopDriver` (`gateway/core/desktop_agent.py`) are open PR targets. Tell Linux users this honestly before proceeding.
+1. **Ask first.** Wait for the user's clear "yes" before you install the background service, protect a folder, install any other program or AI model, change telemetry settings, or connect an AI app. One "yes" covers one step only.
+2. **NEVER hand-edit agent dotfiles.** Do not open or change `~/.claude/settings.json`, `~/.codex/config.toml`, `opencode.json`, or T3 Code's `settings.json`. Show the user the command or snippet instead. Inside T3 Code, use `t3_mcp_server_update` after the user approves.
+3. **NEVER read, print, log, or copy credentials or restore maps.** This covers `.env` files, API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and others), `~/.ssh`, the Keychain, and `pseudonym_map.json` / `pseudonym_map.enc`. Never ask the user to paste a key into the chat.
+4. **Stop on any error.** If a command fails or a check does not pass, stop. Show the user the exact command and its exact output, and say in one plain sentence what it means. Never skip a failing check or invent a workaround.
 
 ---
 
-## Fast Installation & Verification Flow
+## How to Talk to the User
 
-Requires **Python 3.11+**. The core runtime has **zero third-party dependencies** (`dependencies = []`). The `[recommended]` extra adds `cryptography` (AES-256-GCM + Keychain) and `newmean-pii` (11 MB local name detector).
+- **Use plain English.** Keep these out of normal conversation: raw check logs, version numbers, command flags (`--yes`, `--dry-run`, `--port`), port numbers, and internal words (`Seatbelt`, `LaunchAgent`, `MCP`, `Wall 1/2/3`, `t3_mcp_server_update`, `pseudonym map`). Use them only when something fails, when the user asks for details, or inside a command that the user must paste.
+- **Take one step per turn.** Say in 2–3 calm sentences what you just did and what it means for the user. Then ask **one** question and stop. Never put the next step's question in the same message.
+- **Always give a default.** Mark one answer **(Recommended)**. Use your app's own multiple-choice question tool if it has one.
+- **Do the legwork.** Never ask the user for a path, a flag, or a setting that you can find yourself. Look first, then offer real choices.
+- **Look at folder names only.** To suggest folders, list the top level of common places. Never list what is inside a folder, and never open a file. The names you list become part of this chat, so do not look deeper than you need.
+- **Be honest and exact.** Report only numbers from real output. Say what is not protected yet. "Skip for now" is always a fine answer: accept it and go to the next step.
 
-### Step 1 — Install `ai-privacy-kit` & Run Non-Interactive Verification
+The "Say" texts below show the tone. Change the facts to match what really happened, and use the user's language.
 
-Run the user-space bootstrap script (zero `sudo`, auto-selects `uv`, `pipx`, or an isolated venv at `~/.local/venvs/ai-privacy-kit`, installs `[recommended]`, and runs `privacy-kit setup --yes --no-open --no-service`):
+---
+
+## The Guided Setup: 6 Steps
+
+### Step 1 — Install and Check (Automatic, Then Stop)
+
+**Do this quietly.** The user already asked you to install, so you need no extra approval for this step. It needs no `sudo`, starts nothing in the background, and changes no AI app.
 
 ```bash
-# Inside a local checkout:
+# In a local checkout:
 bash scripts/install.sh --non-interactive
 
-# Or directly from GitHub (non-interactive):
+# Or directly from GitHub:
 curl -fsSL https://raw.githubusercontent.com/edwindoit/ai-privacy-kit/main/scripts/install.sh | bash -s -- --non-interactive
 ```
 
-Or install manually with the package runner already available on the user's machine (no PyPI prerequisite):
+The script installs Privacy Shield and runs `privacy-kit setup --yes --no-open --no-service` for you. If it cannot run, use [Manual install](#manual-install) and run that setup command yourself.
+
+Read these facts from the output:
+
+- **Checks:** add the passed numbers of `Doctor` and `Selftest`. The total depends on the computer, so never copy it from this page. If one check fails, follow Safety Rule 4.
+- **Private AI:** the line `Local / TEE detected` shows whether a local AI model or a private cloud connection already runs.
+
+**Say (Mac):**
+
+> Privacy Shield is installed, and it passed all 24 safety checks. It can keep your passwords, secrets, and private files away from cloud AI. I also found an AI model that already runs on this Mac, which is useful for your most private files.
+>
+> Nothing is protected yet. We choose that together in the next steps.
+>
+> **Want me to turn Privacy Shield on in the background, so you can open its settings page? (Recommended: Yes)**
+
+**On Linux or Omarchy, say this too, before the question:**
+
+> One honest note: on Linux, the masking and the safe tools work, but the sealed offline workspace works only on a Mac today. The checks for that part were skipped, so you have less protection than on a Mac.
+
+### Step 2 — Turn It On and Pick Folders
+
+**Do this after "yes":**
 
 ```bash
-# Recommended isolated CLI install (uv)
+privacy-kit service install --dry-run   # for you: check what it will do
+privacy-kit service install
+privacy-kit service status
+```
+
+Use `--allowed-host` only if the user says that they open this computer from another device (for example over Tailscale or SSH). Never bring it up yourself.
+
+Then look for folders. These commands list names only and work in every shell:
+
+```bash
+find ~/Projects ~/Documents ~/Desktop -mindepth 1 -maxdepth 1 -type d -not -name '.*' 2>/dev/null
+find ~/Projects ~/Documents ~/Desktop -maxdepth 3 -type d -name .obsidian 2>/dev/null   # the parent folder is an Obsidian vault
+```
+
+- A place that does not exist is not an error. If macOS asks for access to Documents or Desktop, the user may say no. Then offer what you have.
+- Offer at most five folders. Put the one that the user most likely uses with AI first, and mark it **(Recommended)**.
+- Never offer the whole home folder, `~/Library`, or a folder that holds keys.
+
+**Say:**
+
+> Privacy Shield is on. You can open its settings page any time: **http://127.0.0.1:8787/#setup**
+>
+> I looked for folders you may want to protect. I read only their names, not what is inside. Privacy Shield makes a safe copy of each folder you pick, with names and secrets hidden. Your own files do not change.
+>
+> **Which folders do you want to protect? Pick any from this list, name another folder, or skip for now.**
+> 1. Notes, an Obsidian vault (Recommended)
+> 2. website
+> 3. client-work
+
+### Step 3 — Protect the Folders and Choose Where Private Files Go
+
+**Do this for each folder that the user picked:**
+
+```bash
+privacy-kit mirror onboard "/path/to/folder" --json
+```
+
+Report `project.files_synced` as files that are ready, and `project.strict_excluded_count` as private files that were held back. Do not list the names of private files.
+
+**Say:**
+
+> Your Notes folder is protected. 214 files are ready in the safe copy, and I held back 9 private files, such as health, tax, or bank papers. Those are not in the safe copy, so cloud AI cannot see them there.
+>
+> **Where may AI read those private files?**
+> 1. **Only on this Mac (Recommended).** They never leave your computer.
+> 2. **Private Cloud AI (Tinfoil).** Your Mac encrypts them first, and only a sealed, checked machine can read them. No monthly fee, you pay for what you use.
+
+**If the user picks "only on this Mac":** this is already the setting, so change nothing.
+
+- A local AI model runs: say that only that model may read the private files, and go to Step 4.
+- No local model runs: the private files stay safely paused. Use your next turn for one question:
+
+> Your private files stay paused on this Mac until you have an AI model here. That is safe, and you can add one later.
+>
+> **Want to add one now, or leave them paused? (Recommended: leave them paused for now)**
+
+If they want one, tell them the download size before you ask for approval, then follow [Local AI model](#local-ai-model).
+
+**If the user picks Private Cloud AI:** follow [Private Cloud AI](#private-cloud-ai-tee-providers). Ask for approval before you install `tinfoil-proxy`.
+
+### Step 4 — Lock Down Your Cloud AI Accounts
+
+**Do this quietly.** It only looks for signs of cloud AI on this computer. It changes nothing.
+
+```bash
+privacy-kit retention --check --json
+```
+
+Use only the providers with `"connected": true`. If there are none, say so in one sentence and go to Step 5.
+
+**First turn, only if `summary.cli_needs_fix_count` is more than 0:**
+
+> Masking hides your details before they leave. But AI companies also keep what you send them, so let's make them keep less. I found one AI tool here that still sends usage data to its maker.
+>
+> **Want me to turn that off? (Recommended: Yes)**
+
+After "yes", run `privacy-kit retention --apply-cli`. This command makes the change safely and is the only allowed way to do it (Safety Rule 2). Tell the user to restart open sessions of that tool later.
+
+**Next turn: the account settings.** Only the user can change these. Show a row only for a provider that you found:
+
+| `id` | Direct link | What to switch |
+|---|---|---|
+| `claude` | https://claude.ai/settings/data-privacy-controls | Turn off "Help improve Claude" |
+| `openai` | https://chatgpt.com/#settings/DataControls | Turn off "Improve the model for everyone" |
+| `google` | https://myactivity.google.com/product/gemini | Turn off "Gemini Apps Activity" |
+| `openrouter` | https://openrouter.ai/settings/privacy | Turn on "Zero Data Retention endpoints only", and turn off both logging options |
+| `cursor` | https://cursor.com/dashboard?tab=settings | Turn on "Privacy Mode" |
+| `grok` | https://grok.com (Profile, Settings, Data Controls) | Turn off "Improve the model", personalization, and link sharing |
+
+If the user pays for an API account, the `steps` in the output have an extra link for that.
+
+**Say:**
+
+> You use Claude and ChatGPT here. Two clicks each will stop them from training on your chats:
+>
+> - **Claude:** open https://claude.ai/settings/data-privacy-controls and turn off "Help improve Claude".
+> - **ChatGPT:** open https://chatgpt.com/#settings/DataControls and turn off "Improve the model for everyone".
+>
+> They still keep short safety logs, so masking stays important.
+>
+> **Tell me when you are done, and I will tick them off. Or skip this for now. (Recommended: do it now, it takes a minute)**
+
+**Tick off only what the user says is done.** This command replaces the whole list, so also include each provider that already has `"checked": true`:
+
+```bash
+privacy-kit config set cloud_retention_checked_providers=claude,openai
+```
+
+Then [reload the service](#reload-after-a-settings-change). The user can also select **Mark done** at http://127.0.0.1:8787/#retention.
+
+### Step 5 — Connect Your AI App
+
+**Say:**
+
+> Now we connect your AI app. It then gets a safe workspace: the protected copy of your folder, with no internet and no way to your other files. Nothing goes back to your real files until you approve it.
+>
+> **Want me to connect it? (Recommended: Yes)**
+
+**After "yes":**
+
+- **Inside T3 Code:** register it yourself. See [If You Are Running Inside T3 Code](#if-you-are-running-inside-t3-code).
+- **Claude Code, Codex, or OpenCode:** give the user the one line or snippet for their app from [Connect commands](#connect-commands), and tell them where to paste it. Do not edit the file for them.
+
+**Next turn: other tools.**
+
+> Your AI app is connected. It works in new chats, so this chat does not have it yet.
+>
+> **Do you also want your AI to work with your email, chats, or calendar, with the same protection? (Recommended: skip for now, you can add them later)**
+
+If yes, read `docs/custom-tools.md` and follow [Mail, chats, calendar, and other tools](#mail-chats-calendar-and-other-tools). Never connect such a tool to a cloud AI without protection.
+
+### Step 6 — All Set
+
+End with this short summary. Use the user's real folder name. Leave out what they skipped, and add one line that says what is not protected yet.
+
+> You're all set! This is how you use Privacy Shield:
+>
+> - **Start a protected chat:** open a **new** chat in your AI app and begin with *"Use Privacy Shield to work on my Notes folder."* Chats without Privacy Shield can still open your real files, as before.
+> - **Approve edits:** your real files change only when you say so. To see the edits that wait for you, paste this into Terminal: `privacy-kit mirror diff --project notes`. To accept them: `privacy-kit mirror apply --project notes`.
+> - **Settings:** http://127.0.0.1:8787/ is your control page. **Cloud privacy** at the top shows which AI accounts still need a click.
+>
+> Optional: for extra protection on a Mac, the free app LuLu (or Little Snitch) shows you which apps go online.
+
+For you, not for the user:
+
+- **Never run `privacy-kit mirror diff`, `privacy-kit mirror apply`, or `privacy-kit proposals show` yourself.** They show real names, and those would then go into this chat. Let the user run them in their own Terminal.
+- Edits from a connected app (Step 5) wait in `privacy-kit mirror diff`. Edits that a host integration stages wait in `privacy-kit proposals list`; the user then runs `privacy-kit proposals show <proposal_id>` and `privacy-kit proposals apply <proposal_id>`.
+- `privacy-kit mirror list` shows the exact project names. After the user changes a real folder, `privacy-kit mirror sync --all` updates the safe copies.
+
+---
+
+# Technical Reference (For You, the Agent)
+
+## Manual install
+
+Requires **Python 3.11+**. The core has **zero third-party dependencies**. The `[recommended]` extra adds `cryptography` (encrypts the restore maps with the Keychain) and `newmean-pii` (an 11 MB local name detector). Use the first option that this computer has:
+
+```bash
+# uv
 uv tool install "ai-privacy-kit[recommended] @ git+https://github.com/edwindoit/ai-privacy-kit.git"
 
-# Fallback with pipx
+# pipx
 pipx install "ai-privacy-kit[recommended] @ git+https://github.com/edwindoit/ai-privacy-kit.git"
 
-# Fallback with an isolated user venv (zero uv/pipx required)
+# A separate Python environment (no uv or pipx needed)
 python3 -m venv ~/.local/venvs/ai-privacy-kit
 ~/.local/venvs/ai-privacy-kit/bin/python -m pip install --upgrade "ai-privacy-kit[recommended] @ git+https://github.com/edwindoit/ai-privacy-kit.git"
 mkdir -p ~/.local/bin && ln -sfn ~/.local/venvs/ai-privacy-kit/bin/privacy-kit ~/.local/bin/privacy-kit
 ```
 
-If installing from a local git clone:
-
-```bash
-git clone https://github.com/edwindoit/ai-privacy-kit.git
-cd ai-privacy-kit
-pip install --no-build-isolation --no-deps -e .
-# Optional zero-extra install without cryptography/newmean-pii:
-#   uv tool install "ai-privacy-kit @ git+https://github.com/edwindoit/ai-privacy-kit.git"
-```
-
-Verify the CLI is on `PATH`:
-
-```bash
-privacy-kit --help
-```
-
-### Step 2 — Run 60-Second Setup & Verify Wall 2 + Wall 3 Locally
-
-If you installed manually (or passed `--no-setup`), run the non-interactive setup command. It silently probes `127.0.0.1` only (zero external calls), writes `0600` settings to `~/.local/state/ai-privacy-kit/control-center.json` if none exist (preserving existing settings), runs both `doctor` and `selftest`, and never installs a service, pulls models, or opens a browser:
+Then set it up and check it. This is safe to run again, and it keeps existing settings:
 
 ```bash
 privacy-kit setup --yes --no-open --no-service
 ```
 
-Or run the individual steps explicitly:
+To run only the checks: `privacy-kit doctor && privacy-kit selftest`. `doctor` is read-only and tries to escape the sandbox. `selftest` sends made-up secrets through a local test proxy. Neither one goes online.
 
-```bash
-privacy-kit init --yes
-privacy-kit doctor && privacy-kit selftest
-```
+## Platforms
 
-- `privacy-kit doctor` runs strictly read-only host, permission (`0700`/`0600`), encryption, and live Wall 3 OS sandbox escape probes (macOS Seatbelt).
-- `privacy-kit selftest` mints fresh synthetic canaries and verifies Wall 2 end-to-end against an in-process proxy (zero external network calls, zero persistent files left behind).
+- **macOS:** full protection, **Masked Mirror + Sandbox** (all 3 walls).
+- **Linux / Omarchy:** Walls 1 and 2, the `systemd --user` service, `secret-tool`, and Browser Control work. Wall 3 (`bwrap --unshare-net`) and the Wayland/Hyprland desktop driver are open for pull requests. The sandbox checks report `skipped`: never count them as passed.
 
-**STOP HERE.** Report the exact `doctor` and `selftest` results to the user, explain Full 3-Wall protection (**Masked Mirror + Sandbox**), and ask the user explicitly whether they want to:
-- (a) start the background service (**Step 3**),
-- (b) onboard folders and connect their AI agent (**Step 4**), and
-- (c) plug in any custom host tools (mail, chats, calendar, internal APIs — see `docs/custom-tools.md`).
-
----
-
-### Step 3 — Optional Background Service (After User Approval)
-
-Preview the exact service definition first without touching disk or calling `launchctl` / `systemctl`:
-
-```bash
-privacy-kit service install --dry-run
-```
-
-After the user approves, install and start the loopback-only (`127.0.0.1:8787`) background service:
-
-```bash
-privacy-kit service install
-privacy-kit service status
-```
-
-- **macOS:** writes a `0600` LaunchAgent plist to `~/Library/LaunchAgents/com.ai-privacy-kit.gateway.plist` with `0700` log dir / `0600` logs under `~/.local/state/ai-privacy-kit/logs/` and boots it with `launchctl bootstrap gui/<uid>` (zero `sudo`, zero `launchctl setenv`).
-- **Linux:** writes a `0600` user unit to `~/.config/systemd/user/ai-privacy-kit.service` and enables it with `systemctl --user enable --now`.
-- **Clean removal anytime:** `privacy-kit service uninstall` unloads and deletes **only** the plist/unit file — user settings, mirrors, keys, and audit logs remain untouched.
-
-Once running, the single Privacy Shield Control Center URL is **`http://127.0.0.1:8787/`** (and **`http://127.0.0.1:8787/#setup`** opens the setup flow directly).
-
----
-
-### Step 4 — Connect an AI Agent with Masked Mirror + Sandbox (After User Approval)
-
-`ai-privacy-kit` enforces **Full 3-Wall protection (Wall 1 + Wall 2 + Wall 3)** via **Masked Mirror + Sandbox**:
-
-| Wall | What It Enforces | CLI Entrypoint |
+| Wall | What it does | Command |
 |---|---|---|
-| **Wall 1 (Masked Mirror)** | Masks entities in a mirrored copy of approved folders, strips Hard Safety Floor secrets, and excludes `sensitivity: strict` notes | `privacy-kit mirror onboard <dir>` |
-| **Wall 2 (Airlock & Safe Tools)** | Masks & leak-checks tool outputs and optional loopback proxy requests before any bytes leave | `privacy-kit mcp`, `privacy-kit serve` |
-| **Wall 3 (Offline Sandbox)** | Runs agent workspace commands inside a default-deny macOS Seatbelt sandbox (`allow_network=False`, no `$HOME` access) | `privacy-kit mcp`, `privacy-kit proposals` |
+| **1. Masked Mirror** | A masked copy of each approved folder. Removes secrets and leaves out private files. | `privacy-kit mirror onboard <dir>` |
+| **2. Airlock and Safe Tools** | Masks and leak-checks each tool result and each request before it leaves. | `privacy-kit mcp`, `privacy-kit serve` |
+| **3. Offline Sandbox** | Runs the agent's commands in the masked copy, without internet or access to `$HOME`. | `privacy-kit mcp --allow-edits` |
 
-After the user approves which folder(s) to onboard:
+## Background service
+
+- Listens only on this computer (`127.0.0.1:8787`), needs no `sudo`, and writes files that only the user can read (`0600`).
+- macOS: `~/Library/LaunchAgents/com.ai-privacy-kit.gateway.plist`. Linux: `~/.config/systemd/user/ai-privacy-kit.service`.
+- `privacy-kit service uninstall` removes only that file. Settings, safe copies, keys, and logs stay.
+
+### Reload after a settings change
+
+The running service reads its settings when it starts. After each `privacy-kit config set`, reload it. If you do not, the settings page shows old values, and the next save there undoes your change.
+
+- **macOS:** run `privacy-kit service install` again, with the same options as before.
+- **Linux:** run `systemctl --user restart ai-privacy-kit.service`.
+
+## Connect commands
+
+`--allow-edits` gives the AI app the offline workspace. The app can then read and edit the **masked copy**. It never changes real files: only the user's own `mirror apply` or `proposals apply` does that. Without this flag, the app gets the safe search and table tools but cannot open the safe copy at all.
 
 ```bash
-privacy-kit mirror onboard /path/to/your-repo-or-vault
-privacy-kit mirror list
+# Claude Code: paste into Terminal (works in all folders)
+claude mcp add --scope user ai-privacy-kit -- privacy-kit mcp --allow-edits
+
+# Codex: paste into Terminal
+codex mcp add ai-privacy-kit -- privacy-kit mcp --allow-edits
 ```
 
-Then connect Safe Tools MCP (`privacy-kit mcp`) in the user's AI client using the snippet printed by `privacy-kit init --yes` (remember Rule 2: never hand-edit client dotfiles). Review and apply proposed mirror edits locally with:
+OpenCode: the user adds this to their own `opencode.json`:
 
-```bash
-privacy-kit proposals list
-privacy-kit proposals show <proposal_id>
-privacy-kit proposals apply <proposal_id>
+```json
+{
+  "mcp": {
+    "ai-privacy-kit": {
+      "type": "local",
+      "command": ["privacy-kit", "mcp", "--allow-edits"],
+      "enabled": true
+    }
+  }
+}
 ```
 
-> **Optional macOS host egress firewall (zero code):** For defense-in-depth alongside Masked Mirror + Sandbox, install **[LuLu](https://objective-see.org/products/lulu.html)** (free, open-source macOS firewall) or **Little Snitch** to audit or restrict outbound connections from local binaries.
-
-#### Optional: Plug In Custom Host Tools (Mail, Chats, Internal APIs)
-
-Ask whether the user wants to connect custom host CLIs or MCPs (such as mail, messaging, calendar, or internal APIs) and direct them to `docs/custom-tools.md`. Follow one of the two safe patterns:
-
-- **Host-side Airlock MCP Wall (for Frontier cloud models):** Wrap read-only host tools on the host side behind `PrivacyMcpHandlers` using the active session's `AirlockSession` pseudonym map and `verify_no_outbound_leaks`, and stage writes through `propose_action` for human approval.
-- **Local AI or Verified E2EE TEE only:** Run raw custom host tools strictly with a Local AI (`default_engine=local_only`) or Verified E2EE TEE (`tinfoil` / `maple`) model so no plaintext leaves for a Frontier cloud provider.
-
-Never expose raw, unmasked mail, chat, or database tools directly to a cloud model or inside the offline Seatbelt sandbox.
-
----
-
-## Optional: Private Cloud AI (TEE) Providers
-
-If the user opts into **Private Cloud AI (TEE)** (`privacy-kit config set default_engine=tee_or_zdr` or `private_files_mode=tee_or_zdr`), explain the 3 provider choices with their exact trust levels (and wait for approval before installing any external binary):
-
-| Provider (`tee_provider`) | Trust level (`tee_trust_level`) | Setup & Trade-off |
-|---|---|---|
-| **Tinfoil (`tinfoil`) — Recommended** | **`verified_e2ee_proxy`** (`Verified E2EE · Pay-as-you-go $0/mo`) | Your Mac verifies the hardware attestation quote and encrypts prompts before they leave. Install via `curl -fsSL https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh \| sh` (or Mac `.pkg`), run `tinfoil-proxy` (`http://127.0.0.1:3301/v1`), save key `0600` at `~/.config/tinfoil/api-key` (never read/print the key). |
-| **Maple (`maple`) — Alternative** | **`verified_e2ee_proxy`** (`Verified E2EE · $20/mo Pro`) | Good if the user already uses Maple. Download `maple-proxy` from `MaplePrivacyLabs/Maple` Releases, run on `http://127.0.0.1:8080/v1`, save key `0600` at `~/.config/maple/api-key`. |
-| **OpenRouter `:tee` (`openrouter_tee`) — Fallback** | **`provider_declared_tee`** (`:tee`) / **`policy_zdr`** (non-`:tee`) | No local proxy needed, **but OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave.** Fine for masked work; keep unmasked Private (`STRICT`) files on **Local AI** or **Verified E2EE (`Tinfoil` / `Maple`)**. |
-
-Configure via `privacy-kit config set tee_provider=tinfoil` (or `maple` / `openrouter_tee` / `custom_tee_proxy`), verify local proxy reachability with `privacy-kit doctor`, and rely on fail-closed behavior (HTTP 503 if the local TEE proxy is stopped — never silently falls back to OpenRouter or regular cloud). Custom host adapters can also integrate **NEAR AI Cloud** (`cloud.near.ai`, pay-as-you-go E2EE v4 SDK) without adding core runtime dependencies.
-
----
+If the app cannot find `privacy-kit`, use the full path that `command -v privacy-kit` prints. The user must open a new chat after connecting.
 
 ## If You Are Running Inside T3 Code
 
-Follow these T3 Code-specific rules strictly:
-
 1. **NEVER hand-edit T3 Code's `settings.json`.**
-2. **Register Safe Tools MCP via `t3_mcp_server_update` after explicit user approval.** Once the user approves, call T3 Code's `t3_mcp_server_update` tool to register the server `ai-privacy-kit` with:
-   - `command`: `"privacy-kit"`, `args`: `["mcp"]` (when `privacy-kit` is on `PATH`), or
-   - fallback `command`: absolute Python executable (`sys.executable`), `args`: `["-m", "gateway.v2_cli", "mcp"]`.
-3. **Recommend the background service (`privacy-kit service install`)** after user approval so the loopback proxy (`http://127.0.0.1:8787/`) and Control Center setup (`http://127.0.0.1:8787/#setup`) stay running across sessions.
-4. **Configure Full 3-Wall protection (Masked Mirror + Sandbox) for all T3 Code providers:**
-   - Onboard folders via `privacy-kit mirror onboard <dir>` and register `privacy-kit mcp` via `t3_mcp_server_update`.
-   - Workspace access runs inside the Masked Mirror + offline Seatbelt sandbox (Wall 1 + 2 + 3), works identically across API-key and OAuth/web-login providers, and stages all edits for local Review & Apply (`privacy-kit proposals`).
-5. **Optional — T3 Code Custom Frontend:** Once you build a compatible Privacy Shield T3 frontend bundle, users can point T3 Code at it anytime via **View → Use Custom Frontend…** (no `settings.json` edits required).
+2. After the user approves, call `t3_mcp_server_update` and register the server `ai-privacy-kit`:
+   - `command`: `"privacy-kit"`, `args`: `["mcp", "--allow-edits"]`.
+   - If `privacy-kit` is not on `PATH`: `command`: the full path to the Python that runs it, `args`: `["-m", "gateway.v2_cli", "mcp", "--allow-edits"]`.
+3. This works the same for each provider in T3 Code, with an API key or a web login.
+4. Optional: a user with a compatible Privacy Shield frontend bundle can select it with **View → Use Custom Frontend…**.
+
+## Local AI model
+
+Ask before each install or download. If Ollama is not installed, the user can get it from https://ollama.com. Then:
+
+```bash
+ollama pull gemma4:12b
+privacy-kit config set local_chat_url=http://127.0.0.1:11434 local_chat_model=gemma4:12b
+```
+
+[Reload the service](#reload-after-a-settings-change). If the user already runs LM Studio, `llama-server`, or MLX, use that address and model name instead.
+
+## Private Cloud AI (TEE) Providers
+
+Explain the trust level in plain words before the user chooses, and ask before you install anything:
+
+| Provider (`tee_provider`) | In plain words | Trust level | Setup |
+|---|---|---|---|
+| **Tinfoil (`tinfoil`), recommended** | Your Mac checks the sealed machine and encrypts first. Nobody in between can read it. $0/month, pay as you go. | `verified_e2ee_proxy` | `curl -fsSL https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh \| sh`, then run `tinfoil-proxy` (`http://127.0.0.1:3301/v1`). Key file: `~/.config/tinfoil/api-key` |
+| **Maple (`maple`)** | The same protection. Good if the user already pays for Maple ($20/month Pro). | `verified_e2ee_proxy` | Get `maple-proxy` from the `MaplePrivacyLabs/Maple` releases and run it (`http://127.0.0.1:8080/v1`). Key file: `~/.config/maple/api-key` |
+| **OpenRouter (`openrouter_tee`), fallback** | **OpenRouter can read the text before it reaches the sealed machine.** Fine for masked work, not for private files. | `provider_declared_tee` (`:tee`) or `policy_zdr` | No extra program. Key file: `~/.config/openrouter/api-key` |
+
+1. **The user saves the key, not you.** Ask them to copy their key and then paste this line into their own Terminal (macOS): `mkdir -p ~/.config/tinfoil && (umask 077; pbpaste > ~/.config/tinfoil/api-key) && chmod 600 ~/.config/tinfoil/api-key`
+2. Run `privacy-kit config set private_files_mode=tee_or_zdr tee_provider=tinfoil`, then [reload the service](#reload-after-a-settings-change).
+3. Run `privacy-kit doctor` to check the connection.
+
+If the connection stops, private files wait. Privacy Shield never sends them to a regular cloud AI instead. Custom host adapters can also use **NEAR AI Cloud** (`cloud.near.ai`).
+
+## Mail, chats, calendar, and other tools
+
+Follow `docs/custom-tools.md`. There are two safe patterns:
+
+- **Pattern A, private AI only:** the tool may read raw data, but only with Local AI or a Verified E2EE provider (Tinfoil or Maple). Nothing readable reaches a regular cloud AI.
+- **Pattern B, cloud AI:** a small wrapper on this computer (`PrivacyMcpHandlers`) masks and leak-checks each result with the same session (`AirlockSession`, `verify_no_outbound_leaks`). Sending and changing go through `propose_action`, so the user approves each one.
+
+Never give a cloud model a raw mail, chat, or database tool, and never run one inside the offline sandbox.
+
+## Optional network monitor (macOS)
+
+**[LuLu](https://objective-see.org/products/lulu.html)** (free, open source) or **Little Snitch** shows and blocks outgoing connections for each app. The user installs it. It adds to Privacy Shield and does not replace it.

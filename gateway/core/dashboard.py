@@ -1871,9 +1871,15 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .status-strip { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; margin-top: 6px; padding: 6px 4px 0; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--muted); }
 .status-strip span { display: inline-flex; align-items: center; gap: 6px; } .status-strip .live .dot { color: var(--good); } .status-strip .ask { color: var(--ask); }
 
-.stage-bar { position: sticky; top: 0; z-index: 8; margin: 0 0 8px; padding: 6px 0; background: var(--bg); }
+.stage-bar { position: sticky; top: 0; z-index: 8; margin: 0 0 8px; padding: 6px 0; background: var(--bg); container-type: inline-size; }
 .stage-nav { display: flex; flex-wrap: wrap; gap: 4px; }
-.stage-nav a { flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 34px; padding: 3px 10px 3px 8px; border-radius: 8px; color: var(--muted); font-size: 13px; font-weight: 600; text-decoration: none; white-space: nowrap; transition: background .15s, color .15s; }
+.stage-nav a { flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 34px; padding: 3px 5px 3px 4px; border-radius: 8px; color: var(--muted); font-size: 13px; font-weight: 600; text-decoration: none; white-space: nowrap; transition: background .15s, color .15s; }
+/* Cloud privacy is not a sixth stage, so a hairline keeps it apart. */
+.stage-nav .cp { position: relative; margin-left: 9px; } .stage-nav .cp::before { content: ""; position: absolute; inset: 9px auto 9px -7px; border-left: 1px solid var(--border); }
+.cp > .i { width: 16px; height: 16px; } .cp .badge { padding: 0 6px; font-variant-numeric: tabular-nums; }
+/* No room for one line: two even rows. On a phone the links are smaller and wrap, so nothing hides behind a sideways scroll. */
+@container (max-width: 779px) { .stage-nav { display: grid; grid-template-columns: repeat(3, auto); gap: 2px; } .stage-nav a { min-height: 32px; } .stage-nav .cp { margin-left: 0; } .stage-nav .cp::before { display: none; } }
+@container (max-width: 440px) { .stage-nav { display: flex; } .stage-nav a { gap: 3px; padding: 2px; font-size: 12px; } .stage-nav a .num { width: 16px; height: 16px; font-size: 10.5px; } .cp > .i { display: none; } .cp .badge { padding: 0 5px; font-size: 11px; } }
 
 .stage, .card { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 9px 18px 4px; }
 .stage + .stage { margin-top: 10px; } .card { padding-top: 0; }
@@ -2053,8 +2059,9 @@ dialog.askbox { width: min(460px, calc(100vw - 28px)); padding: 18px 20px 16px; 
 .toast { position: fixed; left: 50%; bottom: 22px; z-index: 80; max-width: calc(100vw - 32px); padding: 9px 16px; border-radius: 10px; background: var(--tape); color: var(--tape-ink); font-size: 13.5px; font-weight: 600; box-shadow: var(--float); opacity: 0; transform: translate(-50%, 10px); pointer-events: none; transition: opacity .18s, transform .18s; } .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; margin-top: 26px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--muted); }
 
+@media (max-width: 1270px) { html { scroll-padding-top: 84px; } }  /* The stage bar has two rows. */
 @media (max-width: 1180px) { .cnt .line { white-space: normal; } .cnt .dot, .cnt .ch { flex: none; } }
-@media (max-width: 1100px) { .workbench { grid-template-columns: 360px minmax(0, 1fr); gap: 16px; } .modes { grid-template-columns: minmax(0, 1fr); } .stage-nav { gap: 2px; } .stage-nav a { gap: 5px; padding: 3px 5px 3px 4px; } }
+@media (max-width: 1100px) { .workbench { grid-template-columns: 360px minmax(0, 1fr); gap: 16px; } .modes { grid-template-columns: minmax(0, 1fr); } }
 /* One column: the tabs stay on top, then the summary, then the content. Nothing sticks over the page. */
 @media (max-width: 979px) {
   .workbench { grid-template-columns: minmax(0, 1fr); gap: 12px; } .rail { position: static; } #rail { max-height: none; overflow: visible; } svg.arch { max-height: 640px; }
@@ -2070,7 +2077,6 @@ dialog.askbox { width: min(460px, calc(100vw - 28px)); padding: 18px 20px 16px; 
   .wrap { padding: 12px 14px 48px; } .stage, .card { padding-left: 13px; padding-right: 13px; }
   .tab-btn { flex: 1 1 auto; padding: 4px; font-size: 14px; } .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .facts { grid-template-columns: minmax(0, 1fr); } .jumps a .d { display: none; }
   .header-actions { width: 100%; } .header-actions .btn-agent { flex: 1 1 auto; }
-  .stage-nav { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin-inline: -14px; padding-inline: 14px; } .stage-nav a { flex: none; }
   .setup-h { flex-wrap: wrap; padding: 11px 10px 9px 14px; } .setup-h > .i { display: none; } .setup-h .btn-agent { order: 3; flex: 1 1 100%; } .sr-l, .sr-r { padding-left: 14px; padding-right: 14px; } .setup-f { padding: 10px 14px; } .setup-f > * { flex: 1 1 auto; }
   .ttl > h3 { max-width: calc(100% - 26px); } .ex, .tl, .fields, .cnts { grid-template-columns: minmax(0, 1fr); }
   .tool { grid-template-columns: 34px minmax(0, 1fr); } .tool > .seg, .tool-x { grid-column: 1 / -1; } .tool > .seg { margin-top: 7px; }
@@ -2080,6 +2086,7 @@ dialog.askbox { width: min(460px, calc(100vw - 28px)); padding: 18px 20px 16px; 
   .feed > li { grid-template-columns: minmax(0, 1fr); } .feed .end { justify-items: start; grid-auto-flow: column; justify-content: start; align-items: center; gap: 12px; }
   .guide-r .btn-primary { flex: 1 1 100%; min-height: 38px; } .fold-h .end { flex-basis: 100%; margin-left: 0; }
 }
+@media (max-width: 374px) { .stage-bar { position: static; } }  /* Three rows: too high to stay in view. */
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 """
 
@@ -2110,7 +2117,7 @@ _DASHBOARD_JS = r"""
 
   // The project page comes from the installed package. A checkout that is not installed has none, so the text then stays general.
   var REPO = /^https:/.test(safeUrl(D.repo_url)) ? safeUrl(D.repo_url).replace(/\/$/, "") : "";
-  var AGENT_PROMPT = "Read `" + (REPO ? REPO + "/blob/main/llms-install.md` first" : "llms-install.md` in the `ai-privacy-kit` folder first") + " and follow its strict rules. Install `ai-privacy-kit[recommended]` directly from " + (REPO ? "`" + REPO + "`" : "that folder") + ", run `privacy-kit setup --yes --no-open --no-service` (or `privacy-kit init --yes` followed by `privacy-kit doctor && privacy-kit selftest`), summarize the pass/fail results, and stop for my approval before onboarding folders, installing the background service, or editing any agent config.";
+  var AGENT_PROMPT = "Help me install and set up Privacy Shield using `" + (REPO ? REPO + "/blob/main/llms-install.md`" : "llms-install.md` in the `ai-privacy-kit` folder") + ". Walk me through it one step at a time in plain English (no jargon), explain what you did, and ask before each change.";
   var HOSTNAME = (typeof location !== "undefined" && location && typeof location.hostname === "string") ? location.hostname.toLowerCase() : "";
   var REMOTE = Boolean(HOSTNAME && HOSTNAME !== "127.0.0.1" && HOSTNAME !== "localhost" && HOSTNAME !== "::1" && HOSTNAME !== "[::1]");
   var THIS_MAC = REMOTE ? "the host Mac" : "this Mac";
@@ -2463,6 +2470,11 @@ _DASHBOARD_JS = r"""
     var r = retention();
     return r.mine.length ? badge(r.done === r.mine.length ? "good" : "ask", r.done + " / " + r.mine.length + " done") : r.known ? badge("good", "Nothing to do", "check") : "";
   }
+  // The same status in a few words, for the stage bar and the map. It is empty when no provider is known.
+  function retShort() {
+    var r = retention();
+    return !r.mine.length ? "" : retReady() ? "done" : r.done < r.mine.length ? r.done + "/" + r.mine.length + " done" : plural(r.fix, "fix", "fixes") + " left";
+  }
   // Saving, fixing and checking need the gateway, so these buttons are off in a preview.
   function retOff() { return !LIVE || U.busy.retcheck || U.busy.retfix ? " disabled" : ""; }
   function retCheck() { return '<button type="button" class="btn sm"' + act("retcheck") + retOff() + ">" + (U.busy.retcheck ? "Checking\u2026" : "Check") + "</button>"; }
@@ -2511,6 +2523,7 @@ _DASHBOARD_JS = r"""
     { short: "Review & Apply", title: "Review & Apply", info: "Edits are made in the safe copy. Real names are restored only when you approve." }
   ];
   var BODY = [null, stage1, stage2, stage3, stage4, stage5];
+  var CLOUD = 6;  // `U.spy` when the cloud privacy card below the five stages is the current part.
   var EDGE_STAGE = { copy: 2, conn: 3, work: 4, ask: 4, reply: 4, cloud: 4, enclave: 4, ret: 5, home: 5 };
   function clip(s, n) { return s.length > n ? s.slice(0, n - 1) + "\u2026" : s; }
   // Where normal prompts go: masked to Frontier AI, or only to a private engine.
@@ -2522,7 +2535,8 @@ _DASHBOARD_JS = r"""
     function N(n, r) { return '<circle class="nb" cx="' + (r[0] + 1) + '" cy="' + (r[1] + 1) + '" r="9.5"></circle>' + T(r[0] + 1, r[1] + 5.2, "n", String(n), "middle"); }
     function B(r, i, title, lines, n, c) { return R(r, "bx " + (c || "")) + G(i, r[0] + 9, r[1] + 10, 15, "m") + T(r[0] + 28, r[1] + 22, "h", title) + lines.map(function (t, k) { return T(r[0] + 12, r[1] + 41 + k * 16, "s", t); }).join("") + (n ? N(n, r) : ""); }
     var now = U.spy;
-    function node(n, label, parts) { return '<g class="node' + (n === now ? " now" : "") + '" role="link" tabindex="0" data-act="stage" data-v="' + n + '" aria-label="Go to stage ' + n + ", " + escHtml(STAGES[n].short) + ". " + escHtml(label) + '">' + parts + "</g>"; }
+    function spot(n, action, label, parts) { return '<g class="node' + (n === now ? " now" : "") + '" role="link" tabindex="0"' + action + ' aria-label="' + escHtml(label) + '">' + parts + "</g>"; }
+    function node(n, label, parts) { return spot(n, act("stage", n), "Go to stage " + n + ", " + STAGES[n].short + ". " + label, parts); }
     function wire(k, d, t, b, both) {
       var hot = EDGE_STAGE[k] === now, m = "url(#mk-" + (hot ? "now" : "dim") + ")";
       return '<g class="wire' + (hot ? " now" : "") + '"><path class="ln" d="' + d + '" marker-end="' + m + '"' + (both ? ' marker-start="' + m + '"' : "") + "></path>" + (t ? T(t[0], t[1], "e", t[2], t[3]) : "") + (b ? '<circle class="nb" cx="' + b[0] + '" cy="' + b[1] + '" r="10"></circle>' + G(b[2], b[0] - 6.5, b[1] - 6.5, 13, "w") : "") + "</g>";
@@ -2533,20 +2547,21 @@ _DASHBOARD_JS = r"""
     var where = !ok ? "Wait " + ON_HOST : tee ? "Private Cloud AI" : "Local AI only", masked = !autoMask() ? "names plain" : finds() ? "names masked" : "labeled names masked";
     function hand(i) { var m = missing(TOOLS[i])[0]; return !m ? lookup(modes, toolNow(TOOLS[i]), "off") : m === "perm" ? "needs OK" : "needs setup"; }
     var waiting = toolsOn().filter(function (t) { return missing(t).length; }).length, count = toolsOn().length;
-    var P = [29, 128, 186, 42], small = [20, 598, 186, 54], right = [214, 598, 186, 54], wide = [20, 598, 380, 54], out, wires = "", head = "Secrets blocked \u00b7 " + masked + " \u00b7 " + words + " on list";
+    var cloud = lane === "off" ? retShort() : "", tall = cloud ? 66 : 54;  // The cloud box is higher when it has a second line.
+    var P = [29, 128, 186, 42], small = [20, 598, 186, tall], right = [214, 598, 186, tall], wide = [20, 598, 380, tall], out = "", front = "", wires = "", head = "Secrets blocked \u00b7 " + masked + " \u00b7 " + words + " on list";
     if (lane === "local") out = B(tee ? right : wide, "cloud", tee ? "Regular cloud AI: off" : "Cloud AI: off", ["prompts stay " + ON_HOST], 0, "dim");
     else if (lane === "tee") out = B(wide, "tee", "Private Cloud AI (TEE)", [ready("tee") ? "all prompts, encrypted " + ON_HOST : legacyTee() ? "all prompts, not verified by " + THIS_MAC : "not checked yet"], 0);
-    else out = B(tee ? right : wide, "cloud", "Frontier (Masked)", ["sees stand-ins only"], 0);
+    else front = spot(CLOUD, act("retention"), "Go to Minimal Cloud Data Retention. Frontier (Masked) sees stand-ins only." + (cloud ? " Cloud privacy: " + cloud + "." : ""), B(tee ? right : wide, "cloud", "Frontier (Masked)", ["sees stand-ins only"].concat(cloud ? "cloud privacy: " + cloud : []), 0) + G("right", 376, 609, 13));
     if (tee && lane !== "tee") { out += B(small, "tee", "Private Cloud (TEE)", ["private files, encrypted"], 0); wires += wire("enclave", "M190 544V595", [181, 575, "private files", "end"], null, 1); }
     if (lane !== "local") wires += wire("cloud", "M300 544V595", [311, 575, lane === "tee" ? "masked" : "stand-ins only"], null, 1);
-    return '<svg class="arch" viewBox="0 0 420 660" role="group" aria-label="Privacy Shield flow with five stages"><defs>' + ["dim", "now"].map(function (k) { return '<marker id="mk-' + k + '" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="mk-' + k + '" d="M0 0L10 5L0 10z"></path></marker>'; }).join("") + "</defs>" +
+    return '<svg class="arch" viewBox="0 0 420 ' + (606 + tall) + '" role="group" aria-label="Privacy Shield flow with five stages"><defs>' + ["dim", "now"].map(function (k) { return '<marker id="mk-' + k + '" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="mk-' + k + '" d="M0 0L10 5L0 10z"></path></marker>'; }).join("") + "</defs>" +
       node(1, "Secrets always blocked, " + words + " on your blocklist", R([11, 11, 398, 508], "frame", 14) + G("shield", 26, 19, 18, "m") + T(50, 33, "h", "Privacy Shield \u00b7 " + ON_HOST) + R([24, 41, 34 + head.length * 6.15, 23], "tag", 11) + G("lock", 31, 45, 14, "m") + T(50, 57, "s", head) + N(1, [11, 11])) +
       node(2, dirs + ". Private files: " + where, B([20, 74, 204, 104], "folder", "Your folders", [clip(dirs, 29)], 2) + R(P, "sp", 10) + G(tee ? "tee" : ok ? "chip" : "lock", 38, 141, 16, "m") + T(61, 145, "s", "Private files") + T(61, 162, "h", where)) +
       node(4, "Your AI agent in an offline sandbox, then the Final Outbound Guard",
         R([20, 306, 380, 110], "jail", 12) + G("box", 54, 313, 16, "b") + T(75, 326, "j", "Full Sandbox, offline") + T(236, 326, "x", "\u2715 internet") + B([30, 338, 196, 66], "term", "Your AI agent", ["works on a masked copy", cfg("sandbox_allow_subagents") !== false ? "subagents allowed" : "no subagents"], 0) + N(4, [20, 306]) +
         B([20, 456, 96, 56], "user", "You", ["your prompt"], 0) + B([164, 456, 236, 84], "gate", "Final Outbound Guard", ["last check " + ON_HOST, "blocks any surviving secret", "always on"], 0) + out) +
       node(3, count + " of 5 on", B([238, 74, 162, 104], "plug", "Safe Tools", [], 3) + T(390, 96, "s", waiting ? count - waiting + " ready" : count + " on", "end") + TOOLS.map(function (t, i) { return G(t.ico, 250 + i * 29, 103, 18, toolNow(t) === "off" || missing(t).length ? "o" : "m"); }).join("") + T(250, 139, "s", "Web: " + web) + T(250, 154, "s", "Browser: " + hand(3)) + T(250, 169, "s", "Desktop: " + hand(4)) + B([236, 338, 154, 66], "plug", "Tool results", ["local or logged-out,", "then masked"], 0)) +
-      node(5, "Safety scan " + (scanOn() ? "on" : "off"), B([20, 208, 170, 70], "loop", "Review & Apply", edits ? ["you approve first", "safety scan: " + (scanOn() ? "On" : "Off")] : ["read-only mode", "no edits"], 5)) +
+      node(5, "Safety scan " + (scanOn() ? "on" : "off"), B([20, 208, 170, 70], "loop", "Review & Apply", edits ? ["you approve first", "safety scan: " + (scanOn() ? "On" : "Off")] : ["read-only mode", "no edits"], 5)) + front +
       T(20, 539, "s", "Outside " + THIS_MAC) +
       wire("copy", "M208 178V335", [224, 232, "masked copy"], [208, 228, "shield"]) + wire("conn", "M350 178V335", [334, 264, "masked", "end"], [350, 260, "shield"]) +
       (edits ? wire("ret", "M46 338V281", [55, 297, "edits"]) + wire("home", "M46 208V181", [55, 198, "real names back"]) : "") +
@@ -2559,10 +2574,14 @@ _DASHBOARD_JS = r"""
     return '<figure class="loop" aria-label="Flow map">' + mapSvg() +
       '<div class="status-strip"><span class="' + (h[0] || "live") + '"><span class="dot"></span>Local AI: ' + escHtml(h[1].toLowerCase()) + '</span><span><span class="dot"></span>Today: ' + t.items.toLocaleString("en-US") + " masked, " + t.blocked + ' blocked</span></div></figure>';
   }
+  function cloudJump() {
+    var cloud = retShort();
+    return '<a class="cp" href="#retention"' + act("retention") + (U.spy === CLOUD ? ' aria-current="true"' : "") + ' aria-label="Cloud privacy' + (cloud ? ", " + escHtml(cloud) : "") + '">' + ic("cloud") + "Cloud privacy" + (cloud === "done" ? badge("good", "", "check") : cloud ? badge("ask", cloud.replace(" done", "")) : "") + "</a>";
+  }
   function config() {
-    return '<div class="stage-bar"><nav class="stage-nav" id="stage-nav" aria-label="Go to stage">' + [1, 2, 3, 4, 5].map(function (n) {
+    return '<div class="stage-bar"><nav class="stage-nav" id="stage-nav" aria-label="Go to section">' + [1, 2, 3, 4, 5].map(function (n) {
         return '<a href="#stage-' + n + '"' + act("stage", n) + (U.spy === n ? ' aria-current="true"' : "") + '><span class="num">' + n + "</span> " + escHtml(STAGES[n].short) + "</a>";
-      }).join("") + "</nav></div>" +
+      }).join("") + cloudJump() + "</nav></div>" +
       [1, 2, 3, 4, 5].map(function (n) {
         return '<section class="stage" data-stage="' + n + '" id="stage-' + n + '" aria-labelledby="stage-t-' + n + '"><div class="stage-head"><span class="num' + (U.spy === n ? " now" : "") + '" aria-hidden="true">' + n + '</span><h2 id="stage-t-' + n + '" tabindex="-1">' + escHtml(STAGES[n].title) + "</h2>" + info("s" + n, STAGES[n].short, STAGES[n].info) + '</div><div class="stage-body">' + BODY[n]() + "</div></section>";
       }).join("") + retentionCard();
@@ -3027,12 +3046,18 @@ _DASHBOARD_JS = r"""
     set({ modal: false, adding: "", guide: "", prompt: false }); focusOn("#setup-open");
   }
   // The parts that the left column or the stage bar marks. While a link scrolls the page, the chosen part stays marked.
-  var SPOTS = { config: ".stage", advanced: ".adv" }, pinned = false, pinTimer;
+  var SPOTS = { config: ".stage, #retention[open]", advanced: ".adv" }, pinned = false, pinTimer;
   function unpinSoon() { clearTimeout(pinTimer); pinTimer = setTimeout(function () { pinned = false; }, 180); }
   function showStage(n, how) {
     set({ tab: "config", spy: n }); pinned = true; unpinSoon();
     byId("stage-" + n).scrollIntoView({ block: "start", behavior: how || smooth() });
-    var nav = byId("stage-nav"); if (nav.scrollWidth > nav.clientWidth) nav.scrollLeft = nav.children[n - 1].offsetLeft - nav.offsetLeft - 40;
+  }
+  // The card is folded, so each link to it also opens it. The summary holds the heading, and a screen reader says both.
+  function showRetention(how) {
+    if (U.modal) closeSetup();
+    set({ tab: "config", spy: CLOUD }); pinned = true; unpinSoon();
+    var card = byId("retention"); card.open = true;
+    card.querySelector("summary").focus({ preventScroll: true }); card.scrollIntoView({ block: "start", behavior: how || smooth() });
   }
   function showPlace(n) {
     set({ spy: n }); pinned = true; unpinSoon();
@@ -3058,6 +3083,7 @@ _DASHBOARD_JS = r"""
     // The new tab starts at its top, but the tabs stay where you clicked them.
     tab: function (v) { set({ tab: v, guide: "", spy: 1 }); window.scrollTo(0, Math.min(window.scrollY, byId("workbench").offsetTop)); if (v === "activity") loadActivity(); },
     stage: function (v, k, node, e) { if (e) e.preventDefault(); showStage(Number(v)); },
+    retention: function (v, k, node, e) { if (e) e.preventDefault(); showRetention(); },
     jump: function (v, k, node, e) { e.preventDefault(); showPlace(Number(v)); },
     copy: function (v) { copyText(v, U.bug && v === U.bug.markdown ? "report" : ""); },
     guide: openGuide,
@@ -3195,7 +3221,7 @@ _DASHBOARD_JS = r"""
   document.addEventListener("keydown", function (e) {
     var at = e.target && e.target.closest ? e.target : document.body, node = at.closest("g.node");
     U.touched = true;
-    if (node && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); showStage(Number(node.getAttribute("data-v"))); return; }
+    if (node && (e.key === "Enter" || e.key === " ")) { ACTS[node.getAttribute("data-act")](node.getAttribute("data-v"), "", node, e); return; }
     if (e.key === "Escape") {
       if (byId("ask").open || document.querySelector(".pop:popover-open")) return;
       if (U.adding) set({ adding: "" }); else if (U.guide) set({ guide: "" }); else if (U.prompt) set({ prompt: false }); else if (U.modal) { e.preventDefault(); closeSetup(); }
@@ -3221,7 +3247,7 @@ _DASHBOARD_JS = r"""
     if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) found = spots.length;
     if (found !== U.spy) set({ spy: found });
   }, { passive: true });
-  window.addEventListener("hashchange", function () { if (location.hash === "#setup") openSetup(); });
+  window.addEventListener("hashchange", function () { if (location.hash === "#setup") openSetup(); if (location.hash === "#retention") showRetention(); });
   var seenAt = Date.now();
   document.addEventListener("visibilitychange", function () { if (!document.hidden && Date.now() - seenAt > 15000) { seenAt = Date.now(); refresh(); } });
 
@@ -3231,8 +3257,11 @@ _DASHBOARD_JS = r"""
   U.skip = LIVE && kept("tools-skipped") === "1";
   render();
   if (location.hash === "#setup") openSetup();
+  if (location.hash === "#retention") showRetention("auto");
   loadFolders().then(function (known) {
     render();
+    // This link goes to one card. The folders above it just changed the page height, so go there again unless you moved on.
+    if (location.hash === "#retention") { if (U.spy === CLOUD && !U.touched) showRetention("auto"); return; }
     // A new install has no folders yet. The setup then opens once, unless you closed it before or already started.
     if (LIVE && known && !folders.items.length && !U.touched && !kept("setup-dismissed")) openSetup();
   });
