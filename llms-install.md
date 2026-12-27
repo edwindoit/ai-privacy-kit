@@ -1,6 +1,6 @@
 # Privacy Shield Setup Guide for AI Agents (`ai-privacy-kit`)
 
-You are the user's setup guide. Install and start Privacy Shield, show the user **one** checklist, set up what they pick in **one** pass, and hand over to the Dashboard. You do the tricky downloads and wiring. The Dashboard is where the user fine-tunes.
+You are the user's setup guide. Install and start Privacy Shield, show the user **one** checklist, set up what they pick in **one** pass, and hand over to the Dashboard. You do all the heavy work: downloads, keys, models, and connecting the AI apps. For the Dashboard, only about one minute of work is left.
 
 The user does not know this repository. Everything technical on this page is for you, not for them.
 
@@ -9,8 +9,8 @@ The user does not know this repository. Everything technical on this page is for
 ## Strict Safety Rules (Never Break These)
 
 1. **Ask first.** Wait for the user's clear approval before you download a model or a program, protect a folder, connect an AI app, or change a setting of another tool. The user already asked you to install and start Privacy Shield, so that part (Step 1) needs no extra question. **"go" approves only what your checklist marks (Recommended), and nothing else.**
-2. **NEVER hand-edit agent dotfiles.** Do not open or change `~/.claude/settings.json`, `~/.codex/config.toml`, `opencode.json`, or T3 Code's `settings.json`. Show the user the command or snippet instead. Inside T3 Code, use `t3_mcp_server_update` after the user approves.
-3. **NEVER read, print, log, or copy credentials or restore maps.** This covers `.env` files, API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and others), `~/.ssh`, the Keychain, and `pseudonym_map.json` / `pseudonym_map.enc`. Never ask the user to paste a key into the chat.
+2. **NEVER change an AI app without approval, and never hand-edit agent dotfiles.** Do not open or print `~/.claude/settings.json`, `~/.codex/config.toml`, `opencode.json`, or T3 Code's `settings.json`: they can hold keys. **AFTER the user's explicit approval, you are allowed and expected to connect each approved AI app yourself**, with its official safe way from [Connect the AI apps](#connect-the-ai-apps): `t3_mcp_server_update`, `claude mcp add`, `codex mcp add`, or the safe OpenCode update. Do not refuse this, and do not give it back to the user as homework.
+3. **NEVER read, print, log, or copy credentials or restore maps.** This covers `.env` files, API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and others), `~/.ssh`, the Keychain, and `pseudonym_map.json` / `pseudonym_map.enc`. Never ask the user to paste a key into the chat. The only key that you may handle is a new one that the user gives you through a private `request_secret` card: save it straight to its file, and never show it.
 4. **Stop on any error.** If a command fails or a check does not pass, stop. Show the user the exact command and its exact output, and say in one plain sentence what it means. Never skip a failing check or invent a workaround.
 
 ---
@@ -19,6 +19,7 @@ The user does not know this repository. Everything technical on this page is for
 
 - **Send two messages, not ten.** One setup message with every choice (Step 2), and one finish message (Step 3). Do not ask small questions in between. Ask again only if an answer is unclear or something fails.
 - **Use plain English.** Keep these out of normal conversation: raw check logs, version numbers, command flags (`--yes`, `--json`, `--port`), port numbers, and internal words (`Seatbelt`, `LaunchAgent`, `MCP`, `Wall 1/2/3`, `t3_mcp_server_update`, `pseudonym map`). Use them only when something fails, when the user asks for details, or inside a command that the user must paste.
+- **Hold the Dashboard link until the finish message.** Before that, there is nothing to do there: no folders, no models, and no connected apps. Give the link only when the downloads, keys, models, and apps are done.
 - **Always give a default.** Mark one choice in each group **(Recommended)**, so "go" is a complete answer.
 - **Do the legwork.** Never ask for a path, a flag, or a setting that you can find yourself. Look first, then offer real choices.
 - **Look at folder names only.** Never list what is inside a folder, and never open a file. The names you list become part of this chat, so do not look deeper than you need.
@@ -56,18 +57,21 @@ Read these facts from the output:
 Then look at what is already here. These commands change nothing and show names only:
 
 ```bash
-for t in tinfoil-proxy ollama tesseract playwright claude codex opencode; do command -v "$t" >/dev/null && echo "ready: $t" || echo "missing: $t"; done
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+for t in tinfoil-proxy ollama tesseract browse playwright claude codex opencode; do command -v "$t" >/dev/null && echo "ready: $t" || echo "missing: $t"; done
+[ -s ~/.config/tinfoil/api-key ] && echo "ready: Tinfoil key" || echo "missing: Tinfoil key"   # looks only if the file exists
 find ~/Projects ~/Documents ~/Desktop -mindepth 1 -maxdepth 1 -type d -not -name '.*' 2>/dev/null
 find ~/Projects ~/Documents ~/Desktop -maxdepth 3 -type d -name .obsidian 2>/dev/null   # the parent folder is an Obsidian vault
 ```
 
+- **Browser: look for OpenCode Browse (`browse`) first.** Look at `playwright` only when `browse` is missing. If `browse` is ready, never mention Playwright.
 - A place that does not exist is not an error. If macOS asks for access to Documents or Desktop, the user may say no. Then offer what you have.
 - Offer at most five folders. Put the one that the user most likely uses with AI first, and mark it **(Recommended)**.
 - Never offer the whole home folder, `~/Library`, or a folder that holds keys.
 
 ### Step 2 — Send One Setup Message, Then Wait
 
-Send **one** message with the progress line, how it works, and the checklist. Then stop and wait for the answer. On Linux, change the sandbox line as [Platforms](#platforms) says.
+Send **one** message with the progress line, how it works, and the checklist. Then stop and wait for the answer. Do not link the Dashboard yet. On Linux, change the sandbox line as [Platforms](#platforms) says.
 
 **Say:**
 
@@ -78,11 +82,11 @@ Send **one** message with the progress line, how it works, and the checklist. Th
 > **How it works**
 > - **Your folders get a safe copy.** Names become stand-ins. Secrets and **Sensitive files**, like health, tax, and banking, stay out of regular cloud AI.
 > - **Protected chats run inside an offline sandbox.** It has no access to your disk or the internet. Edits wait for your approval before your real files change.
-> - **Safe Tools are the bridge.** The sandbox has no internet, screen, or raw files. Safe Tools bring in web search, images, spreadsheets, and browser or desktop actions from your Mac, with the results masked first.
+> - **Safe Tools are the bridge.** The sandbox has no internet, screen, or raw files. Safe Tools bring in only what your AI needs, with the results masked first.
 >
 > *This setup chat is a normal chat outside the sandbox, and it never reads what is in your files. The protection applies when you switch to a protected chat.*
 >
-> **Your checklist: reply "go" for everything marked (Recommended), or change any line.**
+> **Your checklist: reply "go" for everything marked (Recommended), or change any line.** I then set up all of it in one go, and you get the link to your Dashboard at the end.
 >
 > **A. Folders to protect** (I looked at the names only)
 > - Notes, an Obsidian vault **(Recommended)**
@@ -91,36 +95,42 @@ Send **one** message with the progress line, how it works, and the checklist. Th
 >
 > Large folders sync in the background with a live progress bar, so you can use Privacy Shield right away.
 >
-> **B. Sensitive files (health, tax, banking)**
-> - **(Recommended) Private Cloud AI via Tinfoil:** encrypted on your Mac before anything leaves. Frontier-grade quality, so your Sensitive files get full-strength answers. $0/mo, you pay only for what you use. I install the small `tinfoil-proxy` helper, and you add your own key.
-> - **Local AI only:** everything stays strictly on this Mac. A local model already runs here, so there is nothing to download.
+> **B. Sensitive files & Image Reader**
+> - **(Recommended) Private Cloud AI via Tinfoil:** one strong model, `gemma4-31b`, reads both your Sensitive files (health, tax, banking) and your images. Your Mac encrypts everything first, and only Tinfoil's sealed machine can open it. $0/mo, you pay only for what you use. I install the small `tinfoil-proxy` helper. For your key, a private card opens here, so the key never shows in this chat.
+> - **Local AI only:** everything stays strictly on this Mac. The quality depends on your local model.
 >
-> **C. Safe Tools & local helpers**
-> - Ready: web search, spreadsheets, and `tesseract` for reading text in images offline.
-> - Missing: `tinfoil-proxy`, for Private Cloud AI and for understanding images **(Recommended, comes with B)**.
-> - Missing: a browser helper, about 150 MB. You need it only if AI should view websites for you.
+> **C. Local AI for safety scans**
+> - **(Recommended) Ollama with `gemma4:12b`**, about 8 GB: before you accept an edit, a model checks it for hidden tricks. This scan runs strictly on your Mac, never in the cloud. Browser and Desktop Control use the same model.
+> - **Skip:** the instant built-in rules still check each edit.
 >
-> **D. Your AI apps**
-> - Connect the ones I found: Claude Code and Codex **(Recommended)**. I can also connect T3 Code or OpenCode.
+> **D. Safe Tools** (a protected chat has no internet, screen, or files of its own, so these safe versions take their place)
+> - Ready: Web Search, Image Reader, Safe Spreadsheets, and Document Reader.
+> - Ready: **Browser Control** with OpenCode Browse, which you already have. I turn it on as view only **(Recommended)**.
+> - Optional: **Desktop Control**, view only. For this, you allow Screen Recording and Accessibility in macOS.
+>
+> **E. Your AI apps**
+> - I connect all the apps that I found: T3 Code, Claude Code, Codex, and OpenCode **(Recommended)**. I add one entry to each app, and your other settings stay as they are.
 > - Optional: your own tools, like mail or chats, with the same protection.
 >
 > For example: "go", or "go, add client-work, and skip Codex".
 
 **Fill in the checklist with facts:**
 
-- **B, Tinfoil:** if `tinfoil-proxy` already runs, say so and leave out the install. **B, Local AI:** if no local model runs, offer to set up Ollama and give the real download size.
-- **C:** list only what is missing or ready on this computer. Leave out a helper that no choice needs.
-- **D:** name the apps that you found. Inside T3 Code, put T3 Code first.
-- Never ask whether to start the background service: it runs already. Leave out the privacy settings of AI accounts: they have their own checklist in the Dashboard, and Step 3 links to it.
+- **B:** `gemma4-31b` is the default model. It handles both Sensitive text files and images inside Tinfoil's encrypted enclave. If `tinfoil-proxy` or the key is already there, say so and leave out that part.
+- **C:** the edit safety scan uses only a local model, also when the user picks Tinfoil in B. If a local chat model already runs (LM Studio, `llama-server`, MLX, or Ollama), show it as ready and use it: no download. `gemma4:12b` needs about 16 GB of memory. On a smaller Mac, say that and mark **Skip** as (Recommended).
+- **D:** show each tool as ready or missing: Web Search, Image Reader, Safe Spreadsheets, Document Reader, Browser Control, and Desktop Control. If both `browse` and `playwright` are missing, offer Playwright for Browser Control as "Missing", with its real size (about 150 MB).
+- **E:** name all the apps that you found. Inside T3 Code, put T3 Code first.
+- Never ask whether to start the background service: it runs already. Leave out the privacy settings of AI accounts: only the user can switch them, and Step 3 links to them.
 
 ### Step 3 — Set It All Up, Then Hand Over to the Dashboard
 
-**Do every approved line in one pass, in this order.** A reload comes before the folders, so it never interrupts a sync.
+**Do every approved line in one pass, in this order.** Do not stop halfway to give the user a command that you can run yourself. A reload comes before the folders, so it never interrupts a sync.
 
-1. **Downloads:** [Private Cloud AI](#private-cloud-ai-tee-providers), [Local AI model](#local-ai-model), and [local helpers](#local-helpers).
-2. **Settings:** set all values with one `privacy-kit config set`, then [reload the service](#reload-after-a-settings-change) once.
-3. **AI apps:** inside T3 Code, [register it yourself](#if-you-are-running-inside-t3-code). For the other apps, put the one line or snippet from [Connect commands](#connect-commands) in the finish message.
-4. **Folders:** start each one in the background, so nothing freezes:
+1. **Downloads:** [Private Cloud AI](#private-cloud-ai-tee-providers), [Local AI model](#local-ai-model), and [local helpers](#local-helpers). Start the large model first, and do the next points while it loads.
+2. **Key:** inside T3 Code, ask for the Tinfoil key with `request_secret` ([how](#the-tinfoil-key)). Only that card needs the user.
+3. **Settings:** put all [settings for the choices](#settings-for-each-choice) in one `privacy-kit config set`, then [reload the service](#reload-after-a-settings-change) once.
+4. **AI apps:** [connect each approved app](#connect-the-ai-apps) yourself.
+5. **Folders:** start each one in the background, so nothing freezes:
 
 ```bash
 privacy-kit mirror onboard "/path/to/folder" --background --json
@@ -129,34 +139,36 @@ privacy-kit mirror list   # the exact project names
 
 If an older install does not know `--background`, run the same command without it. Never list the names of Sensitive files.
 
+6. **Check:** run `privacy-kit doctor`. Say "connected" only for what really answers. If a part fails, follow Safety Rule 4.
+
 **Say:**
 
 > **1. Installed & running ✓  →  2. Downloaded & wired ✓  →  3. Fine-tune in Dashboard**
 >
 > **Done**
-> - Your Notes folder syncs in the background. The Dashboard shows the live progress.
-> - Private Cloud AI is installed for your Sensitive files. They wait safely until you add your key.
+> - Your Notes folder syncs in the background, with a live progress bar in the Dashboard.
+> - Private Cloud AI is connected with `gemma4-31b`, for your Sensitive files and your images.
+> - Safety scans run on this Mac with `gemma4:12b`.
+> - Safe Tools are on, with Browser Control as view only.
+> - T3 Code, Claude Code, Codex, and OpenCode are connected.
 >
-> **Two things only you can do**
-> 1. Make a key in your Tinfoil account and copy it. Then paste this line in Terminal: `mkdir -p ~/.config/tinfoil && (umask 077; pbpaste > ~/.config/tinfoil/api-key) && chmod 600 ~/.config/tinfoil/api-key`
-> 2. Connect Claude Code with this line: `claude mcp add --scope user ai-privacy-kit -- privacy-kit mcp --allow-edits`
+> **What's left in the [Dashboard](http://127.0.0.1:8787/) (~1 min)**
+> 1. **Check your Sensitive files list** when the background sync is done: open **Folders** (stage 2) and select **Sensitive**.
+> 2. **Tick off [Cloud provider privacy](http://127.0.0.1:8787/#retention)** in **Agents & Guard** (stage 4). These are one-click switches on the websites of your AI providers, and the only ones that I cannot click for you.
 >
-> **Next: open your [Dashboard Quick-start](http://127.0.0.1:8787/#setup)**
-> - Review your Sensitive files and fine-tune each switch.
-> - Tick off [Cloud provider privacy](http://127.0.0.1:8787/#retention) in **Agents & Guard**, so AI companies do not train on your chats.
+> *You also chose Desktop Control: in macOS, open System Settings → Privacy & Security, and turn on **Python** under Screen Recording and Accessibility.*
 >
 > **How to start a protected chat**
-> - When the sync is done, open a **new** chat in your AI app and begin with *"Use Privacy Shield to work on my Notes folder."*
-> - This gives your AI the Safe Tools and a sealed place to work on the safe copy. The app itself keeps its normal access to your files and the internet, so it is not a full sandbox.
-> - A fully sandboxed T3 Code thread goes further: the whole AI agent runs inside the sandbox. That needs a T3 Code setup with Privacy Shield built in, which this setup does not add.
+> - Open a **new** chat in your AI app and begin with *"Use Privacy Shield to work on my Notes folder."* Your AI then gets the Safe Tools and a sealed place to work on the safe copy. The app itself keeps its normal access to your files and the internet, so it is not a full sandbox.
+> - **In T3 Code with a Privacy Shield Custom Frontend**, turn on **Privacy Shield** in the permissions menu at the bottom right. This goes further: the whole AI agent runs inside the sandbox.
 > - Your real files change only when you say so. To see the waiting edits, paste this in Terminal: `privacy-kit mirror diff --project notes`. To accept them: `privacy-kit mirror apply --project notes`.
 
-Leave out what the user skipped, and say what is not protected yet. If nothing is left for the user to do, leave out that part.
+Leave out what the user skipped, and say what is not protected yet. Show the Desktop Control line only if the user chose it, and the Custom Frontend line only inside T3 Code. If the user gave no key yet, say that Sensitive files wait safely until then, and how to add it.
 
 For you, not for the user:
 
 - **Never run `privacy-kit mirror diff`, `privacy-kit mirror apply`, `privacy-kit proposals show`, or `privacy-kit proposals apply` yourself.** They show real names or change real files. Let the user run them in their own Terminal.
-- **What `privacy-kit mcp --allow-edits` does:** it gives the app the Safe Tools and an offline workspace that holds only the masked copy. It does not take away the app's own file and web tools. In a fully sandboxed T3 Code thread (a host integration), the agent itself runs in the sandbox, so it has no other way out.
+- **What `privacy-kit mcp --allow-edits` does:** it gives the app the Safe Tools and an offline workspace that holds only the masked copy. It does not take away the app's own file and web tools. With the Privacy Shield toggle of a T3 Code Custom Frontend (a host integration), the agent itself runs in the sandbox, so it has no other way out. This kit does not contain that frontend, so never promise the toggle to a user who does not have it.
 - Edits from a connected app wait in `privacy-kit mirror diff`. Edits that a host integration stages wait in `privacy-kit proposals list`; the user then runs `privacy-kit proposals show <proposal_id>` and `privacy-kit proposals apply <proposal_id>`.
 - A chat sees the folders that were ready when it started. After a new folder or a new connection, the user opens a new chat.
 - After the user changes a real folder, `privacy-kit mirror sync --all` updates the safe copies.
@@ -219,33 +231,61 @@ The running service reads its settings when it starts. After `privacy-kit config
 - **macOS:** run `privacy-kit service install` again, with the same options as before.
 - **Linux:** run `systemctl --user restart ai-privacy-kit.service`.
 
-## Connect commands
+## Connect the AI apps
 
-`--allow-edits` gives the AI app the offline workspace. The app can then read and edit the **masked copy**. It never changes real files: only the user's own `mirror apply` or `proposals apply` does that. Without this flag, the app gets the safe search and table tools but cannot open the safe copy at all.
+Do this yourself for each app that the user approved (Safety Rule 2). `--allow-edits` gives the AI app the offline workspace. The app can then read and edit the **masked copy**. It never changes real files: only the user's own `mirror apply` or `proposals apply` does that. Without this flag, the app gets the safe search and table tools but cannot open the safe copy at all.
+
+**Claude Code and Codex** have their own command. It adds one entry and keeps all other settings:
 
 ```bash
-# Claude Code: paste into Terminal (works in all folders)
+# Claude Code (works in all folders)
 claude mcp add --scope user ai-privacy-kit -- privacy-kit mcp --allow-edits
 
-# Codex: paste into Terminal
+# Codex CLI
 codex mcp add ai-privacy-kit -- privacy-kit mcp --allow-edits
 ```
 
-OpenCode: the user adds this to their own `opencode.json`:
+If a command says that `ai-privacy-kit` already exists, that is not an error: keep the entry. If an app cannot find `privacy-kit`, use the full path that `command -v privacy-kit` prints. The user must open a new chat after connecting.
 
-```json
-{
-  "mcp": {
-    "ai-privacy-kit": {
-      "type": "local",
-      "command": ["privacy-kit", "mcp", "--allow-edits"],
-      "enabled": true
-    }
-  }
-}
+### OpenCode
+
+If `opencode mcp add --help` shows `--global`, use its own command:
+
+```bash
+opencode mcp add --global ai-privacy-kit -- privacy-kit mcp --allow-edits
 ```
 
-If the app cannot find `privacy-kit`, use the full path that `command -v privacy-kit` prints. The user must open a new chat after connecting.
+An older OpenCode asks questions there instead. Then use this safe update. It adds only the `ai-privacy-kit` entry, keeps all other settings, writes the file in one step with `0600` permissions, and prints nothing from it:
+
+```python
+import json, os, pathlib, tempfile
+
+folder = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or pathlib.Path.home() / ".config") / "opencode"
+path = folder / "opencode.json"
+stop = "STOP: nothing changed. Give the user the entry to add."
+if path.is_symlink() or (folder / "opencode.jsonc").exists():
+    raise SystemExit(stop)
+try:
+    config = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    config.setdefault("mcp", {}).setdefault(
+        "ai-privacy-kit",
+        {"type": "local", "command": ["privacy-kit", "mcp", "--allow-edits"], "enabled": True},
+    )
+except (ValueError, AttributeError):  # The file has comments, or a shape that this code does not know.
+    raise SystemExit(stop) from None
+folder.mkdir(parents=True, exist_ok=True)
+fd, new = tempfile.mkstemp(dir=folder)  # Only the user can read this file (0600).
+with os.fdopen(fd, "w", encoding="utf-8") as out:
+    json.dump(config, out, indent=2, ensure_ascii=False)
+os.replace(new, path)
+print("OpenCode is connected.")
+```
+
+If it stops, show the user the `ai-privacy-kit` entry from the code, to add under `"mcp"` in their own file.
+
+### Your own tools (optional)
+
+Mail, chats, a calendar, or a database: see [Mail, chats, calendar, and other tools](#mail-chats-calendar-and-other-tools).
 
 ## If You Are Running Inside T3 Code
 
@@ -254,18 +294,39 @@ If the app cannot find `privacy-kit`, use the full path that `command -v privacy
    - `command`: `"privacy-kit"`, `args`: `["mcp", "--allow-edits"]`.
    - If `privacy-kit` is not on `PATH`: `command`: the full path to the Python that runs it, `args`: `["-m", "gateway.v2_cli", "mcp", "--allow-edits"]`.
 3. This works the same for each provider in T3 Code, with an API key or a web login.
-4. Optional: a user with a compatible Privacy Shield frontend bundle can select it with **View → Use Custom Frontend…**.
+4. For the Tinfoil key, use `request_secret` ([how](#the-tinfoil-key)). Never send the user to Terminal for it.
+5. **Optional, T3 Code Custom Frontend:** a user who has a Privacy Shield Custom Frontend bundle can load it with **View → Use Custom Frontend…**. It adds the built-in Privacy Shield toggle to the permissions menu at the bottom right.
+
+## Settings for each choice
+
+Put everything that the user picked in **one** `privacy-kit config set` command, then [reload the service](#reload-after-a-settings-change) once.
+
+| Choice | Settings |
+|---|---|
+| B. Private Cloud AI via Tinfoil | `private_files_mode=tee_or_zdr tee_provider=tinfoil openweight_zdr_model=gemma4-31b` |
+| B. Local AI only | `private_files_mode=local_only` |
+| C. Ollama with `gemma4:12b` | `local_chat_url=http://127.0.0.1:11434 local_chat_model=gemma4:12b local_vision_url=http://127.0.0.1:11434 local_vision_model=gemma4:12b` |
+| D. Browser Control, view only | `browser_interaction_mode=read_only` |
+| D. Desktop Control, view only | `desktop_control_mode=inspect` |
+
+For example, for "go":
+
+```bash
+privacy-kit config set private_files_mode=tee_or_zdr tee_provider=tinfoil openweight_zdr_model=gemma4-31b local_chat_url=http://127.0.0.1:11434 local_chat_model=gemma4:12b local_vision_url=http://127.0.0.1:11434 local_vision_model=gemma4:12b browser_interaction_mode=read_only
+```
+
+Web Search, Image Reader, Safe Spreadsheets, Document Reader, and the safety scan are on by default.
 
 ## Local AI model
 
-Only after the user approved it. If Ollama is not installed, the user can get it from https://ollama.com. Then:
+Only after the user approved it. The edit safety scan of **Review & Apply** runs strictly on the user's computer and never uses cloud AI, so it needs a local model. Without one, only the instant built-in rules check the edits.
 
 ```bash
-ollama pull gemma4:12b
-privacy-kit config set private_files_mode=local_only local_chat_url=http://127.0.0.1:11434 local_chat_model=gemma4:12b
+brew install ollama && brew services start ollama   # only if Ollama is missing; without Homebrew: https://ollama.com
+ollama pull gemma4:12b                              # about 8 GB, reads text and images
 ```
 
-[Reload the service](#reload-after-a-settings-change). If the user already runs LM Studio, `llama-server`, or MLX, use that address and model name instead. Without a local model, Sensitive files stay safely paused on this computer.
+Then use the [settings](#settings-for-each-choice). If the user already runs LM Studio, `llama-server`, or MLX, use that address and model name instead. With "Local AI only" and no local model, Sensitive files stay safely paused on this computer.
 
 ## Local helpers
 
@@ -275,11 +336,13 @@ Install only what the user approved. On Linux, a command that needs `sudo` is fo
 |---|---|---|
 | `tinfoil-proxy` | Private Cloud AI, and understanding images | See [Private Cloud AI](#private-cloud-ai-tee-providers) |
 | `tesseract` | Reads text in images offline | `brew install tesseract` (Linux: package `tesseract-ocr`) |
-| Browser driver | Browser Control, off by default | `npm install -g playwright && playwright install chromium`, then `privacy-kit config set browser_interaction_mode=read_only` |
+| OpenCode Browse (`browse`) | Browser Control, first choice | Nothing to install if `browse` is there. `browse status` shows if its browser is connected |
+| Playwright | Browser Control, only if `browse` is missing | `npm install -g playwright && playwright install chromium` |
+| macOS permissions | Desktop Control | The user turns on **Python** in System Settings → Privacy & Security, under Screen Recording and Accessibility. You cannot do this for them |
 
 ## Private Cloud AI (TEE) Providers
 
-This is the recommended place for Sensitive files: strong enough for full-quality answers, and encrypted on the user's computer first. Install it only after the user approved it. If they ask for another provider, explain its trust level in plain words:
+This is the recommended place for Sensitive files and images: strong enough for full-quality answers, and encrypted on the user's computer first. The default model is **`gemma4-31b`**. Install it only after the user approved it. If they ask for another provider, explain its trust level in plain words:
 
 | Provider (`tee_provider`) | In plain words | Trust level | Setup |
 |---|---|---|---|
@@ -287,11 +350,25 @@ This is the recommended place for Sensitive files: strong enough for full-qualit
 | **Maple (`maple`)** | The same protection. Good if the user already pays for Maple ($20/month Pro). | `verified_e2ee_proxy` | Get `maple-proxy` from the `MaplePrivacyLabs/Maple` releases and run it (`http://127.0.0.1:8080/v1`). Key file: `~/.config/maple/api-key` |
 | **OpenRouter (`openrouter_tee`), fallback** | **OpenRouter can read the text before it reaches the sealed machine.** Fine for masked work, not for Sensitive files. | `provider_declared_tee` (`:tee`) or `policy_zdr` | No extra program. Key file: `~/.config/openrouter/api-key` |
 
-1. **The user saves the key, not you.** Ask them to copy their key and then paste this line into their own Terminal (macOS): `mkdir -p ~/.config/tinfoil && (umask 077; pbpaste > ~/.config/tinfoil/api-key) && chmod 600 ~/.config/tinfoil/api-key`
-2. Run `privacy-kit config set private_files_mode=tee_or_zdr tee_provider=tinfoil`, then [reload the service](#reload-after-a-settings-change).
-3. Run `privacy-kit doctor` to check the connection.
+1. Install `tinfoil-proxy` if it is missing, and save [the key](#the-tinfoil-key).
+2. If it does not run yet, start it in the background: `nohup tinfoil-proxy >/dev/null 2>&1 &`. It stops when the computer restarts. Tell the user that `tinfoil-proxy` starts it again.
+3. Use the [settings](#settings-for-each-choice), then run `privacy-kit doctor` to check the connection.
 
 If the connection stops, or there is no key yet, Sensitive files wait. Privacy Shield never sends them to a regular cloud AI instead. Custom host adapters can also use **NEAR AI Cloud** (`cloud.near.ai`).
+
+### The Tinfoil key
+
+The user makes the key in their own account: https://tinfoil.sh, then **Get Started** and **Inference API**.
+
+**Inside T3 Code**, do not send the user to Terminal, and never ask for the key in the chat. After the approval, call **`request_secret`** with the label "Tinfoil API key", a short reason, the `url` `https://tinfoil.sh`, and `delivery: "file"`. The user fills in a private card, and you get the path of a file. Save it without showing it:
+
+```bash
+mkdir -p ~/.config/tinfoil && install -m 600 "/path/from/request_secret" ~/.config/tinfoil/api-key
+```
+
+**In any other app**, the user copies the key and then pastes this line into their own Terminal (macOS): `mkdir -p ~/.config/tinfoil && (umask 077; pbpaste > ~/.config/tinfoil/api-key) && chmod 600 ~/.config/tinfoil/api-key`
+
+If the user closes the card, go on with the rest. Sensitive files wait safely until the key is there.
 
 ## Cloud provider privacy
 
