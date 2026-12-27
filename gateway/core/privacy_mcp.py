@@ -135,7 +135,9 @@ from .vision_reader import (
     VisionReaderError,
     VisionSecurityError,
     extract_image_markdown_context,
+    hard_scrub_extracted_text,
     load_image_bytes_safe,
+    normalize_vision_question_text,
     parse_image_policy_mode,
 )
 from .web_search import (
@@ -1799,6 +1801,179 @@ def _validate_comms_iso_date(raw: Any, field_name: str) -> str | None:
     return cleaned
 
 
+_TOOL_BLOCKED_ACTION_LABELS: Mapping[str, str] = {
+    "search_comms": "search communications",
+    "get_calendar": "read calendar events",
+    "search_threads": "search message threads",
+    "web_search": "run a web search",
+    "web_fetch": "fetch a web page",
+    "web_browse": "browse a website in the browser",
+    "desktop_act": "control a desktop application",
+    "analyze_table": "analyze a tabular data file",
+    "propose_action": "execute a host action",
+    "read_image": "read an image",
+    "sandbox_exec": "run a command in the sandbox",
+    "spawn_subagent": "spawn a subagent",
+}
+
+
+def _derive_blocked_action(
+    tool_name: str,
+    error_code: PolicyErrorCode,
+    extra: Mapping[str, Any] | None = None,
+) -> str:
+    """Build a concise, sanitized plain-English description of the blocked action."""
+    if extra and isinstance(extra.get("blocked_action"), str) and extra["blocked_action"].strip():
+        return sanitize_audit_text(extra["blocked_action"], max_length=160) or "perform the requested action"
+
+    safe_tool = sanitize_audit_text(tool_name, max_length=64) or "tool"
+    base = _TOOL_BLOCKED_ACTION_LABELS.get(safe_tool, f"run tool '{safe_tool}'")
+    reason_code = str(extra.get("reason_code") or "").strip().lower() if extra else ""
+
+    if safe_tool == "search_comms" and extra:
+        scope_val = str(extra.get("scope") or "").strip().lower()
+        if scope_val in ("personal", "all"):
+            base = "search personal communications"
+    elif safe_tool == "read_image" and reason_code == "strict_file_blocked":
+        base = "read a STRICT-protected image"
+    elif safe_tool == "propose_action" and extra:
+        raw_kind = str(extra.get("kind") or "").strip()
+        if raw_kind and _SAFE_ACTION_KIND_RE.fullmatch(raw_kind):
+            base = f"run host action '{raw_kind}'"
+    elif safe_tool == "desktop_act" and extra:
+        raw_act = str(extra.get("action") or "").strip()
+        if raw_act and re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", raw_act):
+            base = f"run desktop action '{raw_act}'"
+    elif error_code == "blocked_leak":
+        base = f"return output from '{safe_tool}'"
+
+    return sanitize_audit_text(base, max_length=160) or "perform the requested action"
+
+
+def _normalize_remediation_clause(remediation: str) -> str:
+    """Convert a remediation string into a clean inline imperative clause for a 1-sentence prompt."""
+    cleaned = sanitize_audit_text(remediation, max_length=320).strip()
+    if not cleaned:
+        return "review Privacy Control Center settings"
+    cleaned = cleaned.rstrip(".!? ")
+    # Make third-person agent instructions ("Ask the user to ...") direct to the user.
+    lowered = cleaned.lower()
+    for prefix in ("ask the user to ", "ask user to ", "prompt the user to "):
+        if lowered.startswith(prefix):
+            cleaned = cleaned[len(prefix) :].strip()
+            break
+    if len(cleaned) >= 2 and cleaned[0].isupper() and cleaned[1].islower():
+        # Preserve proper nouns like "Privacy Control Center" / "Seatbelt" / "Maximum Privacy".
+        first_word = cleaned.split(" ", 1)[0]
+        if first_word not in ("Privacy", "Control", "Maximum", "Seatbelt", "Workspace", "OpenRouter", "Tinfoil", "Maple"):
+            cleaned = cleaned[0].lower() + cleaned[1:]
+    return cleaned or "review Privacy Control Center settings"
+
+
+def _build_user_approval_prompt(
+    tool_name: str,
+    error_code: PolicyErrorCode,
+    blocked_action: str,
+    safe_message: str,
+    safe_remediation: str,
+    extra: Mapping[str, Any] | None = None,
+) -> str:
+    """Build a clear, leak-free 1-sentence prompt the agent should show verbatim to the user."""
+    if extra and isinstance(extra.get("user_approval_prompt"), str) and extra["user_approval_prompt"].strip():
+        custom = sanitize_audit_text(extra["user_approval_prompt"], max_length=420).rstrip(".!? ")
+        if custom:
+            return f"{custom}."
+
+    reason_code = str(extra.get("reason_code") or "").strip().lower() if extra else ""
+    msg_low = safe_message.lower()
+    rem_clause = _normalize_remediation_clause(safe_remediation)
+    rem_low = rem_clause.lower()
+
+    if error_code == "requires_confirmation":
+        if tool_name == "web_browse":
+            why = "browser access requires your approval"
+            how = (
+                rem_clause
+                if "allow" in rem_low or "approve" in rem_low or "confirm" in rem_low
+                else f"allow this browser action once or {rem_clause}"
+            )
+        elif tool_name == "desktop_act":
+            why = "desktop control requires your approval"
+            how = (
+                rem_clause
+                if "allow" in rem_low or "approve" in rem_low or "confirm" in rem_low
+                else f"allow this desktop action once or {rem_clause}"
+            )
+        elif tool_name == "propose_action":
+            why = "this host action requires explicit confirmation"
+            how = (
+                rem_clause
+                if "approve" in rem_low or "confirm" in rem_low
+                else f"approve the proposed host action ({rem_clause})"
+            )
+        elif tool_name == "search_comms":
+            why = "personal communications access is set to ask-first"
+            how = rem_clause
+        else:
+            why = "explicit user confirmation is required"
+            how = rem_clause
+        return f"I need your approval to {blocked_action} because {why}; to proceed, please {how}."
+
+    if error_code == "read_only_mode":
+        return (
+            f"I was blocked from trying to {blocked_action} because the sandbox is in read-only mode; "
+            f"to allow this, please {rem_clause}."
+        )
+
+    if error_code == "blocked_leak":
+        return (
+            f"I was blocked from trying to {blocked_action} because the outbound privacy guard detected sensitive data; "
+            f"to proceed safely, please {rem_clause}."
+        )
+
+    if error_code == "invalid_params":
+        if "not mounted" in msg_low or "mounted workspace" in rem_low:
+            how = (
+                rem_clause
+                if "privacy-kit mirror onboard" in rem_low
+                else f"onboard the folder with `privacy-kit mirror onboard` or {rem_clause}"
+            )
+            return (
+                f"I was blocked from trying to {blocked_action} because the requested folder is not mounted as a workspace; "
+                f"to allow this, please {how}."
+            )
+        return (
+            f"I could not {blocked_action} because the request parameters were rejected by policy; "
+            f"to proceed, please {rem_clause}."
+        )
+
+    # disabled_by_policy
+    if reason_code in ("local_only_lockdown", "local_only_policy"):
+        why = "local-only Maximum Privacy lockdown is active"
+    elif reason_code == "strict_file_blocked":
+        why = "the file is protected by STRICT privacy policy"
+    elif reason_code == "sandbox_exec_disabled":
+        why = "sandbox command execution is disabled by policy"
+    elif reason_code == "sandbox_unavailable":
+        why = "OS sandbox confinement is unavailable"
+    elif reason_code == "browser_domain_blocked":
+        why = "that website domain is blocked by browser policy"
+    elif reason_code == "desktop_app_blocked" or reason_code == "unverified_target_app":
+        why = "that desktop app is not allowed by desktop policy"
+    else:
+        why = "it is disabled by your current privacy policy"
+
+    how = rem_clause
+    if tool_name == "sandbox_exec" and reason_code in ("sandbox_exec_disabled", "sandbox_unavailable"):
+        if "propose_action" not in rem_low:
+            how = f"{rem_clause}, or approve a host command via `propose_action`"
+
+    return (
+        f"I was blocked from trying to {blocked_action} because {why}; "
+        f"to allow this, please {how}."
+    )
+
+
 def _structured_policy_error_json(
     error_code: PolicyErrorCode,
     message: str,
@@ -2524,6 +2699,136 @@ class PrivacyMcpHandlers:
             raise AirlockSecurityError("Local path detected after output bounding.")
         return bounded
 
+    def _build_safe_policy_notices(
+        self,
+        tool_name: str,
+        error_code: PolicyErrorCode,
+        message: str,
+        remediation: str,
+        *,
+        settings: ControlCenterSettings,
+        collector: _CallShieldCollector,
+        strip_signatures: bool = True,
+        extra: Mapping[str, Any] | None = None,
+        fallback_message: str | None = None,
+        fallback_remediation: str | None = None,
+    ) -> tuple[str, str, dict[str, Any]]:
+        """Scrub and build leak-free `(safe_msg, safe_rem, clean_extra)` with standardized notices.
+
+        NEVER falls back to raw/unscrubbed input when scrubbing strips text to empty or raises
+        `AirlockSecurityError` — always falls back to a safe static literal.
+        """
+        default_fallback_messages: dict[str, str] = {
+            "disabled_by_policy": f"{tool_name} is disabled by privacy policy.",
+            "read_only_mode": f"{tool_name} is disabled in read-only sandbox mode.",
+            "requires_confirmation": f"{tool_name} requires explicit user confirmation.",
+            "blocked_leak": f"{tool_name} output blocked by outbound privacy leak guard.",
+            "invalid_params": f"Invalid arguments for {tool_name}.",
+        }
+        static_msg = fallback_message or default_fallback_messages[error_code]
+        static_rem = fallback_remediation or "Review Privacy Control Center settings."
+        static_action = (
+            _TOOL_BLOCKED_ACTION_LABELS.get(tool_name)
+            or "perform the requested action"
+        )
+        static_rem_clause = _normalize_remediation_clause(static_rem)
+        static_approval = (
+            f"I was blocked from trying to {static_action} by privacy policy; "
+            f"to allow this, please {static_rem_clause}."
+        )
+
+        try:
+            scrubbed_msg = self._scrub_and_mask_text(
+                message,
+                settings=settings,
+                collector=collector,
+                strip_signatures=strip_signatures,
+                max_bytes=2048,
+            ).strip()
+            safe_msg = scrubbed_msg or static_msg
+        except AirlockSecurityError:
+            safe_msg = static_msg
+
+        try:
+            scrubbed_rem = self._scrub_and_mask_text(
+                remediation,
+                settings=settings,
+                collector=collector,
+                strip_signatures=True,
+                max_bytes=1024,
+            ).strip()
+            safe_rem = scrubbed_rem or static_rem
+        except AirlockSecurityError:
+            safe_rem = static_rem
+
+        clean_extra: dict[str, Any] = {}
+        if extra:
+            for k, v in extra.items():
+                if v is None:
+                    continue
+                if isinstance(v, (bool, int, float)):
+                    clean_extra[str(k)] = v
+                elif isinstance(v, str):
+                    if not v.strip():
+                        clean_extra[str(k)] = ""
+                    else:
+                        try:
+                            scrubbed_v = self._scrub_and_mask_text(
+                                v,
+                                settings=settings,
+                                collector=collector,
+                                strip_signatures=True,
+                                max_bytes=512,
+                            )
+                            clean_extra[str(k)] = scrubbed_v if scrubbed_v.strip() else "[redacted]"
+                        except AirlockSecurityError:
+                            clean_extra[str(k)] = "[redacted]"
+
+        raw_blocked_action = _derive_blocked_action(tool_name, error_code, clean_extra)
+        try:
+            scrubbed_action = self._scrub_and_mask_text(
+                raw_blocked_action,
+                settings=settings,
+                collector=collector,
+                strip_signatures=True,
+                max_bytes=256,
+            ).strip()
+            safe_blocked_action = (
+                sanitize_audit_text(scrubbed_action, max_length=160)
+                if scrubbed_action
+                else ""
+            ) or static_action
+        except AirlockSecurityError:
+            safe_blocked_action = static_action
+
+        raw_approval_prompt = _build_user_approval_prompt(
+            tool_name,
+            error_code,
+            safe_blocked_action,
+            safe_msg,
+            safe_rem,
+            clean_extra,
+        )
+        try:
+            scrubbed_approval = self._scrub_and_mask_text(
+                raw_approval_prompt,
+                settings=settings,
+                collector=collector,
+                strip_signatures=True,
+                max_bytes=1024,
+            ).strip()
+            safe_approval_prompt = (
+                sanitize_audit_text(scrubbed_approval, max_length=480)
+                if scrubbed_approval
+                else ""
+            ) or static_approval
+        except AirlockSecurityError:
+            safe_approval_prompt = static_approval
+
+        clean_extra["blocked_action"] = safe_blocked_action
+        clean_extra["user_approval_prompt"] = safe_approval_prompt
+        return safe_msg, safe_rem, clean_extra
+
     def _safe_policy_error(
         self,
         tool_name: str,
@@ -2538,53 +2843,16 @@ class PrivacyMcpHandlers:
         extra: Mapping[str, Any] | None = None,
     ) -> McpToolResult:
         """Build a guaranteed leak-free, masked structured policy error result."""
-        fallback_messages: dict[str, str] = {
-            "disabled_by_policy": f"{tool_name} is disabled by privacy policy.",
-            "read_only_mode": f"{tool_name} is disabled in read-only sandbox mode.",
-            "requires_confirmation": f"{tool_name} requires explicit user confirmation.",
-            "blocked_leak": f"{tool_name} output blocked by outbound privacy leak guard.",
-            "invalid_params": f"Invalid arguments for {tool_name}.",
-        }
-        try:
-            safe_msg = self._scrub_and_mask_text(
-                message,
-                settings=settings,
-                collector=collector,
-                strip_signatures=strip_signatures,
-                max_bytes=2048,
-            ) or fallback_messages[error_code]
-        except AirlockSecurityError:
-            safe_msg = fallback_messages[error_code]
-
-        try:
-            safe_rem = self._scrub_and_mask_text(
-                remediation,
-                settings=settings,
-                collector=collector,
-                strip_signatures=True,
-                max_bytes=1024,
-            ) or "Review Privacy Control Center settings."
-        except AirlockSecurityError:
-            safe_rem = "Review Privacy Control Center settings."
-
-        clean_extra: dict[str, Any] = {}
-        if extra:
-            for k, v in extra.items():
-                if v is None:
-                    continue
-                if isinstance(v, (bool, int, float)):
-                    clean_extra[str(k)] = v
-                elif isinstance(v, str):
-                    try:
-                        clean_extra[str(k)] = self._scrub_and_mask_text(
-                            v,
-                            settings=settings,
-                            collector=collector,
-                            strip_signatures=True,
-                            max_bytes=512,
-                        )
-                    except AirlockSecurityError:
-                        clean_extra[str(k)] = "[redacted]"
+        safe_msg, safe_rem, clean_extra = self._build_safe_policy_notices(
+            tool_name,
+            error_code,
+            message,
+            remediation,
+            settings=settings,
+            collector=collector,
+            strip_signatures=strip_signatures,
+            extra=extra,
+        )
 
         payload_text = _structured_policy_error_json(error_code, safe_msg, safe_rem, **clean_extra)
         err_status, err_blocked = _classify_tool_call_status(ok=False, error_code=error_code)
@@ -5935,6 +6203,124 @@ class PrivacyMcpHandlers:
         )
         return LocalVisionReader(cfg)
 
+    def _assert_outbound_vision_question_safe(
+        self,
+        raw_question: str,
+        *,
+        settings: ControlCenterSettings,
+        collector: _CallShieldCollector,
+    ) -> None:
+        """Fail-closed outbound leak guard on read_image `question` BEFORE any vision/TEE dispatch."""
+        if not raw_question or not raw_question.strip():
+            return
+        stripped_bidi = re.sub(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+", "", raw_question)
+        normalized = normalize_vision_question_text(raw_question)
+        candidates: list[str] = []
+        for cand in (raw_question, stripped_bidi, normalized):
+            if cand and cand not in candidates:
+                candidates.append(cand)
+        if not candidates:
+            return
+
+        for candidate in candidates:
+            red_txt, perm_counts = hard_redact_mirror_text(candidate, preserve_code_syntax=False)
+            if perm_counts:
+                collector.record_hard_redactions(candidate, red_txt, perm_counts)
+                raise AirlockSecurityError(
+                    f"Outbound read_image question contains hard-locked entity: {sorted(perm_counts)}"
+                )
+            scrubbed_txt, scrub_counts = hard_scrub_extracted_text(candidate)
+            if scrub_counts:
+                collector.record_hard_redactions(candidate, scrubbed_txt, scrub_counts)
+                raise AirlockSecurityError(
+                    f"Outbound read_image question contains hard-locked entity: {sorted(scrub_counts)}"
+                )
+            if _has_local_path(candidate):
+                collector.record_item("LOCAL_PATH", "[local_path]", "[LOCAL_PATH_REDACTED]", "stripped")
+                raise AirlockSecurityError(
+                    "Outbound read_image question contains a local filesystem path."
+                )
+            if settings.custom_strip_terms and _has_surviving_custom_term(
+                candidate, settings.custom_strip_terms
+            ):
+                after_c, hits_c = apply_settings_custom_strip(candidate, settings.custom_strip_terms)
+                collector.record_custom_strips(candidate, after_c, max(1, hits_c))
+                raise AirlockSecurityError(
+                    "Outbound read_image question contains a configured Never-Send custom strip term."
+                )
+
+        def _assert_no_known_entity_leak(
+            check_text: str,
+            check_low: str,
+            mask_to_real: Mapping[str, str],
+            *,
+            source_desc: str,
+            skip_date_amount: bool = True,
+            disabled_labels: set[str] | None = None,
+        ) -> None:
+            for mask_tok, real_val in mask_to_real.items():
+                if not isinstance(real_val, str) or len(real_val) < 4:
+                    continue
+                lbl = _token_label(mask_tok)
+                if skip_date_amount and lbl in {"DATE", "AMOUNT"}:
+                    continue
+                if (
+                    disabled_labels
+                    and lbl in disabled_labels
+                    and lbl not in {"SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"}
+                ):
+                    continue
+                if real_val.lower() not in check_low:
+                    continue
+                if real_val[0].isalnum() and real_val[-1].isalnum():
+                    if not re.search(
+                        rf"(?<!\w){re.escape(real_val)}(?!\w)",
+                        check_text,
+                        re.IGNORECASE,
+                    ):
+                        continue
+                collector.record_item(lbl, real_val, mask_tok, "masked")
+                raise AirlockSecurityError(
+                    f"Outbound read_image question contains unmasked {source_desc} ({lbl})."
+                )
+
+        stores = self._all_loaded_stores()
+        candidate_pairs = [(cand, cand.lower()) for cand in candidates]
+        with self._session_lock:
+            sess = self._get_airlock_session(settings)
+            disabled_labels = set(sess.config.disabled_mask_labels)
+            for check_text, check_low in candidate_pairs:
+                sess.verify_no_outbound_leaks(check_text)
+                _assert_no_known_entity_leak(
+                    check_text,
+                    check_low,
+                    sess.vault.mask_to_real,
+                    source_desc="known entity",
+                    skip_date_amount=True,
+                    disabled_labels=disabled_labels,
+                )
+
+        for store in stores:
+            for check_text, check_low in candidate_pairs:
+                _assert_no_known_entity_leak(
+                    check_text,
+                    check_low,
+                    store.mask_to_real,
+                    source_desc="workspace entity",
+                    skip_date_amount=True,
+                )
+
+        if self._leak_guard_fn is not None:
+            for check_text in candidates:
+                try:
+                    self._leak_guard_fn(check_text)
+                except AirlockSecurityError:
+                    raise
+                except Exception as exc:
+                    raise AirlockSecurityError(
+                        f"Outbound leak guard rejected read_image question: {type(exc).__name__}"
+                    ) from exc
+
     def _tool_read_image_attachment(
         self,
         raw_attachment_id: Any,
@@ -5942,6 +6328,18 @@ class PrivacyMcpHandlers:
         settings: ControlCenterSettings,
         collector: _CallShieldCollector,
     ) -> McpToolResult:
+        if question and question.strip():
+            try:
+                self._assert_outbound_vision_question_safe(
+                    question, settings=settings, collector=collector
+                )
+            except AirlockSecurityError:
+                return self._safe_policy_error(
+                    "read_image", "connector", "blocked_leak",
+                    "read_image question blocked by outbound privacy leak guard (0 raw pixels sent).",
+                    "Remove secrets, local paths, Never-Send terms, or unmasked entities from the question and retry.",
+                    settings=settings, collector=collector, extra={"raw_pixels_sent": 0},
+                )
         if (
             not isinstance(raw_attachment_id, str)
             or not _SAFE_COMMS_ATTACHMENT_ID_RE.fullmatch(raw_attachment_id)
@@ -6063,17 +6461,12 @@ class PrivacyMcpHandlers:
 
         try:
             reader = self._get_vision_reader(settings)
-            prompt_eff = (
-                f"{DEFAULT_VISION_PROMPT} Focus specifically on: {question}"
-                if question
-                else DEFAULT_VISION_PROMPT
-            )
             res = reader.read_image(
                 bytes(raw_bytes),
                 display_name=safe_name,
                 session=sess,
                 policy_mode=eff_policy,  # type: ignore[arg-type]
-                prompt=prompt_eff,
+                question=question or None,
             )
         except (VisionSecurityError, TelemetrySecurityError, AirlockSecurityError):
             return self._safe_policy_error(
@@ -6147,7 +6540,31 @@ class PrivacyMcpHandlers:
                 "Provide a string question or omit it.",
                 settings=settings, collector=collector, extra={"raw_pixels_sent": 0},
             )
-        question = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", raw_q or "").strip()[:500]
+        if raw_q and raw_q.strip():
+            try:
+                self._assert_outbound_vision_question_safe(
+                    raw_q, settings=settings, collector=collector
+                )
+            except AirlockSecurityError:
+                return self._safe_policy_error(
+                    "read_image", "connector" if has_attachment_id else "sandbox", "blocked_leak",
+                    "read_image question blocked by outbound privacy leak guard (0 raw pixels sent).",
+                    "Remove secrets, local paths, Never-Send terms, or unmasked entities from the question and retry.",
+                    settings=settings, collector=collector, extra={"raw_pixels_sent": 0},
+                )
+        question = normalize_vision_question_text(raw_q or "")[:500].rstrip()
+        if question:
+            try:
+                self._assert_outbound_vision_question_safe(
+                    question, settings=settings, collector=collector
+                )
+            except AirlockSecurityError:
+                return self._safe_policy_error(
+                    "read_image", "connector" if has_attachment_id else "sandbox", "blocked_leak",
+                    "read_image question blocked by outbound privacy leak guard (0 raw pixels sent).",
+                    "Remove secrets, local paths, Never-Send terms, or unmasked entities from the question and retry.",
+                    settings=settings, collector=collector, extra={"raw_pixels_sent": 0},
+                )
 
         if has_attachment_id:
             return self._tool_read_image_attachment(
@@ -6380,17 +6797,12 @@ class PrivacyMcpHandlers:
             # Verify symlink-free, regular file, and valid magic bytes fail-closed!
             image_bytes, _mime = load_image_bytes_safe(target_path)
             reader = self._get_vision_reader(settings)
-            prompt_eff = (
-                f"{DEFAULT_VISION_PROMPT} Focus specifically on: {question}"
-                if question
-                else DEFAULT_VISION_PROMPT
-            )
             res = reader.read_image(
                 image_bytes,
                 display_name="attached_image_1",
                 session=sess,
                 policy_mode=eff_policy,  # type: ignore[arg-type]
-                prompt=prompt_eff,
+                question=question or None,
             )
         except (VisionSecurityError, TelemetrySecurityError, AirlockSecurityError):
             return self._safe_policy_error(
@@ -7185,19 +7597,22 @@ class PrivacyMcpHandlers:
             merged_extra: dict[str, Any] = {"status": status, "error": error}
             if extra:
                 merged_extra.update(extra)
-            try:
-                safe_msg = self._scrub_and_mask_text(
-                    message, settings=settings, collector=collector, strip_signatures=True, max_bytes=2048
-                ) or message
-            except AirlockSecurityError:
-                safe_msg = f"spawn_subagent rejected ({error})."
-            try:
-                safe_rem = self._scrub_and_mask_text(
-                    remediation, settings=settings, collector=collector, strip_signatures=True, max_bytes=1024
-                ) or remediation
-            except AirlockSecurityError:
-                safe_rem = "Review Privacy Control Center subagent settings."
-            payload_text = _structured_policy_error_json(error_code, safe_msg, safe_rem, **merged_extra)
+            safe_err_code = (
+                error if isinstance(error, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", error) else "policy"
+            )
+            safe_msg, safe_rem, clean_extra = self._build_safe_policy_notices(
+                "spawn_subagent",
+                error_code,
+                message,
+                remediation,
+                settings=settings,
+                collector=collector,
+                strip_signatures=True,
+                extra=merged_extra,
+                fallback_message=f"spawn_subagent rejected ({safe_err_code}).",
+                fallback_remediation="Review Privacy Control Center subagent settings.",
+            )
+            payload_text = _structured_policy_error_json(error_code, safe_msg, safe_rem, **clean_extra)
             return McpToolResult(
                 ok=False,
                 text=payload_text,

@@ -5959,5 +5959,410 @@ class McpUrlLeakGuardRegressionTests(unittest.TestCase):
             self.assertEqual(len(calls), 1, f"read-only inspect should still invoke desktop_act_fn (lane={lane} mode={access_mode})")
 
 
+class StandardizedPolicyNoticeTests(unittest.TestCase):
+    """Verify every policy/sandbox block payload includes clear, leak-free block-and-ask notices."""
+
+    def _assert_notice_contract(self, res: Any, *, expected_code: str) -> dict[str, Any]:
+        self.assertTrue(res.is_error)
+        self.assertEqual(res.error_code, expected_code)
+        payload = json.loads(res.text)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error_code"], expected_code)
+        self.assertIsInstance(payload.get("message"), str)
+        self.assertTrue(payload["message"].strip())
+        self.assertIsInstance(payload.get("remediation"), str)
+        self.assertTrue(payload["remediation"].strip())
+        self.assertIsInstance(payload.get("blocked_action"), str)
+        self.assertTrue(payload["blocked_action"].strip())
+        self.assertIsInstance(payload.get("user_approval_prompt"), str)
+        prompt = payload["user_approval_prompt"].strip()
+        self.assertTrue(prompt)
+        self.assertTrue(prompt.endswith("."), f"Expected 1-sentence prompt ending with '.': {prompt!r}")
+        self.assertNotIn("\n", prompt)
+        return payload
+
+    def test_standardized_policy_notices_across_sandbox_browser_desktop_comms_image_and_subagent(self) -> None:
+        # 1. sandbox_exec disabled -> mentions propose_action + Control Center.
+        h_sb_off = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(sandbox_allow_exec=False, sandbox_allow_edits=True),
+        )
+        p_sb_off = self._assert_notice_contract(
+            h_sb_off.call_tool("sandbox_exec", {"workspace": "app", "argv": ["ls"]}),
+            expected_code="disabled_by_policy",
+        )
+        self.assertIn("sandbox", p_sb_off["blocked_action"].lower())
+        self.assertIn("propose_action", p_sb_off["user_approval_prompt"])
+        self.assertIn("Privacy Control Center", p_sb_off["user_approval_prompt"])
+
+        # 2. sandbox_exec read-only mode.
+        h_sb_ro = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(sandbox_allow_exec=True, sandbox_allow_edits=False),
+        )
+        p_sb_ro = self._assert_notice_contract(
+            h_sb_ro.call_tool("sandbox_exec", {"workspace": "app", "argv": ["ls"]}),
+            expected_code="read_only_mode",
+        )
+        self.assertIn("read-only", p_sb_ro["user_approval_prompt"].lower())
+
+        # 3. sandbox_exec unmounted workspace -> mentions `privacy-kit mirror onboard`.
+        with tempfile.TemporaryDirectory(prefix="mcp_notice_ws_") as tmp:
+            mir = Path(tmp) / "mir"
+            mir.mkdir()
+            h_ws = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(sandbox_allow_exec=True, sandbox_allow_edits=True),
+                workspaces={"mounted": {"mirror_root": mir}},
+            )
+            p_unmounted = self._assert_notice_contract(
+                h_ws.call_tool("sandbox_exec", {"workspace": "other", "argv": ["ls"]}),
+                expected_code="invalid_params",
+            )
+            self.assertIn("privacy-kit mirror onboard", p_unmounted["user_approval_prompt"])
+
+        # 4. search_comms ask_first -> preserves requires_confirmation=True + clear prompt.
+        h_comms = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(comms_personal_mode="ask_first"),
+            comms_search_fn=lambda *_a, **_kw: [],
+        )
+        p_comms = self._assert_notice_contract(
+            h_comms.call_tool("search_comms", {"query": "invoice", "scope": "personal"}),
+            expected_code="requires_confirmation",
+        )
+        self.assertTrue(p_comms["requires_confirmation"])
+        self.assertIn("personal communications", p_comms["blocked_action"].lower())
+        self.assertIn("approval", p_comms["user_approval_prompt"].lower())
+
+        # 5. desktop_act ask_first -> preserves requires_confirmation=True + clear prompt.
+        h_desk = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                execution_lane="local_hands",
+                desktop_control_mode="interactive_confirm",
+                browser_desktop_access_mode="ask_first",
+                desktop_allowed_apps=("Notes",),
+            ),
+            desktop_act_fn=lambda _args: {"ok": True},
+        )
+        p_desk = self._assert_notice_contract(
+            h_desk.call_tool("desktop_act", {"action": "click_ref", "ref": "n1"}),
+            expected_code="requires_confirmation",
+        )
+        self.assertTrue(p_desk["requires_confirmation"])
+        self.assertIn("approval", p_desk["user_approval_prompt"].lower())
+
+        # 6. web_browse ask_first -> preserves requires_confirmation=True + clear prompt.
+        h_web = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                execution_lane="local_hands",
+                web_search_policy_mode="auto_minimize",
+                browser_interaction_mode="interactive_confirm",
+                browser_desktop_access_mode="ask_first",
+                browser_allowed_domains=("docs.example.org",),
+            ),
+            web_browse_fn=lambda *_a, **_kw: {"ok": True},
+            resolve_public_dns=False,
+        )
+        p_web = self._assert_notice_contract(
+            h_web.call_tool("web_browse", {"url": "https://newsite.example.org/guide", "goal": "Read"}),
+            expected_code="requires_confirmation",
+        )
+        self.assertTrue(p_web["requires_confirmation"])
+        self.assertIn("browser", p_web["blocked_action"].lower())
+
+        # 7. propose_action requires_confirmation.
+        h_prop = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(sandbox_action_approval="ask_always"),
+        )
+        p_prop = self._assert_notice_contract(
+            h_prop.call_tool("propose_action", {"kind": "git_push", "title": "Push feature branch"}),
+            expected_code="requires_confirmation",
+        )
+        self.assertIn("approval", p_prop["user_approval_prompt"].lower())
+
+        # 8. read_image STRICT folder block.
+        h_img = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(image_policy_mode="ask"),
+        )
+        p_img = self._assert_notice_contract(
+            h_img.call_tool("read_image", {"path": "health/blood_panel.png"}),
+            expected_code="disabled_by_policy",
+        )
+        self.assertEqual(p_img["reason_code"], "strict_file_blocked")
+        self.assertIn("STRICT", p_img["blocked_action"])
+
+        # 9. spawn_subagent local-only lockdown also includes standardized notice fields.
+        h_lock = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(default_engine="local_only"),
+        )
+        p_sub = self._assert_notice_contract(
+            h_lock.call_tool("spawn_subagent", {"role": "reviewer", "task": "Check diff"}),
+            expected_code="disabled_by_policy",
+        )
+        self.assertIn("subagent", p_sub["blocked_action"].lower())
+
+    def test_policy_notices_enforce_wall2_leak_free_guarantees(self) -> None:
+        synthetic_secret = "sk-" + "proj-" + "1234567890abcdefghij1234567890ab"
+        fake_path = "/" + "Users" + "/demo_user/private/payroll.csv"
+        h = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                sandbox_allow_exec=True,
+                sandbox_allow_edits=True,
+                custom_strip_terms=("ProjectTopSecret",),
+            ),
+            sandbox_exec_fn=lambda *_a, **_kw: {
+                "error_code": "blocked_leak",
+                "message": f"Leaked {synthetic_secret} at {fake_path} for ProjectTopSecret",
+                "remediation": f"Remove {synthetic_secret} from {fake_path}",
+            },
+        )
+        p = self._assert_notice_contract(
+            h.call_tool("sandbox_exec", {"workspace": "ws", "argv": ["echo", "ok"]}),
+            expected_code="blocked_leak",
+        )
+        for field_name in ("message", "remediation", "blocked_action", "user_approval_prompt"):
+            val = p[field_name]
+            self.assertNotIn(synthetic_secret, val, f"Secret leaked into {field_name}")
+            self.assertNotIn(fake_path, val, f"Raw path leaked into {field_name}")
+            self.assertNotIn("ProjectTopSecret", val, f"Custom strip term leaked into {field_name}")
+        # S3: blocked_leak notice phrasing must be grammatical (not "return output from run a command...").
+        self.assertNotIn("return output from run a command", p["blocked_action"])
+        self.assertNotIn("return output from run a command", p["user_approval_prompt"])
+        self.assertEqual(p["blocked_action"], "return output from 'sandbox_exec'")
+
+    def test_policy_notices_never_fall_back_to_raw_input_when_scrubber_returns_empty(self) -> None:
+        from gateway.core.privacy_mcp import _CallShieldCollector
+
+        raw_canary = "RAW_CANARY_MUST_NOT_LEAK"
+        h = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(default_engine="local_only"),
+        )
+        with mock.patch.object(h, "_scrub_and_mask_text", return_value=""):
+            # 1. `_safe_policy_error` path
+            res_err = h._safe_policy_error(
+                "sandbox_exec",
+                "sandbox",
+                "disabled_by_policy",
+                raw_canary,
+                raw_canary,
+                settings=h.current_settings(),
+                collector=_CallShieldCollector(),
+                extra={
+                    "blocked_action": raw_canary,
+                    "user_approval_prompt": raw_canary,
+                    "detail": raw_canary,
+                },
+            )
+            p_err = self._assert_notice_contract(res_err, expected_code="disabled_by_policy")
+            self.assertNotIn(raw_canary, res_err.text)
+            self.assertEqual(p_err["detail"], "[redacted]")
+            self.assertEqual(p_err["blocked_action"], "run a command in the sandbox")
+
+            # 2. `_tool_spawn_subagent._fail_subagent` path
+            res_sub = h.call_tool("spawn_subagent", {"role": "reviewer", "task": "Inspect diff"})
+            p_sub = self._assert_notice_contract(res_sub, expected_code="disabled_by_policy")
+            self.assertEqual(p_sub["blocked_action"], "spawn a subagent")
+            self.assertIn("Privacy Control Center subagent settings", p_sub["user_approval_prompt"])
+
+        # Also verify `_fail_subagent` scrubs extra/message/remediation when custom strip reduces them.
+        h_sub = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                default_engine="local_only",
+                custom_strip_terms=(raw_canary,),
+            ),
+        )
+        with mock.patch.object(h_sub, "_scrub_and_mask_text", return_value=""):
+            res_sub2 = h_sub.call_tool("spawn_subagent", {"role": raw_canary, "task": raw_canary})
+            self.assertNotIn(raw_canary, res_sub2.text)
+
+    def test_read_image_blocks_secrets_custom_terms_paths_and_known_entities_in_question(self) -> None:
+        synthetic_key = "sk-" + "proj-" + "1234567890abcdefghij1234567890ab"
+        fake_path = "/" + "Users" + "/demo_user/private/payroll.csv"
+        image_calls = 0
+        attachment_calls = 0
+
+        def _counting_image_read(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            nonlocal image_calls
+            image_calls += 1
+            return {"ok": True, "status": "local_vision", "text": "Total: EUR 10"}
+
+        def _counting_attachment_fetch(_att_id: str) -> tuple[bytes, str]:
+            nonlocal attachment_calls
+            attachment_calls += 1
+            return (b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, "receipt.png")
+
+        h = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                image_policy_mode="ask",
+                custom_strip_terms=("SecretClientX",),
+            ),
+            image_read_fn=_counting_image_read,
+            comms_attachment_fetcher_fn=_counting_attachment_fetch,
+        )
+
+        # Register a known entity in the Airlock session vault to test known-entity leak blocking too.
+        sess = h._get_airlock_session(h.current_settings())
+        sess.mask("Met Clara Mercer today.", known_entities=[("Clara Mercer", "PERSON")])
+
+        for bad_q in (
+            f"Compare with {synthetic_key} and SecretClientX",
+            "Compare with SecretClientX",
+            f"Check {fake_path}",
+            "Does this mention Clara Mercer?",
+        ):
+            res_path = h.call_tool("read_image", {"path": "docs/receipt.png", "question": bad_q})
+            p_path = self._assert_notice_contract(res_path, expected_code="blocked_leak")
+            self.assertEqual(p_path.get("raw_pixels_sent"), 0)
+
+            res_att = h.call_tool("read_image", {"attachment_id": "att_123", "question": bad_q})
+            p_att = self._assert_notice_contract(res_att, expected_code="blocked_leak")
+            self.assertEqual(p_att.get("raw_pixels_sent"), 0)
+
+        self.assertEqual(image_calls, 0, "image_read_fn must NOT be called when question fails leak guard")
+        self.assertEqual(attachment_calls, 0, "comms_attachment_fetcher_fn must NOT be called when question fails leak guard")
+
+        # Benign question succeeds normally.
+        res_ok = h.call_tool("read_image", {"path": "docs/receipt.png", "question": "What is the total amount?"})
+        self.assertFalse(res_ok.is_error)
+        self.assertEqual(image_calls, 1)
+
+    def test_read_image_blocks_split_reassembly_bypasses_and_allows_airlock_placeholders(self) -> None:
+        from gateway.core.vision_reader import LocalVisionReader, VisionEndpointConfig, VisionReaderConfig
+
+        valid_png = (
+            b"\x89PNG\r\n\x1a\n"
+            b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+            b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+            b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        bypass_questions = (
+            "Does this mention Clara\nMercer or Secret\tClient\u2028X?",
+            "Does this mention Clara\nMercer?",
+            "Does this mention Secret\tClient\u2028X?",
+            "Does this mention Clara---Mercer or Secret<x>Client===X?",
+            "Does this mention Clara---Mercer?",
+            "Does this mention Secret<x>Client===X?",
+            "Check NL91\nABNA\t0417\u20281643 00",
+            "Header Bearer\nSuperSecretToken1234567890",
+            "Check password:\u2028SuperSecretPass999",
+            "Card 4532<x>0151<x>1283<x>0366",
+        )
+        masked_question = "What total did <<PERSON_a1b2c3d4>> pay on this receipt?"
+
+        # 1. `_image_read_fn` + `comms_attachment_fetcher_fn` path.
+        image_calls = 0
+        seen_cb_questions: list[str] = []
+        attachment_calls = 0
+
+        def _counting_image_read(_ws: str, _path: str, question: str = "", **_kw: Any) -> dict[str, Any]:
+            nonlocal image_calls
+            image_calls += 1
+            seen_cb_questions.append(question)
+            return {"ok": True, "status": "local_vision", "text": "Total: EUR 10"}
+
+        def _counting_attachment_fetch(_att_id: str) -> tuple[bytes, str]:
+            nonlocal attachment_calls
+            attachment_calls += 1
+            return (valid_png, "receipt.png")
+
+        h_cb = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                image_policy_mode="ask",
+                custom_strip_terms=("Secret Client X",),
+            ),
+            image_read_fn=_counting_image_read,
+            comms_attachment_fetcher_fn=_counting_attachment_fetch,
+        )
+        sess_cb = h_cb._get_airlock_session(h_cb.current_settings())
+        sess_cb.mask("Met Clara Mercer today.", known_entities=[("Clara Mercer", "PERSON")])
+
+        for bad_q in bypass_questions:
+            res_path = h_cb.call_tool("read_image", {"path": "docs/receipt.png", "question": bad_q})
+            p_path = self._assert_notice_contract(res_path, expected_code="blocked_leak")
+            self.assertEqual(p_path.get("raw_pixels_sent"), 0)
+
+            res_att = h_cb.call_tool("read_image", {"attachment_id": "att_123", "question": bad_q})
+            p_att = self._assert_notice_contract(res_att, expected_code="blocked_leak")
+            self.assertEqual(p_att.get("raw_pixels_sent"), 0)
+
+        self.assertEqual(image_calls, 0, "_image_read_fn must NOT be called on split/reassembly leaks")
+        self.assertEqual(attachment_calls, 0, "attachment fetcher must NOT be called on split/reassembly leaks")
+
+        res_cb_ok = h_cb.call_tool("read_image", {"path": "docs/receipt.png", "question": masked_question})
+        self.assertFalse(res_cb_ok.is_error, f"Legitimate Airlock placeholder should pass: {res_cb_ok.text}")
+        self.assertEqual(image_calls, 1)
+        self.assertIn("PERSON_a1b2c3d4", seen_cb_questions[0])
+
+        # 2. `LocalVisionReader` with `is_tee_proxy=True` across BOTH workspace `path` and `attachment_id`.
+        tee_calls = 0
+        tee_att_calls = 0
+
+        def _counting_tee_post(_url: str, _payload: Any, _headers: Any, _timeout: float) -> dict[str, Any]:
+            nonlocal tee_calls
+            tee_calls += 1
+            return {"choices": [{"message": {"content": "Total: EUR 19"}}]}
+
+        def _counting_tee_att(_att_id: str) -> tuple[bytes, str]:
+            nonlocal tee_att_calls
+            tee_att_calls += 1
+            return (valid_png, "receipt.png")
+
+        tee_reader = LocalVisionReader(
+            VisionReaderConfig(
+                policy_mode="strict",
+                endpoints=(
+                    VisionEndpointConfig(
+                        name="tinfoil-tee",
+                        base_url="http://127.0.0.1:3301/v1",
+                        model="gemma4-31b",
+                        is_tee_proxy=True,
+                    ),
+                ),
+                enable_ocr_fallback=False,
+            ),
+            post_fn=_counting_tee_post,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="mcp_tee_q_") as tmp:
+            ws_root = Path(tmp) / "ws"
+            (ws_root / "docs").mkdir(parents=True)
+            (ws_root / "docs" / "receipt.png").write_bytes(valid_png)
+
+            h_tee = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    image_policy_mode="local_only",
+                    custom_strip_terms=("Secret Client X",),
+                ),
+                workspaces=[{"name": "ws", "mirror_root": ws_root, "source_root": ws_root}],
+                vision_reader=tee_reader,
+                comms_attachment_fetcher_fn=_counting_tee_att,
+            )
+            sess_tee = h_tee._get_airlock_session(h_tee.current_settings())
+            sess_tee.mask("Met Clara Mercer today.", known_entities=[("Clara Mercer", "PERSON")])
+
+            for bad_q in bypass_questions:
+                r_path = h_tee.call_tool(
+                    "read_image", {"workspace": "ws", "path": "docs/receipt.png", "question": bad_q}
+                )
+                p_path = self._assert_notice_contract(r_path, expected_code="blocked_leak")
+                self.assertEqual(p_path.get("raw_pixels_sent"), 0)
+
+                r_att = h_tee.call_tool("read_image", {"attachment_id": "att_456", "question": bad_q})
+                p_att = self._assert_notice_contract(r_att, expected_code="blocked_leak")
+                self.assertEqual(p_att.get("raw_pixels_sent"), 0)
+
+            self.assertEqual(tee_calls, 0, "TEE vision endpoint must NOT be called on split/reassembly leaks")
+            self.assertEqual(tee_att_calls, 0, "attachment fetcher must NOT be called on split/reassembly leaks")
+
+            # Legitimate masked question passes cleanly for both `path` and `attachment_id` on TEE.
+            r_ok_path = h_tee.call_tool(
+                "read_image", {"workspace": "ws", "path": "docs/receipt.png", "question": masked_question}
+            )
+            self.assertFalse(r_ok_path.is_error, f"TEE path read should allow placeholder: {r_ok_path.text}")
+            r_ok_att = h_tee.call_tool(
+                "read_image", {"attachment_id": "att_456", "question": masked_question}
+            )
+            self.assertFalse(r_ok_att.is_error, f"TEE attachment read should allow placeholder: {r_ok_att.text}")
+            self.assertEqual(tee_calls, 2)
+            self.assertEqual(tee_att_calls, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

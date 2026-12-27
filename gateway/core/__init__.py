@@ -404,6 +404,7 @@ from .masked_mirror import (
     _rewrite_source_paths_to_mirror_paths,
     apply_mirror_diff,
     apply_staged_proposal,
+    build_compact_mirror_map,
     build_seatbelt_sandbox_profile,
     classify_note_sensitivity,
     classify_note_sensitivity_with_reason,
@@ -495,6 +496,7 @@ from .schema_exec import (
 )
 
 from .vision_reader import (
+    DEFAULT_MAX_VISION_QUESTION_CHARS,
     ImagePolicyMode,
     ImageReadResult,
     LocalVisionClient,
@@ -503,6 +505,7 @@ from .vision_reader import (
     VisionReaderConfig,
     VisionReaderError,
     VisionSecurityError,
+    build_vision_prompt,
     extract_image_markdown_context,
     load_image_bytes_safe,
     parse_image_policy_mode,
@@ -584,6 +587,7 @@ __all__ = [
     "DEFAULT_MAX_TOTAL_DECODED_BYTES",
     "DEFAULT_MAX_TOTAL_ENTRIES",
     "DEFAULT_MAX_TURNS",
+    "DEFAULT_MAX_VISION_QUESTION_CHARS",
     "DEFAULT_MAX_WALL_SECONDS",
     "DEFAULT_MIN_PRINTABLE_RATIO",
     "DEFAULT_PSEUDONYM_CIPHER",
@@ -853,6 +857,7 @@ __all__ = [
     "apply_custom_strip_terms",
     "apply_mirror_diff",
     "apply_staged_proposal",
+    "build_compact_mirror_map",
     "build_generic_web_browse_fn",
     "build_launchagent_plist_bytes",
     "build_local_review_prompts",
@@ -862,6 +867,7 @@ __all__ = [
     "build_seatbelt_sandbox_profile",
     "build_synthetic_demo_entries",
     "build_systemd_unit_text",
+    "build_vision_prompt",
     "check_action_safety",
     "check_desktop_action_safety",
     "classify_note_sensitivity",
