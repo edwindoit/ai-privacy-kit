@@ -1934,6 +1934,8 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .route-s { display: grid; grid-template-columns: 22px minmax(0, 1fr); align-items: center; gap: 10px; min-height: 42px; padding: 6px 0; } .route.off .tile { background: var(--surface-2); color: var(--muted); }
 .route-t { display: flex; flex-wrap: wrap; align-items: center; gap: 1px 8px; font-size: 13px; color: var(--muted); } .route-t b { font-size: 14px; font-weight: 650; color: var(--text); } .route-t b.m { font-family: var(--mono); font-size: 13px; }
 .route > .seg, .route > .badge { justify-self: end; } .route > .full { padding: 0 0 9px 32px; }
+/* Settings that belong to the switch above them. */
+.nest { margin: 11px 0 2px 7px; padding-left: 16px; border-left: 1px solid var(--line); } .nest > .mini { margin-top: 0; }
 
 .tokens { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; width: 100%; min-height: 36px; padding: 4px 4px 4px 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); } .tokens:focus-within { outline: 3px solid var(--accent); outline-offset: 1px; }
 .tokens input { flex: 1 1 130px; min-height: 26px; padding: 0 5px; border: 0; outline: none; background: none; font-size: 13.5px; } .tokens input::placeholder, .line-in::placeholder { color: var(--muted); opacity: 1; }
@@ -2034,7 +2036,7 @@ summary::-webkit-details-marker { display: none; } summary .ch { width: 11px; he
 .sr-r .live { color: var(--good-ink); font-weight: 600; font-size: 13px; } .sr-r .live.ask { color: var(--ask); } .sr-r .live.idle { color: var(--muted); font-weight: 400; }
 .sr .routes { margin-top: 0; } .cta { min-height: 40px; padding: 6px 18px; font-size: 14.5px; white-space: normal; }
 .do { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 8px 0 2px; }
-.mini { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 7px; margin: 12px 0 4px; font-size: 13px; } .mini b { font-weight: 650; } .mini span { color: var(--muted); }
+.mini { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 7px; margin: 12px 0 4px; font-size: 13px; } .mini b { font-weight: 650; } .mini span { color: var(--muted); } .sr-h + .mini { margin-top: 0; }
 .tl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 14px; margin: 0 0 4px; padding: 0; list-style: none; font-size: 13.5px; } .tl li { display: flex; align-items: center; gap: 8px; } .tl .i { width: 16px; height: 16px; color: var(--accent); }
 .dirs { display: grid; margin: 0 0 8px; padding: 0; list-style: none; } .dirs li { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 9px; min-height: 34px; padding: 3px 0; font-size: 13.5px; } .dirs li + li { border-top: 1px solid var(--line); } .dirs .i { width: 15px; height: 15px; color: var(--accent); } .dirs .d { margin-left: auto; }
 /* The proof line: a small worked example that follows your choices. */
@@ -2280,33 +2282,35 @@ _DASHBOARD_JS = r"""
   function guide(id, where) { return U.guide === id + "|" + where ? guideBox(id, true) : ""; }
   function goBtn(id, where, text) { var key = id + "|" + where; return '<button type="button" class="btn sm go"' + act("guide", key) + ' aria-expanded="' + (U.guide === key) + '">' + escHtml(text) + "</button>"; }
 
-  // ---- Masking: built-in rules always run. The two name detectors are independent. ----
+  // ---- Masking: secrets are always blocked. Auto-mask holds the built-in rules and two optional, independent local detectors. ----
   var ONOFF = [["off", "Off", "off"], ["on", "On"]];
   function autoMask() { return cfg("mask_third_party_details") !== false; }
   function detOn(id) { return cfg(id === "newmean" ? "newmean_pii_enabled" : "gliner_auto_learn_enabled") === true; }
   function runs(id) { return autoMask() && ready(id) && detOn(id); }
   function finds() { return runs("newmean") || runs("gliner"); }
   function gliner() {
-    var g = cap("gliner_learner"), busy = U.busy.gliner || g.status === "running", bits = ["~1 GB", g.scheduled ? "learns new names from your notes at night" : "learns new names from your notes"];
-    if (ready("gliner") && num(g.learned_count)) bits = [plural(g.learned_count, "name", "names") + " learned"].concat(g.last_run_at ? ["last run " + ago(g.last_run_at)] : []);
-    return { text: bits.join(" \u00b7 "), run: g.can_run_now === true || busy, busy: busy };
+    var g = cap("gliner_learner"), busy = U.busy.gliner || g.status === "running", last = ago(g.last_run_at);
+    var bits = !ready("gliner") ? ["~1 GB", "learns names from your notes"] : [num(g.learned_count) ? plural(g.learned_count, "name", "names") + " learned" : "learns names from your notes"];
+    bits.push(g.scheduled ? "nightly local scan" : "local scan");
+    return { text: bits.join(" \u00b7 "), last: last ? "Last run " + last : "", run: g.can_run_now === true || busy, busy: busy };
   }
   function detRow(id, where) {
     var nm = id === "newmean", name = nm ? "newmean-pii" : "GLiNER", g = nm ? null : gliner();
-    return '<div class="route static' + (runs(id) ? "" : " off") + '" data-item="' + id + '"><div class="route-s"><span class="tile">' + ic(nm ? "user" : "gliner") + '</span><div class="route-t"><b' + (nm ? ' class="m"' : "") + ">" + name + "</b>" + (nm ? badge("main", "Recommended") : badge("off", "Optional")) + "<span>" + (nm ? "11 MB \u00b7 finds names without a label \u00b7 runs " + ON_HOST : escHtml(g.text)) + "</span></div></div>" +
+    return '<div class="route static' + (runs(id) ? "" : " off") + '" data-item="' + id + '"><div class="route-s"><span class="tile">' + ic(nm ? "user" : "gliner") + '</span><div class="route-t"><b' + (nm ? ' class="m"' : "") + ">" + name + "</b>" + (nm ? badge("main", "Recommended") : badge("off", "Optional")) + "<span>" + (nm ? "11 MB \u00b7 catches unlabeled names, companies &amp; places" : escHtml(g.text)) + "</span></div></div>" +
       (ready(id) ? seg(name, "det:" + id, detOn(id) ? "on" : "off", ONOFF, "sm") : '<span class="need-s">' + badge("ask", "Not installed") + goBtn(id, where, nm ? "Install 11 MB" : "Install ~1 GB") + "</span>") +
-      (g && ready(id) && g.run ? '<div class="full"><button type="button" class="btn sm"' + act("gliner") + (g.busy ? " disabled" : "") + ">" + (g.busy ? "Learning names\u2026" : "Run now") + "</button>" + errorOf("gliner") + "</div>" : "") + guide(id, where) + "</div>";
+      (g && ready(id) && g.run ? '<div class="full"><button type="button" class="btn sm"' + act("gliner") + (g.busy || !autoMask() ? " disabled" : "") + ">" + (g.busy ? "Learning names\u2026" : "Run now") + "</button>" + (g.last ? ' <span class="d">' + escHtml(g.last) + "</span>" : "") + errorOf("gliner") + "</div>" : "") + guide(id, where) + "</div>";
   }
-  function builtIn() { return '<div class="route static"><div class="route-s"><span class="tile">' + ic("shield") + '</span><div class="route-t"><b>Built-in rules</b><span>Secrets, contacts, and labeled names</span></div></div>' + badge("off", "Always on", "lock") + "</div>"; }
+  function detectors() {
+    return '<div class="nest" role="group" aria-label="Extra local detectors"><div class="mini"><b>Extra local detectors</b><span>' + (autoMask() ? "Optional \u2014 boosts built-in rules " + ON_HOST + " to catch unlabeled people, companies, and places." : "Auto-mask is off, so extra local detectors are paused.") + '</span></div><div class="routes">' + detRow("newmean", "s1") + detRow("gliner", "s1") + "</div></div>";
+  }
   function blocklist(ph) { return tokens(terms("custom_strip_terms"), "custom_strip_terms", ph, "Add to your personal blocklist"); }
 
   function stage1() {
     var kinds = !autoMask() ? ["Blocklist only", "Names, Companies, Emails, Phones, Places, Dates, Amounts"] :
       finds() ? ["Names, Companies, Emails, Phones, Places", "Dates, Amounts"] : ["Labeled names, Emails, Phones", "Other names, Companies, Places, Dates, Amounts"];
     return row({ ico: "lock", t: "Secrets", ctl: badge("good", "Always blocked", "lock"), full: '<div class="tags">' + tags(["Passwords", "API keys", "Encoded secrets", "IBANs", "National IDs", "Cards"], "") + "</div>" }) +
-      row({ ico: "user", t: "Auto-detect names, companies & contacts", ctl: sw("Auto-detect names, companies and contacts", "mask_third_party_details", autoMask()), full: '<div class="tags">' + tags(["Masked: " + kinds[0]], "rev") + tags(["Plain: " + kinds[1]], "") + "</div>" }) +
-      row({ ico: "stop", t: "Personal blocklist", b: badge("off", plural(terms("custom_strip_terms").length, "entry", "entries")), d: "Always masked everywhere\u2014great for nicknames, clients, or project codenames auto-detection might miss.", full: '<div class="gap">' + blocklist("Add a nickname, client, or codename") + "</div>" }) +
-      row({ ico: "sparkle", t: "Name detector", d: autoMask() ? "Runs " + ON_HOST + ". Use one, or both together." : "Auto-detect is off, so `newmean-pii` and `GLiNER` do not run.", full: '<div class="routes gap">' + builtIn() + detRow("newmean", "s1") + detRow("gliner", "s1") + "</div>" });
+      row({ ico: "user", t: "Auto-mask names, companies & contacts", ctl: sw("Auto-mask names, companies and contacts", "mask_third_party_details", autoMask()), full: '<div class="tags">' + tags(["Masked: " + kinds[0]], "rev") + tags(["Plain: " + kinds[1]], "") + "</div>" + detectors() }) +
+      row({ ico: "stop", t: "Personal blocklist", b: badge("off", plural(terms("custom_strip_terms").length, "entry", "entries")), d: "Always masked, even when auto-mask is off. Great for nicknames, clients, or project codenames.", full: '<div class="gap">' + blocklist("Add a nickname, client, or codename") + "</div>" });
   }
 
   // ---- Folders and the live file explorer ----
@@ -2583,9 +2587,9 @@ _DASHBOARD_JS = r"""
       var ok = done[n - 1];
       return '<section class="sr' + (ok ? " done" : "") + (next === n - 1 ? " next" : "") + '" data-step="' + n + '" aria-labelledby="sr-' + n + '"><div class="sr-l"><div class="sr-h"><span class="num" aria-hidden="true">' + (ok ? ic("check") : n) + '</span><h3 id="sr-' + n + '">' + title + "</h3>" + b + (next === n - 1 ? badge("main", "Do this next") : "") + "</div>" + left + '</div><div class="sr-r"><h3>' + pay + "</h3><p>" + rich(body) + "</p>" + (live ? '<p class="live ' + live[0] + '">' + rich(live[1]) + "</p>" : "") + '<div class="proof">' + proof + "</div></div></section>";
     }
-    var ex = sample(), tee = privMode() === "tee", ok = privReady(), names = !autoMask() ? "names on your blocklist" : finds() ? "names" : "clearly labeled names";
-    var one = !ready("newmean") ? '<div class="do"><button type="button" class="' + (finds() ? "btn" : "btn-primary cta") + '"' + act("guide", "newmean|setup") + ' aria-expanded="' + (U.guide === "newmean|setup") + '">Install newmean-pii (11 MB)</button><span class="d">Recommended. Finds names without a label.</span></div>' + guide("newmean", "setup") :
-      runs("newmean") ? '<div class="do">' + badge("good", "newmean-pii is on", "check") + '<button type="button" class="link-btn"' + act("det:newmean", "off") + ">Turn off</button></div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("det:newmean", "on") + '>Turn on newmean-pii</button><span class="d">Installed. Finds names without a label.</span></div>';
+    var ex = sample(), tee = privMode() === "tee", ok = privReady(), soft = !autoMask() ? "and entries on your blocklist" : finds() ? "emails, and names" : "emails, and clearly labeled names";
+    var one = !ready("newmean") ? '<div class="do"><button type="button" class="' + (finds() ? "btn" : "btn-primary cta") + '"' + act("guide", "newmean|setup") + ' aria-expanded="' + (U.guide === "newmean|setup") + '">Install newmean-pii (11 MB)</button><span class="d">Recommended extra local detector. Catches unlabeled names, companies, and places.</span></div>' + guide("newmean", "setup") :
+      runs("newmean") ? '<div class="do">' + badge("good", "newmean-pii is on", "check") + '<button type="button" class="link-btn"' + act("det:newmean", "off") + ">Turn off</button></div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("det:newmean", "on") + '>Turn on newmean-pii</button><span class="d">' + (autoMask() ? "Installed extra local detector. Catches unlabeled names, companies, and places." : "Installed. This also turns on auto-mask.") + "</span></div>";
     var found = folders.items.length ? '<ul class="dirs">' + folders.items.slice(0, 6).map(function (m) { var c = counts(m); return "<li>" + ic("check") + "<b>" + escHtml(m.project_id) + '</b><span class="d">' + (work[m.project_id] ? "Scanning\u2026" : plural(c.normal, "file", "files") + " masked \u00b7 Private " + c.private.toLocaleString("en-US") + (ok ? " \u00b7 " + privName() : "")) + "</span></li>"; }).join("") + (folders.items.length > 6 ? '<li><span class="d">and ' + (folders.items.length - 6) + " more</span></li>" : "") + "</ul>" : "";
     var two = found + (folders.state === "off" ? folderNote() : folders.items.length && U.adding !== "modal" ? addFolder("modal") : '<form class="add-form" data-form="folder"><input class="line-in" type="text" name="q" autocomplete="off" spellcheck="false" placeholder="~/Projects/my-folder" aria-label="Folder path"' + (U.busy.onboard ? " disabled" : "") + '><button type="submit" class="btn-primary"' + (U.busy.onboard ? " disabled" : "") + ">" + (U.busy.onboard ? "Scanning\u2026" : "Add folder") + "</button></form>") + (U.busy.onboard ? '<div class="bar gap"><i></i></div>' : "") + errorOf("folder") +
       '<div class="mini"><b>Who may read private files?</b><span>Medical, legal, and tax files are found for you.</span></div>' + privList("setup");
@@ -2596,9 +2600,9 @@ _DASHBOARD_JS = r"""
       (U.tools ? gaps.length ? gaps.map(function (g) { return guideBox(g, false); }).join("") : note("good", "check", "All local parts are ready.") : "");
     var four = '<div class="do">' + (scanOn() ? badge("good", "On, automatic", "check") : badge("ask", "Model scan off") + '<button type="button" class="btn-primary cta"' + act("scan", "on") + ">Turn on</button>") + '</div><div class="d">' + rich(tee ? "Nothing to choose here. Instant local risk rules always run. The model scan uses only Local AI " + ON_HOST + ", so your edits never go to the enclave." : "Nothing to choose here. It uses the Local AI from Step 2, and instant local risk rules always run.") + "</div>";
     var a = AGENTS[U.agent], five = seg("Connect your agent", "agent", U.agent, [["t3", "T3 Code"], ["term", "Terminal / MCP agents"]], "sm") + '<div class="d gap">' + (U.agent === "t3" ? "Add this command once as an MCP server in T3 Code. The Private Airlock then masks what your agent reads and sends." : "Run the line for your agent. For OpenCode or Antigravity, add the last one to the MCP settings." + RUN_ON_HOST) + '</div><div class="cmds gap">' + a.cmds.map(cmdBox).join("") + "</div>";
-    return step(1, "Smart Name Masking", "", one + '<div class="mini"><b>Personal blocklist</b><span>Optional. Always masked, everywhere.</span></div>' + blocklist("Add a name, client, or codename"),
-      "Full-strength AI, without your real details", "Your agent keeps its full strength. Passwords, API keys, IBANs, emails, and " + names + " are blocked or swapped for safe stand-ins before anything leaves " + THIS_MAC + ".",
-      finds() ? ["", "Names are found " + ON_HOST + ", also without a label."] : ["ask", autoMask() ? "Built-in rules work now. A name detector also catches names without a label." : "Auto-detect is off, so only secrets and your blocklist are masked."],
+    return step(1, "Smart Name Masking", "", '<div class="mini"><b>Auto-mask names, companies &amp; contacts</b><span>' + (autoMask() ? "On" : "Off") + "</span></div>" + one + '<div class="mini"><b>Personal blocklist</b><span>Optional. Always masked, everywhere.</span></div>' + blocklist("Add a name, client, or codename"),
+      "Full-strength AI, without your real details", "Your agent keeps its full strength. Passwords, API keys, IBANs, " + soft + " are blocked or swapped for safe stand-ins before anything leaves " + THIS_MAC + ".",
+      finds() ? ["", "Names are found " + ON_HOST + ", also without a label."] : ["ask", autoMask() ? "Auto-mask is on with built-in rules. An extra local detector also catches unlabeled names, companies, and places." : "Auto-mask is off, so only secrets and your blocklist are masked."],
       '<dl class="ex"><dt>You write</dt><dd>' + ex.map(function (p) { return p[0]; }).join("") + "</dd><dt>Cloud AI sees</dt><dd>" + ex.map(function (p) { return p[1]; }).join("") + "</dd></dl>") +
     step(2, "Folders &amp; Private File Handling", folders.items.length ? badge("main", "Private " + totalPrivate().toLocaleString("en-US")) : "", two,
       "Private files never reach regular cloud AI", "Medical, legal, tax, and credential files never go to regular cloud AI\u2014not even masked. " + (tee && ok ? "**" + (REMOTE ? "The host Mac" : "This Mac") + " encrypts them first, and only " + TEES[teeId()].box + " can read them.**" : ok ? "**Local AI reads them " + ON_HOST + ".**" : "Keep them " + ON_HOST + " with Local AI, or use a verified enclave when you want stronger answers."),

@@ -621,7 +621,6 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
     def test_name_detectors_are_two_independent_switches(self) -> None:
         self._views(
             self.demo,
-            "assert.ok(stage1().includes('Always blocked') && stage1().includes('Always on'));",
             "const on = id => new RegExp('data-act=\"det:' + id + '\" data-v=\"on\" aria-pressed=\"true\"').test(stage1());",
             "assert.ok(on('newmean') && on('gliner'));",
             "C.settings.newmean_pii_enabled = false; assert.ok(!on('newmean') && on('gliner'));",
@@ -630,6 +629,27 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "C.capabilities.ner_backends = { stdlib: true, newmean_pii: false, gliner: false }; C.capabilities.gliner_learner = {};",
             "assert.ok(!stage1().includes('det:newmean') && stage1().includes('Not installed')); U.guide = 'newmean|s1';",
             "for (const c of ['pip install', 'uv tool install']) assert.ok(stage1().includes(c + ' &#34;ai-privacy-kit[recommended] @ git+' + REPO + '.git&#34;'), c);",
+        )
+
+    def test_masking_has_three_rows_and_the_detectors_belong_to_auto_mask(self) -> None:
+        self._views(
+            self.demo,
+            "const rows = () => stage1().split('<div class=\"row ').slice(1), title = r => /<h3>([^<]+)</.exec(r)[1];",
+            "assert.deepStrictEqual(rows().map(title), ['Secrets', 'Auto-mask names, companies &#38; contacts', 'Personal blocklist']);",
+            "const [secrets, auto, words] = rows(); assert.ok(secrets.includes('Always blocked'));",
+            "for (const id of ['newmean', 'gliner']) assert.ok(auto.includes('data-item=\"' + id + '\"') && !words.includes('data-item=\"' + id + '\"'), id);",
+            "assert.ok(auto.indexOf('data-act=\"flip\" data-v=\"mask_third_party_details\"') < auto.indexOf('class=\"nest\"'));",
+            "assert.ok(auto.includes('Optional \u2014 boosts built-in rules on this Mac to catch unlabeled people, companies, and places.'));",
+            "assert.ok(auto.includes('11 MB \u00b7 catches unlabeled names, companies &amp; places') && auto.includes('451 names learned \u00b7 nightly local scan'));",
+            "const run = () => /<button[^>]*data-act=\"gliner\"[^>]*>/.exec(stage1())[0]; assert.ok(!run().includes('disabled'));",
+            "assert.ok(!/Always on|Built-in rules<|Name detector|Auto-detect/.test(stage1() + setupRows()));",
+            # Off: only secrets and the blocklist are masked, and no text says more than that.
+            "assert.ok(setupRows().includes('IBANs, emails, and names are blocked'));",
+            "C.settings.mask_third_party_details = false; const off = rows()[1], setup = setupRows();",
+            "assert.ok(off.includes('Masked: Blocklist only') && off.includes('Auto-mask is off, so extra local detectors are paused.') && !off.includes('boosts built-in rules'));",
+            "assert.ok(run().includes('disabled')); assert.ok(rows()[2].includes('Always masked, even when auto-mask is off.'));",
+            "assert.ok(setup.includes('IBANs, and entries on your blocklist are blocked') && setup.includes('Auto-mask is off, so only secrets and your blocklist are masked.'));",
+            "assert.ok(setup.includes('Installed. This also turns on auto-mask.') && !/emails/.test(setup.slice(0, setup.indexOf('data-step=\"2\"'))));",
         )
 
     def test_folders_show_a_plain_private_count_until_a_model_is_ready(self) -> None:
