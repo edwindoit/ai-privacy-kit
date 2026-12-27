@@ -147,6 +147,7 @@ from .egress import (
 from .keystore import (
     DEFAULT_PSEUDONYM_CIPHER,
     DEFAULT_PSEUDONYM_PQ_LEVEL,
+    KeyFileKeyStore,
     KeyStoreError,
     MirrorKeyStore,
     VALID_KEYSTORE_BACKENDS,
@@ -173,6 +174,7 @@ from .masked_mirror import (
     _is_hard_locked_secret_file,
     _is_subpath,
     _normalize_filter_relpath,
+    _probe_mirror_sync_lock_held,
     _validate_config_roots,
     _validate_proposal_id,
     _validate_safe_relpath,
@@ -1020,6 +1022,15 @@ def _sanitize_mirror_status(raw: Any) -> dict[str, Any] | None:
         "last_sync_at": last_sync_at,
         "project_count": len(projects),
     }
+
+
+def _is_regular_file_nofollow(path: Path) -> bool:
+    """Return True iff `path` exists as a regular non-symlink file."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return (not stat.S_ISLNK(st.st_mode)) and stat.S_ISREG(st.st_mode)
 
 
 def _safe_nonneg_int(val: Any) -> int:
@@ -4869,6 +4880,7 @@ class _ProxyRuntimeState:
     mirror_bg_executor: ThreadPoolExecutor | None = None
     mirror_bg_active: dict[str, Future[Any]] = field(default_factory=dict)
     mirror_bg_progress: dict[str, dict[str, Any]] = field(default_factory=dict)
+    mirror_bg_state_dirs: dict[str, Path] = field(default_factory=dict)
     mirror_bg_shutting_down: bool = False
     proposals_lock: threading.Lock = field(default_factory=threading.Lock)
     proposal_reviews: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -4924,11 +4936,37 @@ class _ProxyRuntimeState:
             self.mirror_bg_shutting_down = True
             executor = self.mirror_bg_executor
             self.mirror_bg_executor = None
+            tracked_jobs = [
+                (
+                    pid,
+                    fut,
+                    self.mirror_bg_state_dirs.get(pid),
+                    dict(self.mirror_bg_progress[pid]) if pid in self.mirror_bg_progress else None,
+                )
+                for pid, fut in self.mirror_bg_active.items()
+            ]
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
+        for _pid, fut, sdir, prev_prog in tracked_jobs:
+            if fut.cancelled() and sdir is not None:
+                try:
+                    write_mirror_sync_progress(
+                        sdir,
+                        build_mirror_sync_progress(
+                            state="error",
+                            phase="error",
+                            processed_files=int((prev_prog or {}).get("processed_files", 0) or 0),
+                            total_files=int((prev_prog or {}).get("total_files", 0) or 0),
+                            started_at=str((prev_prog or {}).get("started_at") or ""),
+                            error_code="sync_interrupted",
+                        ),
+                    )
+                except Exception:
+                    pass
         with self.mirror_bg_lock:
             self.mirror_bg_active.clear()
             self.mirror_bg_progress.clear()
+            self.mirror_bg_state_dirs.clear()
 
 
 class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -6892,6 +6930,26 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
             else:
                 mirror_status = {"projects": [], "last_sync_at": "", "project_count": 0}
+        if isinstance(mirror_status, dict) and isinstance(mirror_status.get("projects"), list):
+            live_bg_progress: dict[str, dict[str, Any]] = {}
+            with self._state.mirror_bg_lock:
+                for bg_pid, bg_fut in self._state.mirror_bg_active.items():
+                    if bg_fut is not None and not bg_fut.done():
+                        live_p = self._state.mirror_bg_progress.get(bg_pid)
+                        if live_p is not None:
+                            clean_live = _sanitize_mirror_sync_progress(live_p)
+                            if clean_live is not None:
+                                live_bg_progress[bg_pid] = clean_live
+            if live_bg_progress:
+                for proj in mirror_status["projects"]:
+                    if not isinstance(proj, dict):
+                        continue
+                    proj_pid = str(proj.get("project_id") or proj.get("name") or "")
+                    live_sp = live_bg_progress.get(proj_pid)
+                    if live_sp is not None:
+                        proj["sync_progress"] = live_sp
+                        if live_sp.get("state") == "syncing":
+                            proj["status"] = "syncing"
         trusted_control = self._is_trusted_control_request()
         if not trusted_control:
             # Never leak project names, filenames, or paths on untrusted / Funnel responses.
@@ -7931,7 +7989,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "Server is shutting down and cannot accept background mirror jobs.",
                 )
             existing_fut = state.mirror_bg_active.get(project_id)
-            if existing_fut is not None and not existing_fut.done():
+            if (existing_fut is not None and not existing_fut.done()) or (
+                _probe_mirror_sync_lock_held(state_dir) is True
+            ):
                 cur_prog = state.mirror_bg_progress.get(project_id)
                 if cur_prog is None:
                     try:
@@ -7961,6 +8021,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 ),
             )
             state.mirror_bg_progress[project_id] = dict(initial_progress)
+            state.mirror_bg_state_dirs[project_id] = state_dir
             state.invalidate_mirrors_cache()
 
             if state.mirror_bg_executor is None:
@@ -7973,9 +8034,22 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
             def _on_progress(prog: dict[str, Any]) -> None:
                 clean_p = _sanitize_mirror_sync_progress(prog)
-                if clean_p is not None:
-                    with state.mirror_bg_lock:
-                        state.mirror_bg_progress[project_id] = dict(clean_p)
+                if clean_p is None:
+                    return
+                # Hold in-memory progress at syncing/committing until post_reg.save() and
+                # invalidate_mirrors_cache() complete so pollers never see idle/done with stale registry metadata.
+                if clean_p.get("state") == "idle" or clean_p.get("phase") == "done":
+                    clean_p = build_mirror_sync_progress(
+                        state="syncing",
+                        phase="committing",
+                        processed_files=int(clean_p.get("processed_files", 0)),
+                        total_files=int(clean_p.get("total_files", 0)),
+                        started_at=str(clean_p.get("started_at") or initial_progress["started_at"]),
+                        updated_at=str(clean_p.get("updated_at") or ""),
+                        elapsed_s=float(clean_p.get("elapsed_s", 0.0)),
+                    )
+                with state.mirror_bg_lock:
+                    state.mirror_bg_progress[project_id] = dict(clean_p)
 
             def _runner() -> None:
                 try:
@@ -8005,10 +8079,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             pass
                 finally:
                     with state.mirror_bg_lock:
+                        state.invalidate_mirrors_cache()
                         if fut_holder and state.mirror_bg_active.get(project_id) is fut_holder[0]:
                             state.mirror_bg_active.pop(project_id, None)
                             state.mirror_bg_progress.pop(project_id, None)
-                    state.invalidate_mirrors_cache()
+                            state.mirror_bg_state_dirs.pop(project_id, None)
 
             fut = state.mirror_bg_executor.submit(_runner)
             fut_holder.append(fut)
@@ -8083,7 +8158,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
         airlock_cfg = ctrl_settings.to_airlock_config(strict_outbound_leak_check=True)
         if background:
-            mirrors_root = self._state.mirrors_root
+            state = self._state
+            mirrors_root = state.mirrors_root
             try:
                 eff_pid = project_id if project_id is not None else derive_safe_project_id(source_dir)
                 eff_profile: Literal["vault", "code"] = (
@@ -8107,26 +8183,31 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 bg_ks = self._resolve_mirror_keystore(bg_cfg.state_dir) if want_encrypted else None
 
                 def _pre_register_onboard() -> None:
-                    with self._state.mirrors_lock:
+                    with state.mirrors_lock:
                         pre_reg = MirrorProjectRegistry.load_or_create(mirrors_root)
                         pre_reg.upsert(bg_cfg, None)
                         pre_reg.save()
 
                 def _bg_onboard_worker(on_progress: Callable[[dict[str, Any]], None]) -> None:
-                    sync_res = sync_project_mirror(
-                        bg_cfg,
-                        force_full=False,
-                        encrypt_at_rest=False,
-                        progress_callback=on_progress,
-                    )
-                    if want_encrypted and bg_ks is not None:
+                    if (
+                        want_encrypted
+                        and bg_ks is not None
+                        and _is_regular_file_nofollow(bg_cfg.state_dir / ProjectPseudonymStore.FILENAME)
+                    ):
                         migrate_pseudonym_store_encryption(
                             bg_cfg.state_dir,
                             project_id=bg_cfg.project_id,
                             enable=True,
                             keystore=bg_ks,
                         )
-                    with self._state.mirrors_lock:
+                    sync_res = sync_project_mirror(
+                        bg_cfg,
+                        force_full=False,
+                        encrypt_at_rest=want_encrypted,
+                        keystore=bg_ks,
+                        progress_callback=on_progress,
+                    )
+                    with state.mirrors_lock:
                         post_reg = MirrorProjectRegistry.load_or_create(mirrors_root)
                         post_reg.upsert(bg_cfg, sync_res)
                         post_reg.save()
@@ -8302,6 +8383,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
     def _resolve_mirror_keystore(self, state_dir: Path) -> MirrorKeyStore:
         """Resolve the separated keystore for mirror encryption operations."""
         if self._state.mirror_keystore is not None:
+            if isinstance(self._state.mirror_keystore, KeyFileKeyStore):
+                self._state.mirror_keystore.validate_separated_from(state_dir)
             return self._state.mirror_keystore
         return resolve_default_keystore(
             key_file_dir=self._state.mirror_keystore_dir,
@@ -8321,6 +8404,32 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 return (not stat.S_ISLNK(st.st_mode)) and stat.S_ISREG(st.st_mode)
             except OSError:
                 return False
+
+    def _should_encrypt_mirror_sync(
+        self,
+        state_dir: Path,
+        project_id: str,
+        ctrl_settings: ControlCenterSettings,
+    ) -> bool:
+        """Return True when syncing should encrypt at rest (honoring global default for uninitialized stores)."""
+        if self._mirror_store_is_encrypted(state_dir, project_id):
+            return True
+        if not _is_regular_file_nofollow(
+            state_dir / ProjectPseudonymStore.FILENAME
+        ) and not _is_regular_file_nofollow(
+            state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
+        ):
+            return bool(ctrl_settings.encrypt_pseudonym_maps)
+        return False
+
+    def _is_mirror_sync_active_locked(self, project_id: str, state_dir: Path | None = None) -> bool:
+        """Return True if an in-process or external CLI sync is active. Caller must hold `mirror_bg_lock`."""
+        fut = self._state.mirror_bg_active.get(project_id)
+        if fut is not None and not fut.done():
+            return True
+        if state_dir is not None and _probe_mirror_sync_lock_held(state_dir) is True:
+            return True
+        return False
 
     def _build_live_mirror_config_for_entry(
         self,
@@ -8395,9 +8504,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         ctrl_settings = self._state.control_store.get()
 
         if background:
-            mirrors_root = self._state.mirrors_root
+            state = self._state
+            mirrors_root = state.mirrors_root
             try:
-                with self._state.mirrors_lock:
+                with state.mirrors_lock:
                     reg = MirrorProjectRegistry.load_or_create(mirrors_root)
                     if target_pid is not None:
                         entry = reg.get(target_pid)
@@ -8412,7 +8522,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 prepared_jobs: list[tuple[ProjectMirrorConfig, bool, MirrorKeyStore | None]] = []
                 for item_entry in bg_targets:
                     item_state_dir = Path(item_entry.state_dir)
-                    item_encrypted = self._mirror_store_is_encrypted(item_state_dir, item_entry.project_id)
+                    item_encrypted = self._should_encrypt_mirror_sync(
+                        item_state_dir, item_entry.project_id, ctrl_settings
+                    )
                     item_ks = self._resolve_mirror_keystore(item_state_dir) if item_encrypted else None
                     cfg = self._build_live_mirror_config_for_entry(item_entry, ctrl_settings)
                     _validate_config_roots(cfg, require_source_exists=True)
@@ -8433,7 +8545,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                                 keystore=w_ks,
                                 progress_callback=on_progress,
                             )
-                            with self._state.mirrors_lock:
+                            with state.mirrors_lock:
                                 post_reg = MirrorProjectRegistry.load_or_create(mirrors_root)
                                 post_reg.upsert(w_cfg, sync_res)
                                 post_reg.save()
@@ -8498,9 +8610,34 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         pending_counts = self._pending_diff_counts_by_project()
+        raw_per_project: list[tuple[MirrorProjectEntry, dict[str, Any]]] = []
         per_project: list[dict[str, Any]] = []
 
         try:
+            # Strict lock ordering: mirror_bg_lock -> mirrors_lock to check active background/external syncs.
+            with self._state.mirror_bg_lock:
+                with self._state.mirrors_lock:
+                    chk_reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
+                    if target_pid is not None:
+                        chk_entry = chk_reg.get(target_pid)
+                        if chk_entry is None:
+                            raise _HttpRequestError(
+                                404, "not_found", "mirror_not_found", "Onboarded mirror project not found."
+                            )
+                        chk_targets = (chk_entry,)
+                    else:
+                        chk_targets = chk_reg.list_entries()
+                    for chk_item in chk_targets:
+                        if self._is_mirror_sync_active_locked(
+                            chk_item.project_id, Path(chk_item.state_dir)
+                        ):
+                            raise _HttpRequestError(
+                                409,
+                                "conflict",
+                                "mirror_sync_in_progress",
+                                "Cannot run foreground mirror sync while a sync is already in progress.",
+                            )
+
             with self._state.mirrors_lock:
                 reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
                 if target_pid is not None:
@@ -8522,7 +8659,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
                 for item_entry in targets:
                     item_state_dir = Path(item_entry.state_dir)
-                    item_encrypted = self._mirror_store_is_encrypted(item_state_dir, item_entry.project_id)
+                    item_encrypted = self._should_encrypt_mirror_sync(
+                        item_state_dir, item_entry.project_id, ctrl_settings
+                    )
                     item_ks = self._resolve_mirror_keystore(item_state_dir) if item_encrypted else None
                     cfg = self._build_live_mirror_config_for_entry(
                         item_entry,
@@ -8544,20 +8683,19 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     total_locked += len(sync_res.blocked_files)
                     total_elapsed += float(sync_res.elapsed_ms)
                     all_warnings.extend(scrubbed_warns)
-                    per_project.append(
-                        {
-                            "project_id": updated_entry.project_id,
-                            "synced_files": _safe_nonneg_int(sync_res.synced_files),
-                            "unchanged_files": _safe_nonneg_int(sync_res.unchanged_files),
-                            "strict_excluded_count": _safe_nonneg_int(sync_res.strict_excluded_count),
-                            "locked_secret_files_count": len(sync_res.blocked_files),
-                            "elapsed_ms": round(float(sync_res.elapsed_ms), 2),
-                            "warnings": scrubbed_warns,
-                            "project": self._sanitize_mirror_entry(
-                                updated_entry,
-                                pending_diffs_by_project=pending_counts,
-                            ),
-                        }
+                    raw_per_project.append(
+                        (
+                            updated_entry,
+                            {
+                                "project_id": updated_entry.project_id,
+                                "synced_files": _safe_nonneg_int(sync_res.synced_files),
+                                "unchanged_files": _safe_nonneg_int(sync_res.unchanged_files),
+                                "strict_excluded_count": _safe_nonneg_int(sync_res.strict_excluded_count),
+                                "locked_secret_files_count": len(sync_res.blocked_files),
+                                "elapsed_ms": round(float(sync_res.elapsed_ms), 2),
+                                "warnings": scrubbed_warns,
+                            },
+                        )
                     )
                 if targets:
                     reg.save()
@@ -8590,10 +8728,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 500, "internal_error", "mirror_sync_io_error", self._scrub_warning(exc)
             ) from exc
         finally:
-            if per_project:
+            if raw_per_project:
                 self._invalidate_mirrors_cache()
 
         self._invalidate_mirrors_cache()
+        # Sanitize outside mirrors_lock so get_mirror_sync_progress (mirror_bg_lock) never nests inside mirrors_lock.
+        for updated_entry, item_summary in raw_per_project:
+            item_out = dict(item_summary)
+            item_out["project"] = self._sanitize_mirror_entry(
+                updated_entry,
+                pending_diffs_by_project=pending_counts,
+            )
+            per_project.append(item_out)
         if target_pid is not None and per_project:
             single = dict(per_project[0])
             single["ok"] = True
@@ -8624,19 +8770,25 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "Mirror management is not configured on this server.",
             )
         project_id = _validate_mirror_project_id_strict(payload.get("project_id"), field_name="project_id")
-        if self._state.is_mirror_bg_active(project_id):
-            raise _HttpRequestError(
-                409,
-                "conflict",
-                "mirror_sync_in_progress",
-                "Cannot remove a mirror while a background sync is in progress.",
-            )
         try:
-            with self._state.mirrors_lock:
-                reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
-                removed = reg.remove(project_id)
-                if removed:
-                    reg.save()
+            # Atomic check + registry update under strict lock order: mirror_bg_lock -> mirrors_lock.
+            with self._state.mirror_bg_lock:
+                with self._state.mirrors_lock:
+                    reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
+                    entry = reg.get(project_id)
+                    entry_state_dir = Path(entry.state_dir) if entry is not None else None
+                    if self._is_mirror_sync_active_locked(project_id, entry_state_dir):
+                        raise _HttpRequestError(
+                            409,
+                            "conflict",
+                            "mirror_sync_in_progress",
+                            "Cannot remove a mirror while a sync is in progress.",
+                        )
+                    removed = reg.remove(project_id)
+                    if removed:
+                        reg.save()
+        except _HttpRequestError:
+            raise
         except (MirrorSecurityError, MirrorConflictError, ContractValidationError, OSError) as exc:
             raise _HttpRequestError(
                 500, "internal_error", "mirror_remove_failed", self._scrub_warning(exc)
@@ -8670,18 +8822,53 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         if self._state.mirror_encrypt_fn is not None:
             cb_all_match_enable = target_pid is None
             try:
-                with self._state.mirrors_lock:
-                    cb_res = self._state.mirror_encrypt_fn(enable, target_pid)
-                    if target_pid is not None and self._state.mirrors_root is not None:
-                        try:
-                            cb_reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
-                            cb_entries = cb_reg.list_entries()
-                            cb_all_match_enable = bool(cb_entries) and all(
-                                self._mirror_store_is_encrypted(Path(e.state_dir), e.project_id) == enable
-                                for e in cb_entries
-                            )
-                        except Exception:
-                            cb_all_match_enable = False
+                with self._state.mirror_bg_lock:
+                    with self._state.mirrors_lock:
+                        if target_pid is not None:
+                            cb_sdir: Path | None = None
+                            if self._state.mirrors_root is not None:
+                                chk_reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
+                                chk_entry = chk_reg.get(target_pid)
+                                if chk_entry is not None:
+                                    cb_sdir = Path(chk_entry.state_dir)
+                            if self._is_mirror_sync_active_locked(target_pid, cb_sdir):
+                                raise _HttpRequestError(
+                                    409,
+                                    "conflict",
+                                    "mirror_sync_in_progress",
+                                    "Cannot change pseudonym map encryption while a mirror sync is in progress.",
+                                )
+                        else:
+                            if any(not f.done() for f in self._state.mirror_bg_active.values()):
+                                raise _HttpRequestError(
+                                    409,
+                                    "conflict",
+                                    "mirror_sync_in_progress",
+                                    "Cannot change pseudonym map encryption while a mirror sync is in progress.",
+                                )
+                            if self._state.mirrors_root is not None:
+                                chk_reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
+                                for chk_entry in chk_reg.list_entries():
+                                    if _probe_mirror_sync_lock_held(Path(chk_entry.state_dir)) is True:
+                                        raise _HttpRequestError(
+                                            409,
+                                            "conflict",
+                                            "mirror_sync_in_progress",
+                                            "Cannot change pseudonym map encryption while a mirror sync is in progress.",
+                                        )
+                        cb_res = self._state.mirror_encrypt_fn(enable, target_pid)
+                        if target_pid is not None and self._state.mirrors_root is not None:
+                            try:
+                                cb_reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
+                                cb_entries = cb_reg.list_entries()
+                                cb_all_match_enable = bool(cb_entries) and all(
+                                    self._mirror_store_is_encrypted(Path(e.state_dir), e.project_id) == enable
+                                    for e in cb_entries
+                                )
+                            except Exception:
+                                cb_all_match_enable = False
+            except _HttpRequestError:
+                raise
             except OptionalDependencyError as exc:
                 raise _HttpRequestError(
                     503,
@@ -8815,57 +9002,77 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         results: list[dict[str, Any]] = []
         all_mirrors_match_enable = True
         try:
-            with self._state.mirrors_lock:
-                reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
-                all_entries = reg.list_entries()
-                if target_pid is not None:
-                    entry = reg.get(target_pid)
-                    if entry is None:
-                        raise _HttpRequestError(
-                            404,
-                            "not_found",
-                            "mirror_not_found",
-                            "Onboarded mirror project not found.",
-                        )
-                    targets = (entry,)
-                else:
-                    targets = all_entries
+            # Atomic active-sync guard + migration under strict lock order: mirror_bg_lock -> mirrors_lock.
+            with self._state.mirror_bg_lock:
+                with self._state.mirrors_lock:
+                    reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
+                    all_entries = reg.list_entries()
+                    if target_pid is not None:
+                        entry = reg.get(target_pid)
+                        if entry is None:
+                            raise _HttpRequestError(
+                                404,
+                                "not_found",
+                                "mirror_not_found",
+                                "Onboarded mirror project not found.",
+                            )
+                        targets = (entry,)
+                    else:
+                        targets = all_entries
+                        if any(not f.done() for f in self._state.mirror_bg_active.values()):
+                            raise _HttpRequestError(
+                                409,
+                                "conflict",
+                                "mirror_sync_in_progress",
+                                "Cannot change pseudonym map encryption while a mirror sync is in progress.",
+                            )
 
-                for item_entry in targets:
-                    state_dir = Path(item_entry.state_dir)
-                    needs_keystore = enable or self._mirror_store_is_encrypted(
-                        state_dir, item_entry.project_id
-                    )
-                    if needs_keystore and not sec_cap["encryption_available"]:
-                        raise _HttpRequestError(
-                            503,
-                            "service_unavailable",
-                            "encryption_unavailable",
-                            "Pseudonym map encryption backend is unavailable on this host; cannot migrate encrypted mirror store.",
-                        )
-                    eff_ks = self._resolve_mirror_keystore(state_dir) if needs_keystore else None
-                    mig = migrate_pseudonym_store_encryption(
-                        state_dir,
-                        project_id=item_entry.project_id,
-                        enable=enable,
-                        keystore=eff_ks,
-                    )
-                    results.append(
-                        {
-                            "project_id": _sanitize_mirror_ident(mig.get("project_id")) or item_entry.project_id,
-                            "encrypted": bool(mig.get("encrypted", enable)),
-                            "changed": bool(mig.get("changed", False)),
-                            "generation": max(1, _safe_nonneg_int(mig.get("generation", 1))),
-                        }
-                    )
-                if target_pid is not None:
-                    for other in all_entries:
-                        if other.project_id != target_pid and (
-                            self._mirror_store_is_encrypted(Path(other.state_dir), other.project_id)
-                            != enable
+                    for item_entry in targets:
+                        if self._is_mirror_sync_active_locked(
+                            item_entry.project_id, Path(item_entry.state_dir)
                         ):
-                            all_mirrors_match_enable = False
-                            break
+                            raise _HttpRequestError(
+                                409,
+                                "conflict",
+                                "mirror_sync_in_progress",
+                                "Cannot change pseudonym map encryption while a mirror sync is in progress.",
+                            )
+
+                    for item_entry in targets:
+                        state_dir = Path(item_entry.state_dir)
+                        needs_keystore = enable or self._mirror_store_is_encrypted(
+                            state_dir, item_entry.project_id
+                        )
+                        if needs_keystore and not sec_cap["encryption_available"]:
+                            raise _HttpRequestError(
+                                503,
+                                "service_unavailable",
+                                "encryption_unavailable",
+                                "Pseudonym map encryption backend is unavailable on this host; cannot migrate encrypted mirror store.",
+                            )
+                        eff_ks = self._resolve_mirror_keystore(state_dir) if needs_keystore else None
+                        mig = migrate_pseudonym_store_encryption(
+                            state_dir,
+                            project_id=item_entry.project_id,
+                            enable=enable,
+                            keystore=eff_ks,
+                        )
+                        results.append(
+                            {
+                                "project_id": _sanitize_mirror_ident(mig.get("project_id")) or item_entry.project_id,
+                                "encrypted": bool(mig.get("encrypted", enable)),
+                                "changed": bool(mig.get("changed", False)),
+                                "generation": max(1, _safe_nonneg_int(mig.get("generation", 1))),
+                            }
+                        )
+                    if target_pid is not None:
+                        for other in all_entries:
+                            if other.project_id != target_pid and (
+                                self._mirror_store_is_encrypted(Path(other.state_dir), other.project_id)
+                                != enable
+                            ):
+                                all_mirrors_match_enable = False
+                                break
         except _HttpRequestError:
             raise
         except OptionalDependencyError as exc:

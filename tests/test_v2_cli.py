@@ -4862,6 +4862,153 @@ class MirrorProgressAndBackgroundCliTests(unittest.TestCase):
             self.assertEqual(st_obj["project_id"], "bg-demo")
             self.assertEqual(st_obj["sync_progress"]["state"], "syncing")
 
+    def test_onboard_background_validates_key_dir_preserves_encryption_and_guards_duplicate_spawn(self) -> None:
+        import hashlib
+        import hmac
+        from gateway.core import airlock as airlock_mod
+        from gateway.core.masked_mirror import (
+            ProjectPseudonymStore,
+            _acquire_mirror_sync_lock,
+            _release_mirror_sync_lock,
+            build_mirror_sync_progress,
+            read_mirror_sync_progress,
+            write_mirror_sync_progress,
+        )
+
+        class _TestAEAD:
+            def __init__(self, key: bytes) -> None:
+                self._key = bytes(key)
+
+            def _keystream(self, nonce: bytes, length: int) -> bytes:
+                out = bytearray()
+                ctr = 0
+                while len(out) < length:
+                    out.extend(hashlib.sha256(self._key + nonce + ctr.to_bytes(4, "big")).digest())
+                    ctr += 1
+                return bytes(out[:length])
+
+            def encrypt(self, nonce: bytes, data: bytes, aad: bytes | None) -> bytes:
+                ks_b = self._keystream(nonce, len(data))
+                ct = bytes(a ^ b for a, b in zip(data, ks_b))
+                tag = hmac.new(self._key, nonce + (aad or b"") + ct, hashlib.sha256).digest()[:16]
+                return ct + tag
+
+            def decrypt(self, nonce: bytes, data: bytes, aad: bytes | None) -> bytes:
+                if len(data) < 16:
+                    raise ValueError("short ciphertext")
+                ct, tag = data[:-16], data[-16:]
+                exp = hmac.new(self._key, nonce + (aad or b"") + ct, hashlib.sha256).digest()[:16]
+                if not hmac.compare_digest(tag, exp):
+                    raise ValueError("auth tag mismatch")
+                ks_b = self._keystream(nonce, len(ct))
+                return bytes(a ^ b for a, b in zip(ct, ks_b))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "enc_cli_repo"
+            src.mkdir()
+            (src / "note.md").write_text("Client Nora Lindqvist at Northbridge Holdings.\n", encoding="utf-8")
+            mirrors_root = root / "mirrors"
+            sep_key_dir = root / "keys"
+            sep_key_dir.mkdir(mode=0o700)
+
+            with (
+                mock.patch.object(
+                    airlock_mod,
+                    "_resolve_aesgcm",
+                    side_effect=lambda key, aead_cls=None: (aead_cls or _TestAEAD)(bytes(key)),
+                ),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=True),
+            ):
+                # 1. Co-located key_dir (nested inside state_dir) MUST fail closed BEFORE spawning!
+                bad_key_dir = mirrors_root / "state" / "coloc-demo" / "keys"
+                bad_key_dir.mkdir(parents=True, mode=0o700)
+                with mock.patch("gateway.v2_cli.subprocess.Popen") as popen_coloc:
+                    rc_coloc, _, _ = self._run_cli([
+                        "mirror", "onboard", str(src),
+                        "--mirrors-root", str(mirrors_root),
+                        "--settings-path", ":memory:",
+                        "--project-id", "coloc-demo",
+                        "--key-dir", str(bad_key_dir),
+                        "--background",
+                    ])
+                    self.assertNotEqual(rc_coloc, 0)
+                    popen_coloc.assert_not_called()
+
+                # 2. Missing control-center.json (`--settings-path :memory:` + separated `--key-dir`):
+                #    `onboard --background` forwards `--encrypt` and `--key-dir`, and running that
+                #    spawned child command creates `pseudonym_map.enc` (NEVER plaintext `pseudonym_map.json`)!
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 51515
+                with mock.patch("gateway.v2_cli.subprocess.Popen", return_value=fake_proc) as popen_enc:
+                    rc_enc, out_enc, err_enc = self._run_cli([
+                        "mirror", "onboard", str(src),
+                        "--mirrors-root", str(mirrors_root),
+                        "--settings-path", ":memory:",
+                        "--project-id", "enc-bg-cli",
+                        "--profile", "vault",
+                        "--key-dir", str(sep_key_dir),
+                        "--no-seed",
+                        "--background",
+                        "--json",
+                    ])
+                    self.assertEqual(rc_enc, 0, err_enc)
+                    popen_enc.assert_called_once()
+                    spawned_argv = popen_enc.call_args[0][0]
+                    self.assertIn("--encrypt", spawned_argv)
+                    self.assertIn("--key-dir", spawned_argv)
+                    self.assertIn(str(sep_key_dir), spawned_argv)
+
+                # Execute the exact child CLI args (`mirror sync ...`) and verify `.enc` only!
+                child_cli_args = spawned_argv[3:]  # strip [sys.executable, "-m", "gateway.v2_cli"]
+                rc_child, _, err_child = self._run_cli(child_cli_args)
+                self.assertEqual(rc_child, 0, err_child)
+                enc_sdir = mirrors_root / "state" / "enc-bg-cli"
+                self.assertTrue((enc_sdir / ProjectPseudonymStore.ENCRYPTED_FILENAME).is_file())
+                self.assertFalse((enc_sdir / ProjectPseudonymStore.FILENAME).exists())
+
+            # 3. Duplicate `--background` guard: while `sync.lock` is held, MUST NOT overwrite
+            #    `sync_progress.json` or spawn a second worker!
+            dup_sdir = mirrors_root / "state" / "dup-bg-cli"
+            dup_sdir.mkdir(parents=True, exist_ok=True)
+            write_mirror_sync_progress(
+                dup_sdir,
+                build_mirror_sync_progress(
+                    state="syncing",
+                    phase="masking",
+                    processed_files=42,
+                    total_files=100,
+                    percent=42,
+                ),
+            )
+            lock_fd = _acquire_mirror_sync_lock(dup_sdir)
+            try:
+                with mock.patch("gateway.v2_cli.subprocess.Popen") as popen_dup:
+                    rc_dup, out_dup, err_dup = self._run_cli([
+                        "mirror", "onboard", str(src),
+                        "--mirrors-root", str(mirrors_root),
+                        "--settings-path", ":memory:",
+                        "--project-id", "dup-bg-cli",
+                        "--profile", "code",
+                        "--no-seed",
+                        "--background",
+                        "--json",
+                    ])
+                    self.assertEqual(rc_dup, 0, err_dup)
+                    popen_dup.assert_not_called()
+                dup_payload = json.loads(out_dup)
+                self.assertTrue(dup_payload["ok"])
+                self.assertTrue(dup_payload["already_running"])
+                self.assertEqual(dup_payload["sync_progress"]["percent"], 42)
+                self.assertEqual(dup_payload["sync_progress"]["phase"], "masking")
+                disk_sp = read_mirror_sync_progress(dup_sdir)
+                self.assertIsNotNone(disk_sp)
+                assert disk_sp is not None
+                self.assertEqual(disk_sp["percent"], 42)
+                self.assertEqual(disk_sp["phase"], "masking")
+            finally:
+                _release_mirror_sync_lock(lock_fd)
+
 
 if __name__ == "__main__":
     unittest.main()

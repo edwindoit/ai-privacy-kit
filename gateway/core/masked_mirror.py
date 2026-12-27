@@ -4434,12 +4434,14 @@ def _acquire_mirror_sync_lock(state_dir: Path) -> int | None:
     )
     fd: int | None = None
     try:
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(leaf_name, flags, 0o600, dir_fd=parent_fd)
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.EMLINK):
                 raise MirrorSecurityError(f"Refusing symlink sync.lock: {lock_path}") from exc
+            if exc.errno in (errno.ENXIO, errno.EAGAIN, errno.EWOULDBLOCK):
+                raise MirrorSecurityError(f"Refusing non-regular sync.lock: {lock_path}") from exc
             raise
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -4996,13 +4998,19 @@ def _sync_project_mirror_locked(
     allow_dates = "DATE" not in session.config.disabled_mask_labels
     allow_amounts = "AMOUNT" not in session.config.disabled_mask_labels
     parallel_pool: ThreadPoolExecutor | None = None
-    if newmean_detector is not None and scanned_files >= 2:
-        # Warm up the redactor once on the main thread before spinning up worker threads.
-        newmean_detector._ensure_redactor()
-        parallel_pool = ThreadPoolExecutor(
-            max_workers=eff_workers,
-            thread_name_prefix="mirror-ner",
-        )
+
+    def _ensure_parallel_pool() -> ThreadPoolExecutor | None:
+        nonlocal parallel_pool
+        if newmean_detector is None:
+            return None
+        if parallel_pool is None:
+            # Warm up the redactor once on the main thread before spinning up worker threads.
+            newmean_detector._ensure_redactor()
+            parallel_pool = ThreadPoolExecutor(
+                max_workers=eff_workers,
+                thread_name_prefix="mirror-ner",
+            )
+        return parallel_pool
 
     try:
         # 2. Pre-build folder entity hints and consistent mirror filename/stem maps (`vault` profile).
@@ -5020,7 +5028,7 @@ def _sync_project_mirror_locked(
             _build_vault_relpath_seg_session(session) if config.profile == "vault" else None
         )
         precomputed_seg_spans: dict[str, list[EntitySpan]] | None = None
-        if config.profile == "vault" and parallel_pool is not None and newmean_detector is not None:
+        if config.profile == "vault" and newmean_detector is not None:
             unique_seg_texts: list[str] = []
             seen_seg_texts: set[str] = set()
             for rel in discovered_relpaths:
@@ -5038,15 +5046,17 @@ def _sync_project_mirror_locked(
                         seen_seg_texts.add(seg_text)
                         unique_seg_texts.append(seg_text)
             if len(unique_seg_texts) >= 2:
-                def _detect_seg(seg_in: str) -> list[EntitySpan]:
-                    return newmean_detector.detect(
-                        seg_in,
-                        enable_date_detection=False,
-                        enable_amount_detection=False,
-                    )
+                seg_pool = _ensure_parallel_pool()
+                if seg_pool is not None:
+                    def _detect_seg(seg_in: str) -> list[EntitySpan]:
+                        return newmean_detector.detect(
+                            seg_in,
+                            enable_date_detection=False,
+                            enable_amount_detection=False,
+                        )
 
-                seg_results = list(parallel_pool.map(_detect_seg, unique_seg_texts))
-                precomputed_seg_spans = dict(zip(unique_seg_texts, seg_results))
+                    seg_results = list(seg_pool.map(_detect_seg, unique_seg_texts))
+                    precomputed_seg_spans = dict(zip(unique_seg_texts, seg_results))
 
         planned_mirror_relpath: dict[str, str] = {}
         for rel in discovered_relpaths:
@@ -5230,7 +5240,6 @@ def _sync_project_mirror_locked(
                             mir_rel,
                             mir_path,
                             st,
-                            raw_text,
                             raw_sha256,
                             expected_mirror_mode,
                             sensitivity,
@@ -5244,17 +5253,19 @@ def _sync_project_mirror_locked(
 
             # Phase B: parallel `newmean_pii` pre-detection for the non-STRICT text files in this batch.
             precomputed_by_item_idx: dict[int, list[EntitySpan]] = {}
-            if parallel_pool is not None and newmean_detector is not None and len(mask_texts) >= 2:
-                def _detect_one(text_in: str) -> list[EntitySpan]:
-                    return newmean_detector.detect(
-                        text_in,
-                        enable_date_detection=allow_dates,
-                        enable_amount_detection=allow_amounts,
-                    )
+            if newmean_detector is not None and len(mask_texts) >= 2:
+                batch_pool = _ensure_parallel_pool()
+                if batch_pool is not None:
+                    def _detect_one(text_in: str) -> list[EntitySpan]:
+                        return newmean_detector.detect(
+                            text_in,
+                            enable_date_detection=allow_dates,
+                            enable_amount_detection=allow_amounts,
+                        )
 
-                detected_results = list(parallel_pool.map(_detect_one, mask_texts))
-                for idx_pos, spans in zip(mask_indices, detected_results):
-                    precomputed_by_item_idx[idx_pos] = spans
+                    detected_results = list(batch_pool.map(_detect_one, mask_texts))
+                    for idx_pos, spans in zip(mask_indices, detected_results):
+                        precomputed_by_item_idx[idx_pos] = spans
 
             # Phase C: 100% deterministic sequential vault updates, leak guards, atomic writes & manifest.
             for item_idx, (kind, payload_item) in enumerate(batch_items):
@@ -5312,7 +5323,6 @@ def _sync_project_mirror_locked(
                         mir_rel,
                         mir_path,
                         st,
-                        raw_text,
                         raw_sha256,
                         expected_mirror_mode,
                         sensitivity,
@@ -5322,7 +5332,7 @@ def _sync_project_mirror_locked(
                     # Mask and run fail-closed outbound leak check BEFORE writing to mirror_root.
                     try:
                         masked_text, ent_counts, perm_counts = _mask_content_for_mirror(
-                            raw_text,
+                            "",
                             config=config,
                             session=session,
                             store=store,

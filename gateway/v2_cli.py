@@ -1623,6 +1623,21 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
                 mp.add_argument("--all", action="store_true", help="Incrementally sync all onboarded projects.")
                 mp.add_argument("--force", action="store_true", help="Force full re-mask of every file.")
                 mp.add_argument("--no-seed", action="store_true", help="Disable automatic local entity seeding from git history and markdown files.")
+                sync_enc_grp = mp.add_mutually_exclusive_group()
+                sync_enc_grp.add_argument(
+                    "--encrypt",
+                    dest="encrypt_override",
+                    action="store_true",
+                    default=None,
+                    help="Encrypt a newly initialized pseudonym store at rest (fails closed if plaintext store exists).",
+                )
+                sync_enc_grp.add_argument(
+                    "--no-encrypt",
+                    dest="encrypt_override",
+                    action="store_false",
+                    default=None,
+                    help="Initialize a new pseudonym store in plaintext even if global default encryption is enabled.",
+                )
             if act_name in ("sync", "diff", "apply", "encrypt"):
                 mp.add_argument(
                     "--key-dir",
@@ -2521,13 +2536,14 @@ def _make_cli_mirror_progress_callback(
 
 
 def _run_mirror(args: argparse.Namespace) -> int:
-    from .core.keystore import resolve_default_keystore  # noqa: PLC0415
+    from .core.keystore import KeyFileKeyStore, resolve_default_keystore  # noqa: PLC0415
     from .core.masked_mirror import (  # noqa: PLC0415
         MirrorProjectRegistry,
         MirrorSecurityError,
         ProjectMirrorConfig,
         ProjectPseudonymStore,
         _ensure_dir_nofollow,
+        _probe_mirror_sync_lock_held,
         _validate_config_roots,
         apply_mirror_diff,
         build_mirror_sync_progress,
@@ -2559,6 +2575,40 @@ def _run_mirror(args: argparse.Namespace) -> int:
         if not _is_reg_nosym(state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME):
             return None
         return resolve_default_keystore(key_file_dir=key_dir_arg, state_dir=state_dir)
+
+    def _resolve_sync_encryption(
+        state_dir: Path,
+        encrypt_override: bool | None,
+    ) -> tuple[bool, Any | None]:
+        """Resolve `(want_enc_sync, keystore)` fail-closed for `mirror sync`."""
+        enc_exists = _is_reg_nosym(state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME)
+        plain_exists = _is_reg_nosym(state_dir / ProjectPseudonymStore.FILENAME)
+        if enc_exists:
+            if encrypt_override is False:
+                raise ContractValidationError(
+                    "Refusing `--no-encrypt` on an already-encrypted pseudonym store; use `mirror encrypt --disable`."
+                )
+            return True, resolve_default_keystore(key_file_dir=key_dir_arg, state_dir=state_dir)
+        if plain_exists:
+            if encrypt_override is True:
+                return True, resolve_default_keystore(key_file_dir=key_dir_arg, state_dir=state_dir)
+            return False, None
+        # Uninitialized store: honor explicit flag, else match `mirror onboard` policy.
+        if encrypt_override is not None:
+            want_enc = bool(encrypt_override)
+        elif cc_settings is not None:
+            want_enc = bool(cc_settings.encrypt_pseudonym_maps)
+        elif key_dir_arg is not None:
+            want_enc = bool(
+                is_pseudonym_encryption_available(key_file_dir=key_dir_arg)
+            ) and not has_plaintext_pseudonym_maps(mirrors_root)
+        else:
+            want_enc = bool(
+                ControlCenterSettings().encrypt_pseudonym_maps
+            ) and not has_plaintext_pseudonym_maps(mirrors_root)
+        if want_enc:
+            return True, resolve_default_keystore(key_file_dir=key_dir_arg, state_dir=state_dir)
+        return False, None
 
     env_mirrors_raw = (os.environ.get("AI_PRIVACY_KIT_MIRRORS_ROOT") or "").strip()
     mirrors_root = (
@@ -2660,6 +2710,51 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 seed_entities=not bool(getattr(args, "no_seed", False)),
             )
             _validate_config_roots(bg_cfg, require_source_exists=True)
+            if isinstance(onboard_ks, KeyFileKeyStore):
+                onboard_ks.validate_separated_from(bg_cfg.state_dir)
+            if _probe_mirror_sync_lock_held(bg_cfg.state_dir) is True:
+                try:
+                    existing_progress = read_mirror_sync_progress(bg_cfg.state_dir)
+                except (MirrorSecurityError, OSError):
+                    existing_progress = None
+                if existing_progress is None:
+                    existing_progress = build_mirror_sync_progress(
+                        state="syncing",
+                        phase="scanning",
+                        processed_files=0,
+                        total_files=0,
+                    )
+                reg_bg = MirrorProjectRegistry.load_or_create(mirrors_root)
+                existing_entry = reg_bg.get(bg_cfg.project_id)
+                bg_running_out = {
+                    "ok": True,
+                    "accepted": True,
+                    "already_running": True,
+                    "background": True,
+                    "project": (
+                        existing_entry.to_dict()
+                        if existing_entry is not None
+                        else {
+                            "project_id": bg_cfg.project_id,
+                            "source_root": str(bg_cfg.source_root),
+                            "mirror_root": str(bg_cfg.mirror_root),
+                            "state_dir": str(bg_cfg.state_dir),
+                            "profile": bg_cfg.profile,
+                            "mode": bg_cfg.mode,
+                        }
+                    ),
+                    "profile_auto_detected": auto_detected,
+                    "registry_path": str(reg_bg.registry_path),
+                    "sync_progress": existing_progress,
+                }
+                if args.json:
+                    print(json.dumps(bg_running_out, ensure_ascii=False, indent=2))
+                else:
+                    print(
+                        f"Background mirror sync is already in progress for `{bg_cfg.project_id}`. "
+                        f"Track live progress via `privacy-kit mirror status --project {bg_cfg.project_id}`."
+                    )
+                return 0
             _ensure_dir_nofollow(bg_cfg.state_dir, mode=0o700, label="state_dir")
             reg_bg = MirrorProjectRegistry.load_or_create(mirrors_root)
             entry_bg = reg_bg.upsert(bg_cfg, None)
@@ -2683,6 +2778,7 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 bg_cfg.project_id,
                 "--mirrors-root",
                 str(mirrors_root),
+                "--encrypt" if want_encrypt else "--no-encrypt",
             ]
             raw_settings_arg = getattr(args, "settings_path", None)
             if raw_settings_arg is not None and str(raw_settings_arg).strip():
@@ -2773,22 +2869,13 @@ def _run_mirror(args: argparse.Namespace) -> int:
     if action == "sync" and getattr(args, "all", False):
         results: list[dict[str, Any]] = []
         no_seed_flag = bool(getattr(args, "no_seed", False))
+        encrypt_override = getattr(args, "encrypt_override", None)
         for entry in reg.list_entries():
             cfg = _apply_control_settings_to_mirror(
                 entry.to_config(),
                 include_strict_flag=bool(args.include_strict),
             )
-            ks = _lazy_keystore_for(cfg.state_dir)
-            want_enc_sync = ks is not None
-            if (
-                not want_enc_sync
-                and not _is_reg_nosym(cfg.state_dir / ProjectPseudonymStore.FILENAME)
-                and not _is_reg_nosym(cfg.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME)
-                and cc_settings is not None
-                and cc_settings.encrypt_pseudonym_maps
-            ):
-                ks = resolve_default_keystore(key_file_dir=key_dir_arg, state_dir=cfg.state_dir)
-                want_enc_sync = True
+            want_enc_sync, ks = _resolve_sync_encryption(cfg.state_dir, encrypt_override)
             res = sync_project_mirror(
                 cfg,
                 force_full=bool(args.force),
@@ -2949,17 +3036,8 @@ def _run_mirror(args: argparse.Namespace) -> int:
             cfg,
             include_strict_flag=bool(args.include_strict),
         )
-        ks = _lazy_keystore_for(sync_cfg.state_dir)
-        want_enc_sync = ks is not None
-        if (
-            not want_enc_sync
-            and not _is_reg_nosym(sync_cfg.state_dir / ProjectPseudonymStore.FILENAME)
-            and not _is_reg_nosym(sync_cfg.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME)
-            and cc_settings is not None
-            and cc_settings.encrypt_pseudonym_maps
-        ):
-            ks = resolve_default_keystore(key_file_dir=key_dir_arg, state_dir=sync_cfg.state_dir)
-            want_enc_sync = True
+        encrypt_override = getattr(args, "encrypt_override", None)
+        want_enc_sync, ks = _resolve_sync_encryption(sync_cfg.state_dir, encrypt_override)
         no_seed_flag = bool(getattr(args, "no_seed", False))
         res = sync_project_mirror(
             sync_cfg,

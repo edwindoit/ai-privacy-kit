@@ -14923,6 +14923,550 @@ class BackgroundMirrorOnboardResyncAndProgressTests(unittest.TestCase):
 
             # Clean shutdown above must join background workers cleanly with zero errors/warnings.
 
+    def test_concurrent_foreground_sync_and_background_onboard_never_deadlock(self) -> None:
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from gateway.core import masked_mirror as mm_mod
+        from gateway.core import proxy as proxy_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_a = root / "repo_a"
+            src_b = root / "repo_b"
+            src_a.mkdir()
+            src_b.mkdir()
+            (src_a / "a.md").write_text("Alpha content.\n", encoding="utf-8")
+            (src_b / "b.md").write_text("Beta content.\n", encoding="utf-8")
+            mirrors_root = root / "mirrors"
+
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "dl_audit.jsonl",
+                control_settings_path=None,
+                mirrors_root=mirrors_root,
+            )
+            with PrivacyProxyServer(cfg) as srv:
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "Origin": f"http://127.0.0.1:{srv.port}",
+                }
+                # Seed project A first.
+                st_a, _, raw_a = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/onboard",
+                    headers=hdrs,
+                    body=json.dumps({"source_path": str(src_a), "project_id": "proj-a", "profile": "code"}).encode(
+                        "utf-8"
+                    ),
+                )
+                self.assertEqual(st_a, 200, raw_a.decode("utf-8"))
+
+                fg_in_sync = threading.Event()
+                bg_waiting = threading.Event()
+                orig_sync = mm_mod.sync_project_mirror
+
+                def _slow_sync(m_cfg: Any, *args: Any, **kwargs: Any) -> Any:
+                    if m_cfg.project_id == "proj-a":
+                        fg_in_sync.set()
+                        bg_waiting.wait(timeout=2.0)
+                        time.sleep(0.05)
+                    return orig_sync(m_cfg, *args, **kwargs)
+
+                with mock.patch.object(proxy_mod, "sync_project_mirror", side_effect=_slow_sync):
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        fg_fut = pool.submit(
+                            _http_raw_request,
+                            "127.0.0.1",
+                            srv.port,
+                            "POST",
+                            "/v1/control/mirrors/sync",
+                            headers=hdrs,
+                            body=json.dumps({"project_id": "proj-a", "background": False}).encode("utf-8"),
+                        )
+                        self.assertTrue(fg_in_sync.wait(timeout=3.0))
+                        bg_fut = pool.submit(
+                            _http_raw_request,
+                            "127.0.0.1",
+                            srv.port,
+                            "POST",
+                            "/v1/control/mirrors/onboard",
+                            headers=hdrs,
+                            body=json.dumps(
+                                {"source_path": str(src_b), "project_id": "proj-b", "profile": "code", "background": True}
+                            ).encode("utf-8"),
+                        )
+                        time.sleep(0.05)
+                        bg_waiting.set()
+                        st_fg, _, raw_fg = fg_fut.result(timeout=5.0)
+                        st_bg, _, raw_bg = bg_fut.result(timeout=5.0)
+
+                self.assertEqual(st_fg, 200, raw_fg.decode("utf-8"))
+                self.assertEqual(st_bg, 202, raw_bg.decode("utf-8"))
+
+    def test_encrypted_background_onboard_never_writes_plaintext_and_retry_sync_stays_encrypted(self) -> None:
+        import hashlib
+        import hmac
+        import time
+        from gateway.core import airlock as airlock_mod
+        from gateway.core.keystore import InMemoryKeyStore
+        from gateway.core import masked_mirror as mm_mod
+        from gateway.core import proxy as proxy_mod
+
+        class _TestAEAD:
+            def __init__(self, key: bytes) -> None:
+                self._key = bytes(key)
+
+            def _keystream(self, nonce: bytes, length: int) -> bytes:
+                out = bytearray()
+                ctr = 0
+                while len(out) < length:
+                    out.extend(hashlib.sha256(self._key + nonce + ctr.to_bytes(4, "big")).digest())
+                    ctr += 1
+                return bytes(out[:length])
+
+            def encrypt(self, nonce: bytes, data: bytes, aad: bytes | None) -> bytes:
+                ks_b = self._keystream(nonce, len(data))
+                ct = bytes(a ^ b for a, b in zip(data, ks_b))
+                tag = hmac.new(self._key, nonce + (aad or b"") + ct, hashlib.sha256).digest()[:16]
+                return ct + tag
+
+            def decrypt(self, nonce: bytes, data: bytes, aad: bytes | None) -> bytes:
+                if len(data) < 16:
+                    raise ValueError("short ciphertext")
+                ct, tag = data[:-16], data[-16:]
+                exp = hmac.new(self._key, nonce + (aad or b"") + ct, hashlib.sha256).digest()[:16]
+                if not hmac.compare_digest(tag, exp):
+                    raise ValueError("auth tag mismatch")
+                ks_b = self._keystream(nonce, len(ct))
+                return bytes(a ^ b for a, b in zip(ct, ks_b))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "enc_repo"
+            src.mkdir()
+            (src / "notes.md").write_text("Secret client Nora Lindqvist.\n", encoding="utf-8")
+            mirrors_root = root / "mirrors"
+            settings_path = root / "control-center.json"
+            ks = InMemoryKeyStore()
+
+            ControlCenterStore(path=settings_path).update({"encrypt_pseudonym_maps": True})
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "enc_audit.jsonl",
+                control_settings_path=settings_path,
+                mirrors_root=mirrors_root,
+                pseudonym_security_provider=lambda: {
+                    "encryption_available": True,
+                    "keystore_backend": "key_file",
+                    "cipher": "AES-256-GCM",
+                    "pq_level": "NIST Level 5 (128-bit quantum symmetric)",
+                },
+            )
+
+            observed_encrypt_args: list[bool] = []
+            plaintext_seen_during_sync = False
+            orig_sync = mm_mod.sync_project_mirror
+
+            def _spying_sync(m_cfg: Any, *args: Any, **kwargs: Any) -> Any:
+                nonlocal plaintext_seen_during_sync
+                observed_encrypt_args.append(bool(kwargs.get("encrypt_at_rest", False)))
+                res = orig_sync(m_cfg, *args, **kwargs)
+                if (m_cfg.state_dir / mm_mod.ProjectPseudonymStore.FILENAME).exists():
+                    plaintext_seen_during_sync = True
+                return res
+
+            with (
+                mock.patch.object(
+                    airlock_mod,
+                    "_resolve_aesgcm",
+                    side_effect=lambda key, aead_cls=None: (aead_cls or _TestAEAD)(bytes(key)),
+                ),
+                PrivacyProxyServer(cfg, mirror_keystore=ks) as srv,
+            ):
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "Origin": f"http://127.0.0.1:{srv.port}",
+                }
+                with mock.patch.object(proxy_mod, "sync_project_mirror", side_effect=_spying_sync):
+                    st_202, _, raw_202 = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/onboard",
+                        headers=hdrs,
+                        body=json.dumps(
+                            {"source_path": str(src), "project_id": "enc-bg", "profile": "vault", "background": True}
+                        ).encode("utf-8"),
+                    )
+                    self.assertEqual(st_202, 202, raw_202.decode("utf-8"))
+
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        _, _, raw_m = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                        ms = json.loads(raw_m)["mirrors"]
+                        if ms and ms[0]["status"] == "ready":
+                            break
+                        time.sleep(0.05)
+
+                self.assertEqual(observed_encrypt_args, [True])
+                self.assertFalse(plaintext_seen_during_sync)
+                sdir = mirrors_root / "state" / "enc-bg"
+                self.assertTrue((sdir / mm_mod.ProjectPseudonymStore.ENCRYPTED_FILENAME).is_file())
+                self.assertFalse((sdir / mm_mod.ProjectPseudonymStore.FILENAME).exists())
+
+                # Re-onboarding the already-encrypted mirror in background succeeds cleanly.
+                st_reonb, _, raw_reonb = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/onboard",
+                    headers=hdrs,
+                    body=json.dumps(
+                        {"source_path": str(src), "project_id": "enc-bg", "profile": "vault", "background": True}
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_reonb, 202, raw_reonb.decode("utf-8"))
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if not srv._state.is_mirror_bg_active("enc-bg"):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue((sdir / mm_mod.ProjectPseudonymStore.ENCRYPTED_FILENAME).is_file())
+                self.assertFalse((sdir / mm_mod.ProjectPseudonymStore.FILENAME).exists())
+
+                # Uninitialized pre-registered mirror (no store files yet): foreground /sync MUST stay encrypted!
+                src2 = root / "enc_retry_repo"
+                src2.mkdir()
+                (src2 / "doc.md").write_text("Client Karel Vermeer.\n", encoding="utf-8")
+                reg = mm_mod.MirrorProjectRegistry.load_or_create(mirrors_root)
+                retry_cfg = mm_mod.ProjectMirrorConfig(
+                    project_id="enc-retry",
+                    source_root=src2,
+                    mirror_root=mirrors_root / "worktrees" / "enc-retry",
+                    state_dir=mirrors_root / "state" / "enc-retry",
+                    profile="vault",
+                    seed_entities=False,
+                )
+                reg.upsert(retry_cfg, None)
+                reg.save()
+                st_sync, _, raw_sync = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/sync",
+                    headers=hdrs,
+                    body=json.dumps({"project_id": "enc-retry", "background": False}).encode("utf-8"),
+                )
+                self.assertEqual(st_sync, 200, raw_sync.decode("utf-8"))
+                self.assertTrue((retry_cfg.state_dir / mm_mod.ProjectPseudonymStore.ENCRYPTED_FILENAME).is_file())
+                self.assertFalse((retry_cfg.state_dir / mm_mod.ProjectPseudonymStore.FILENAME).exists())
+
+    def test_active_sync_409_guards_for_remove_encrypt_and_foreground_sync_inproc_and_external_lock(self) -> None:
+        import time
+        from gateway.core import masked_mirror as mm_mod
+        from gateway.core import proxy as proxy_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "guard_repo"
+            src.mkdir()
+            (src / "a.py").write_text("x = 1\n", encoding="utf-8")
+            mirrors_root = root / "mirrors"
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "guard_audit.jsonl",
+                control_settings_path=None,
+                mirrors_root=mirrors_root,
+            )
+            with PrivacyProxyServer(cfg) as srv:
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "Origin": f"http://127.0.0.1:{srv.port}",
+                }
+                # Initial onboard
+                st_init, _, raw_init = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/onboard",
+                    headers=hdrs,
+                    body=json.dumps({"source_path": str(src), "project_id": "guard-proj", "profile": "code"}).encode(
+                        "utf-8"
+                    ),
+                )
+                self.assertEqual(st_init, 200, raw_init.decode("utf-8"))
+
+                # 1. In-process background sync active -> /remove, /encrypt, foreground /sync all return 409!
+                entered = threading.Event()
+                release = threading.Event()
+                orig_sync = mm_mod.sync_project_mirror
+
+                def _gated(m_cfg: Any, *args: Any, **kwargs: Any) -> Any:
+                    entered.set()
+                    release.wait(timeout=5.0)
+                    return orig_sync(m_cfg, *args, **kwargs)
+
+                with mock.patch.object(proxy_mod, "sync_project_mirror", side_effect=_gated):
+                    st_bg, _, _ = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/sync",
+                        headers=hdrs,
+                        body=json.dumps({"project_id": "guard-proj", "background": True}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_bg, 202)
+                    self.assertTrue(entered.wait(timeout=3.0))
+
+                    for ep, body_obj in (
+                        ("/v1/control/mirrors/remove", {"project_id": "guard-proj"}),
+                        ("/v1/control/mirrors/encrypt", {"enable": False, "project_id": "guard-proj"}),
+                        ("/v1/control/mirrors/encrypt", {"enable": False}),
+                        ("/v1/control/mirrors/sync", {"project_id": "guard-proj", "background": False}),
+                    ):
+                        st_c, _, raw_c = _http_raw_request(
+                            "127.0.0.1",
+                            srv.port,
+                            "POST",
+                            ep,
+                            headers=hdrs,
+                            body=json.dumps(body_obj).encode("utf-8"),
+                        )
+                        self.assertEqual(st_c, 409, f"Expected 409 on {ep} with {body_obj}, got {st_c}: {raw_c!r}")
+                        self.assertEqual(json.loads(raw_c)["error"]["code"], "mirror_sync_in_progress")
+
+                    release.set()
+
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and srv._state.is_mirror_bg_active("guard-proj"):
+                    time.sleep(0.05)
+
+                # 2. External CLI sync.lock held -> /remove, /encrypt, foreground /sync all return 409!
+                sdir = mirrors_root / "state" / "guard-proj"
+                lock_fd = mm_mod._acquire_mirror_sync_lock(sdir)
+                try:
+                    for ep, body_obj in (
+                        ("/v1/control/mirrors/remove", {"project_id": "guard-proj"}),
+                        ("/v1/control/mirrors/encrypt", {"enable": False, "project_id": "guard-proj"}),
+                        ("/v1/control/mirrors/sync", {"project_id": "guard-proj", "background": False}),
+                    ):
+                        st_ext, _, raw_ext = _http_raw_request(
+                            "127.0.0.1",
+                            srv.port,
+                            "POST",
+                            ep,
+                            headers=hdrs,
+                            body=json.dumps(body_obj).encode("utf-8"),
+                        )
+                        self.assertEqual(st_ext, 409, f"Expected 409 with external lock on {ep}, got {st_ext}")
+                        self.assertEqual(json.loads(raw_ext)["error"]["code"], "mirror_sync_in_progress")
+                finally:
+                    mm_mod._release_mirror_sync_lock(lock_fd)
+
+    def test_background_completion_holds_committing_until_registry_saved_and_cache_invalidated(self) -> None:
+        import time
+        from gateway.core import masked_mirror as mm_mod
+        from gateway.core import proxy as proxy_mod
+        from gateway.v2_cli import build_mirror_status_provider
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "vis_repo"
+            src.mkdir()
+            (src / "a.md").write_text("Visibility test.\n", encoding="utf-8")
+            mirrors_root = root / "mirrors"
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "vis_audit.jsonl",
+                control_settings_path=None,
+                mirrors_root=mirrors_root,
+            )
+
+            after_sync_done = threading.Event()
+            allow_post_reg = threading.Event()
+            orig_sync = mm_mod.sync_project_mirror
+
+            def _pause_after_sync(m_cfg: Any, *args: Any, **kwargs: Any) -> Any:
+                # Run full sync (writes idle/done to disk and invokes progress_callback with idle/done),
+                # then pause BEFORE _bg_onboard_worker updates projects.json & invalidates cache!
+                res = orig_sync(m_cfg, *args, **kwargs)
+                after_sync_done.set()
+                allow_post_reg.wait(timeout=5.0)
+                return res
+
+            with PrivacyProxyServer(
+                cfg,
+                mirror_status_provider=build_mirror_status_provider(mirrors_root),
+            ) as srv:
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "Origin": f"http://127.0.0.1:{srv.port}",
+                }
+                with mock.patch.object(proxy_mod, "sync_project_mirror", side_effect=_pause_after_sync):
+                    st_202, _, raw_202 = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/onboard",
+                        headers=hdrs,
+                        body=json.dumps(
+                            {"source_path": str(src), "project_id": "vis-proj", "profile": "code", "background": True}
+                        ).encode("utf-8"),
+                    )
+                    self.assertEqual(st_202, 202, raw_202.decode("utf-8"))
+                    self.assertTrue(after_sync_done.wait(timeout=5.0))
+
+                    # Disk sync_progress.json is already idle/done, but post_reg.save() has NOT finished yet!
+                    disk_sp = mm_mod.read_mirror_sync_progress(mirrors_root / "state" / "vis-proj")
+                    self.assertIsNotNone(disk_sp)
+                    assert disk_sp is not None
+                    self.assertEqual(disk_sp["state"], "idle")
+
+                    # Live /v1/control/mirrors AND /v1/control/state MUST still report syncing/committing!
+                    st_m, _, raw_m = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    self.assertEqual(st_m, 200)
+                    mir = json.loads(raw_m)["mirrors"][0]
+                    self.assertEqual(mir["status"], "syncing")
+                    self.assertEqual(mir["sync_progress"]["state"], "syncing")
+                    self.assertEqual(mir["sync_progress"]["phase"], "committing")
+
+                    st_s, _, raw_s = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+                    self.assertEqual(st_s, 200)
+                    ms_proj = json.loads(raw_s)["mirror_status"]["projects"][0]
+                    self.assertEqual(ms_proj["status"], "syncing")
+                    self.assertEqual(ms_proj["sync_progress"]["state"], "syncing")
+                    self.assertEqual(ms_proj["sync_progress"]["phase"], "committing")
+
+                    allow_post_reg.set()
+
+                deadline = time.monotonic() + 5.0
+                final_mir: dict[str, Any] | None = None
+                while time.monotonic() < deadline:
+                    _, _, raw_poll = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    mir_p = json.loads(raw_poll)["mirrors"][0]
+                    if (mir_p.get("sync_progress") or {}).get("state") == "idle":
+                        final_mir = mir_p
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(final_mir)
+                assert final_mir is not None
+                self.assertEqual(final_mir["status"], "ready")
+                self.assertGreaterEqual(final_mir["tracked_files"], 1)
+
+    def test_control_state_overlays_queued_bg_progress_and_shutdown_marks_cancelled_sync_interrupted(self) -> None:
+        from gateway.core import masked_mirror as mm_mod
+        from gateway.core import proxy as proxy_mod
+        from gateway.v2_cli import build_mirror_status_provider
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srcs = []
+            for idx in range(3):
+                s = root / f"q_repo_{idx}"
+                s.mkdir()
+                (s / "f.py").write_text(f"v = {idx}\n", encoding="utf-8")
+                srcs.append(s)
+            mirrors_root = root / "mirrors"
+
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "queue_audit.jsonl",
+                control_settings_path=None,
+                mirrors_root=mirrors_root,
+            )
+
+            started_count = 0
+            started_lock = threading.Lock()
+            two_running = threading.Event()
+            release_workers = threading.Event()
+            orig_sync = mm_mod.sync_project_mirror
+
+            def _blocking_sync(m_cfg: Any, *args: Any, **kwargs: Any) -> Any:
+                nonlocal started_count
+                with started_lock:
+                    started_count += 1
+                    if started_count >= 2:
+                        two_running.set()
+                release_workers.wait(timeout=5.0)
+                return orig_sync(m_cfg, *args, **kwargs)
+
+            with mock.patch.object(proxy_mod, "sync_project_mirror", side_effect=_blocking_sync):
+                with PrivacyProxyServer(
+                    cfg,
+                    mirror_status_provider=build_mirror_status_provider(mirrors_root),
+                ) as srv:
+                    hdrs = {
+                        "Content-Type": "application/json",
+                        "X-Privacy-Control-Token": srv.control_token,
+                        "Origin": f"http://127.0.0.1:{srv.port}",
+                    }
+                    for idx in range(3):
+                        st_202, _, raw_202 = _http_raw_request(
+                            "127.0.0.1",
+                            srv.port,
+                            "POST",
+                            "/v1/control/mirrors/onboard",
+                            headers=hdrs,
+                            body=json.dumps(
+                                {
+                                    "source_path": str(srcs[idx]),
+                                    "project_id": f"q-proj-{idx}",
+                                    "profile": "code",
+                                    "background": True,
+                                }
+                            ).encode("utf-8"),
+                        )
+                        self.assertEqual(st_202, 202, raw_202.decode("utf-8"))
+
+                    self.assertTrue(two_running.wait(timeout=3.0))
+
+                    # Make q-proj-2 look stale on disk (unlocked sync.lock + masking phase) so we prove
+                    # /v1/control/state overlays in-memory mirror_bg_progress even with external mirror_status_provider!
+                    q2_state = mirrors_root / "state" / "q-proj-2"
+                    (q2_state / mm_mod.MIRROR_SYNC_LOCK_FILENAME).write_bytes(b"")
+                    mm_mod.write_mirror_sync_progress(
+                        q2_state,
+                        mm_mod.build_mirror_sync_progress(
+                            state="syncing",
+                            phase="masking",
+                            processed_files=0,
+                            total_files=1,
+                        ),
+                    )
+                    disk_stale = mm_mod.read_mirror_sync_progress(q2_state)
+                    self.assertIsNotNone(disk_stale)
+                    assert disk_stale is not None
+                    self.assertEqual(disk_stale["error_code"], "sync_stale")
+
+                    st_state, _, raw_state = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+                    self.assertEqual(st_state, 200)
+                    ms_projs = {p["project_id"]: p for p in json.loads(raw_state)["mirror_status"]["projects"]}
+                    self.assertEqual(ms_projs["q-proj-2"]["status"], "syncing")
+                    self.assertEqual(ms_projs["q-proj-2"]["sync_progress"]["state"], "syncing")
+
+                    # Trigger shutdown while q-proj-2 is still queued (cancelled by cancel_futures=True).
+                    # Release the 2 running workers shortly after shutdown begins so exit finishes fast.
+                    threading.Timer(0.05, release_workers.set).start()
+
+            # After shutdown, queued q-proj-2 MUST have error_code="sync_interrupted" (not stuck at syncing)!
+            q2_after = mm_mod.read_mirror_sync_progress(mirrors_root / "state" / "q-proj-2")
+            self.assertIsNotNone(q2_after)
+            assert q2_after is not None
+            self.assertEqual(q2_after["state"], "error")
+            self.assertEqual(q2_after["phase"], "error")
+            self.assertEqual(q2_after["error_code"], "sync_interrupted")
+
 
 if __name__ == "__main__":
     unittest.main()

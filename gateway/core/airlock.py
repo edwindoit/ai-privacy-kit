@@ -2327,16 +2327,27 @@ def _validate_precomputed_ner_spans(
     precomputed_ner_spans: Sequence[EntitySpan],
 ) -> list[EntitySpan]:
     """Fail-closed validation that precomputed NER spans match the exact input text."""
+    if not isinstance(precomputed_ner_spans, Sequence) or isinstance(
+        precomputed_ner_spans, (str, bytes, bytearray)
+    ):
+        raise ValueError("precomputed_ner_spans must be a sequence of EntitySpan instances.")
     text_len = len(text)
     validated: list[EntitySpan] = []
     for sp in precomputed_ner_spans:
         if not isinstance(sp, EntitySpan):
             raise ValueError("precomputed_ner_spans entries must be EntitySpan instances.")
+        if (
+            isinstance(sp.start, bool)
+            or isinstance(sp.end, bool)
+            or not isinstance(sp.start, int)
+            or not isinstance(sp.end, int)
+        ):
+            raise ValueError("precomputed_ner_spans start/end bounds must be integers.")
         if sp.start < 0 or sp.end <= sp.start or sp.end > text_len:
             raise ValueError(
                 f"precomputed_ner_spans bounds ({sp.start}, {sp.end}) out of range for text of length {text_len}."
             )
-        if text[sp.start : sp.end] != sp.text:
+        if not isinstance(sp.text, str) or text[sp.start : sp.end] != sp.text:
             raise ValueError("precomputed_ner_spans text does not match the exact input text.")
         validated.append(sp)
     return validated
@@ -4674,7 +4685,7 @@ class AirlockSession:
                 enable_date_detection=allow_dates,
                 enable_amount_detection=allow_amounts,
             )
-            if validated_precomputed is not None:
+            if validated_precomputed is not None and self.config.newmean_pii_enabled:
                 detected = _resolve_overlapping_spans(
                     [
                         *detected,

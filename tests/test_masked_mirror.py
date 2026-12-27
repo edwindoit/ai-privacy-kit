@@ -6261,6 +6261,99 @@ class ParallelNewmeanAndSyncProgressTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sess.mask(text, precomputed_ner_spans=[bad_span])
 
+        # Non-sequence, str/bytes/bytearray (empty or non-empty), and bool bounds MUST fail closed!
+        for bad_container in ("", "abc", b"", b"abc", bytearray(), {}, set(), 123):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_container!r}"):
+                sess.mask(text, precomputed_ner_spans=bad_container)  # type: ignore[arg-type]
+
+        bool_span = EntitySpan(start=False, end=True, label="PERSON", text=text[0:1], source="newmean_pii")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            sess.mask(text, precomputed_ner_spans=[bool_span])
+
+        # Custom detector branch MUST honor `newmean_pii_enabled=False` and NOT merge precomputed spans.
+        class _EmptyCustomDetector:
+            def detect(self, raw: str, **kwargs: Any) -> list[EntitySpan]:
+                return []
+
+        custom_sess = AirlockSession(
+            "sess-custom-disabled",
+            config=AirlockConfig(newmean_pii_enabled=False),
+            detector=_EmptyCustomDetector(),  # type: ignore[arg-type]
+        )
+        res_disabled = custom_sess.mask(text, precomputed_ner_spans=pre_spans)
+        self.assertEqual(res_disabled.masked_text, text)
+
+    def test_noop_incremental_sync_does_not_warm_newmean_redactor_or_spawn_pool(self) -> None:
+        import types
+        from unittest import mock
+        from gateway.core import airlock as airlock_mod
+        from gateway.core import masked_mirror as mm_mod
+
+        create_calls = 0
+
+        class _CountingRedactor:
+            def detect(self, text: str) -> list[dict[str, Any]]:
+                return []
+
+        def _fake_create_redactor(**kwargs: Any) -> _CountingRedactor:
+            nonlocal create_calls
+            create_calls += 1
+            return _CountingRedactor()
+
+        fake_mod = types.ModuleType("newmean_pii")
+        fake_mod.create_redactor = _fake_create_redactor  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "noop_vault"
+            src.mkdir()
+            for i in range(4):
+                (src / f"note_{i}.md").write_text(f"Hello world {i}.\n", encoding="utf-8")
+
+            cfg = ProjectMirrorConfig(
+                project_id="noop-lazy",
+                source_root=src,
+                mirror_root=root / "mir",
+                state_dir=root / "state",
+                profile="vault",
+                seed_entities=False,
+            )
+
+            with mock.patch.dict(sys.modules, {"newmean_pii": fake_mod}):
+                res1 = sync_project_mirror(cfg, max_parallel_workers=4)
+                self.assertEqual(res1.synced_files, 4)
+                self.assertEqual(create_calls, 1)
+
+                # Second incremental sync with zero file changes MUST NOT warm redactor or create ThreadPoolExecutor!
+                with (
+                    mock.patch.object(
+                        airlock_mod.NewmeanPiiSpanDetector,
+                        "_ensure_redactor",
+                        side_effect=AssertionError("_ensure_redactor must not be called on no-op sync"),
+                    ),
+                    mock.patch.object(
+                        mm_mod,
+                        "ThreadPoolExecutor",
+                        side_effect=AssertionError("ThreadPoolExecutor must not be spawned on no-op sync"),
+                    ),
+                ):
+                    res2 = sync_project_mirror(cfg, max_parallel_workers=4)
+                self.assertEqual(res2.synced_files, 0)
+                self.assertEqual(res2.unchanged_files, 4)
+
+    def test_sync_lock_refuses_fifo_without_blocking(self) -> None:
+        from gateway.core.masked_mirror import MIRROR_SYNC_LOCK_FILENAME, _acquire_mirror_sync_lock
+
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("mkfifo not supported on this platform")
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "state"
+            sdir.mkdir()
+            fifo_path = sdir / MIRROR_SYNC_LOCK_FILENAME
+            os.mkfifo(fifo_path, 0o600)
+            with self.assertRaises(MirrorSecurityError):
+                _acquire_mirror_sync_lock(sdir)
+
     def test_parallel_newmean_pre_detection_matches_sequential_identically_and_runs_concurrently(self) -> None:
         import threading
         import types
