@@ -265,6 +265,7 @@ class ProxyAndTelemetryPurityTests(unittest.TestCase):
                 "masked_mirror",
                 "reconciler_review",
                 "router",
+                "sandbox_bridge",
                 "telemetry",
                 "tool_restore",
                 "vision_reader",
@@ -15929,6 +15930,156 @@ class TeeModelHealthProbeTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
                 thread.join(timeout=2.0)
+
+    def test_sandbox_bridge_hook_and_models_endpoint(self) -> None:
+        from gateway.core.sandbox_bridge import SandboxBridgeResult
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "audit.jsonl",
+                control_settings_path=root / "control.json",
+            )
+
+            # 1. Without sandbox_chat_handler -> clean 400 sandbox_model_unsupported (never pricing error)
+            with PrivacyProxyServer(cfg) as srv_plain:
+                st_m, _, raw_m = _http_raw_request("127.0.0.1", srv_plain.port, "GET", "/v1/models")
+                self.assertEqual(st_m, 200)
+                plain_ids = {m["id"] for m in json.loads(raw_m.decode("utf-8"))["data"]}
+                self.assertNotIn("sandbox-airlock-opus", plain_ids)
+
+                body = json.dumps({
+                    "model": "sandbox-airlock-opus",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                }).encode("utf-8")
+                st_err, _, raw_err = _http_raw_request(
+                    "127.0.0.1",
+                    srv_plain.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers={"Content-Type": "application/json"},
+                    body=body,
+                )
+                self.assertEqual(st_err, 400)
+                err_doc = json.loads(raw_err.decode("utf-8"))
+                self.assertEqual(err_doc["error"]["code"], "sandbox_model_unsupported")
+                self.assertNotIn("pricing", err_doc["error"]["message"].lower())
+
+            # 2. With sandbox_chat_handler -> GET /v1/models exposes sandbox-airlock-* & delegates chat
+            seen_models: list[str] = []
+
+            def _custom_handler(payload: dict[str, Any], **_kw: Any) -> SandboxBridgeResult:
+                seen_models.append(str(payload.get("model") or ""))
+                return SandboxBridgeResult(
+                    streamed=False,
+                    response_body={
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": str(payload.get("model")),
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                    },
+                    privacy_headers={"X-Privacy-Sandbox-Cli": "claude"},
+                )
+
+            with PrivacyProxyServer(cfg, sandbox_chat_handler=_custom_handler) as srv_wired:
+                st_m2, _, raw_m2 = _http_raw_request("127.0.0.1", srv_wired.port, "GET", "/v1/models")
+                self.assertEqual(st_m2, 200)
+                wired_ids = {m["id"] for m in json.loads(raw_m2.decode("utf-8"))["data"]}
+                self.assertIn("sandbox-airlock-opus", wired_ids)
+                self.assertIn("sandbox-airlock-neon", wired_ids)
+
+                body = json.dumps({
+                    "model": "sandbox-airlock-opus",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                }).encode("utf-8")
+                st_ok, hdrs_ok, raw_ok = _http_raw_request(
+                    "127.0.0.1",
+                    srv_wired.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers={"Content-Type": "application/json"},
+                    body=body,
+                )
+                self.assertEqual(st_ok, 200)
+                self.assertEqual(hdrs_ok.get("x-privacy-sandbox-cli"), "claude")
+                self.assertEqual(json.loads(raw_ok.decode("utf-8"))["choices"][0]["message"]["content"], "ok")
+                self.assertEqual(seen_models, ["sandbox-airlock-opus"])
+
+            # 3. P1 #8: Proxy-level lockdown blocks sandbox-airlock-* BEFORE invoking handler & records audit
+            called_under_lockdown = {"count": 0}
+
+            def _never_called_handler(payload: dict[str, Any], **_kw: Any) -> SandboxBridgeResult:
+                called_under_lockdown["count"] += 1
+                raise AssertionError("sandbox_chat_handler must NEVER be invoked under lockdown")
+
+            for locked_settings in (
+                ControlCenterSettings(lockdown=True),
+                ControlCenterSettings(default_engine="local_only"),
+            ):
+                ctrl_path = root / f"control-locked-{locked_settings.lockdown}.json"
+                audit_path = root / f"audit-locked-{locked_settings.lockdown}.jsonl"
+                ctrl_path.write_text(json.dumps(locked_settings.to_dict()), encoding="utf-8")
+                locked_cfg = ProxyConfig(
+                    host="127.0.0.1",
+                    port=0,
+                    audit_ledger_path=audit_path,
+                    control_settings_path=ctrl_path,
+                )
+                ledger = AuditLedger(audit_path)
+                with PrivacyProxyServer(locked_cfg, ledger=ledger, sandbox_chat_handler=_never_called_handler) as srv_lock:
+                    body = json.dumps({
+                        "model": "sandbox-airlock-opus",
+                        "messages": [{"role": "user", "content": "Hello"}],
+                    }).encode("utf-8")
+                    st_l, _, raw_l = _http_raw_request(
+                        "127.0.0.1",
+                        srv_lock.port,
+                        "POST",
+                        "/v1/chat/completions",
+                        headers={"Content-Type": "application/json"},
+                        body=body,
+                    )
+                    self.assertEqual(st_l, 403)
+                    self.assertEqual(json.loads(raw_l.decode("utf-8"))["error"]["code"], "local_only_lockdown")
+                    self.assertEqual(called_under_lockdown["count"], 0)
+                    recent = ledger.recent(limit=5)
+                    self.assertEqual(len(recent), 1)
+                    self.assertEqual(recent[0]["error_code"], "local_only_lockdown")
+
+            # 4. P1 #5: MirrorSecurityError, KeyStoreError, TelemetrySecurityError, OSError -> structured JSON 500
+            from gateway.core.keystore import KeyStoreError
+            from gateway.core.masked_mirror import MirrorSecurityError
+            from gateway.core.telemetry import TelemetrySecurityError
+
+            for exc_obj, expected_code in (
+                (MirrorSecurityError("symlink mirror"), "mirror_security_error"),
+                (KeyStoreError("key missing"), "keystore_error"),
+                (TelemetrySecurityError("bad audit path"), "telemetry_security_error"),
+                (OSError("disk full"), "sandbox_io_error"),
+            ):
+                def _raising_handler(_payload: dict[str, Any], _e: Exception = exc_obj, **_kw: Any) -> Any:
+                    raise _e
+
+                with PrivacyProxyServer(cfg, sandbox_chat_handler=_raising_handler) as srv_err:
+                    body = json.dumps({
+                        "model": "sandbox-airlock-opus",
+                        "messages": [{"role": "user", "content": "Hello"}],
+                    }).encode("utf-8")
+                    st_e, _, raw_e = _http_raw_request(
+                        "127.0.0.1",
+                        srv_err.port,
+                        "POST",
+                        "/v1/chat/completions",
+                        headers={"Content-Type": "application/json"},
+                        body=body,
+                    )
+                    self.assertEqual(st_e, 500)
+                    err_doc = json.loads(raw_e.decode("utf-8"))
+                    self.assertEqual(err_doc["error"]["code"], expected_code)
 
 
 if __name__ == "__main__":

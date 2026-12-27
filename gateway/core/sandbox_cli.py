@@ -315,9 +315,15 @@ SCRUBBED_ENV_VARS: frozenset[str] = frozenset({
     "ENV",
     "ZDOTDIR",
     "CDPATH",
+    "PYTHONSTARTUP",
     "CLAUDE_CODE_DISABLE_SANDBOX",
     "CODEX_UNSAFE_ALLOW_NO_SANDBOX",
+    "AGY_LLM_GATEWAY_API_KEY",
+    "AGY_LLM_GATEWAY_HEADERS",
+    "JETSKI_ALLOW_SANDBOX",
 })
+
+CODEX_APPROVAL_POLICIES: tuple[str, ...] = ("never", "on-request", "on-failure", "untrusted")
 
 CLAUDE_ALWAYS_DENY_TOOLS: tuple[str, ...] = (
     "WebSearch",
@@ -714,16 +720,26 @@ def _load_settings_nofollow(settings_path: Path | None) -> ControlCenterSettings
 
 
 def _load_selected_mirrors(
-    mirrors_root: Path,
-    requested_projects: Sequence[str],
+    mirrors_root: Path | None,
+    requested_projects: Sequence[str] = (),
+    *,
+    allow_empty: bool = False,
 ) -> tuple[MirrorProjectEntry, ...]:
-    """Load onboarded masked mirrors fail-closed; never allow raw source folders or empty set."""
+    """Load onboarded masked mirrors fail-closed; never allow raw source folders."""
+    if mirrors_root is None:
+        if allow_empty and not requested_projects:
+            return ()
+        raise SandboxCliError(
+            "Zero onboarded masked mirrors found. Run `privacy-kit mirror onboard <dir>` first."
+        )
     reject_symlinks(mirrors_root, error_cls=SandboxCliSecurityError, label="mirrors_root")
     registry_path = mirrors_root / MirrorProjectRegistry.FILENAME
     reject_symlinks(registry_path, error_cls=SandboxCliSecurityError, label="mirror registry")
     try:
         reg_st = os.lstat(registry_path)
     except FileNotFoundError as exc:
+        if allow_empty and not requested_projects:
+            return ()
         raise SandboxCliError(
             f"No onboarded masked mirrors found at {registry_path}. "
             "Run `privacy-kit mirror onboard <dir>` first."
@@ -749,18 +765,27 @@ def _load_selected_mirrors(
         selected = list(reg.list_entries())
 
     if not selected:
+        if allow_empty:
+            return ()
         raise SandboxCliError(
             "Zero onboarded masked mirrors found. Run `privacy-kit mirror onboard <dir>` first."
         )
 
+    valid: list[MirrorProjectEntry] = []
     for entry in selected:
         mpath = Path(entry.mirror_root).expanduser()
         reject_symlinks(mpath, error_cls=SandboxCliSecurityError, label=f"mirror {entry.project_id}")
         try:
             mst = os.lstat(mpath)
-        except OSError as exc:
+        except FileNotFoundError as exc:
+            if allow_empty and not requested_projects:
+                continue
             raise SandboxCliError(
                 f"Masked mirror directory missing for project {entry.project_id!r}: {mpath}"
+            ) from exc
+        except OSError as exc:
+            raise SandboxCliSecurityError(
+                f"Unable to inspect mirror {entry.project_id!r}: {exc}"
             ) from exc
         if stat.S_ISLNK(mst.st_mode) or not stat.S_ISDIR(mst.st_mode):
             raise SandboxCliSecurityError(
@@ -773,8 +798,13 @@ def _load_selected_mirrors(
                 raise SandboxCliSecurityError(
                     f"Refusing to mount raw source folder for project {entry.project_id!r}."
                 )
+        valid.append(entry)
 
-    return tuple(selected)
+    if not valid and not allow_empty:
+        raise SandboxCliError(
+            "Zero onboarded masked mirrors found. Run `privacy-kit mirror onboard <dir>` first."
+        )
+    return tuple(valid)
 
 
 def _build_boundary_prompt(
@@ -886,6 +916,7 @@ import sys
 
 _POLICY = json.loads(__PRIVACY_SHIELD_POLICY_JSON__)
 
+HARNESS = str(_POLICY.get("harness") or "claude")
 ALLOWED_ROOTS = tuple(_POLICY["allowed_roots"])
 ALLOW_EDITS = bool(_POLICY["allow_edits"])
 ALLOW_EXEC = bool(_POLICY["allow_exec"])
@@ -898,6 +929,8 @@ BINARY_TABULAR_EXTS = frozenset(_POLICY["binary_tabular_exts"])
 TEXT_TABULAR_EXTS = frozenset(_POLICY["text_tabular_exts"])
 ALL_TABULAR_EXTS = BINARY_TABULAR_EXTS | TEXT_TABULAR_EXTS
 ALLOWED_MCP_TOOLS = frozenset(_POLICY["allowed_mcp_tools"])
+ALLOWED_MCP_SHORT_NAMES = frozenset(_POLICY.get("allowed_mcp_short_names") or ())
+ALLOWED_AGY_MCP_SERVERS = frozenset(("privacy_shield", "privacy-kit_privacy_shield"))
 
 ALLOWED_BUILTIN_TOOLS = frozenset(
     ["Read", "Grep", "Glob"]
@@ -907,6 +940,39 @@ ALLOWED_BUILTIN_TOOLS = frozenset(
 DIRECT_FILE_TOOLS = frozenset(("Read", "Edit", "Write"))
 PATH_TOOLS = frozenset(("Read", "Edit", "Write", "Grep", "Glob"))
 
+AGY_READ_TOOLS = frozenset((
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "list_dir",
+    "grep_search",
+    "find_by_name",
+))
+AGY_EDIT_TOOLS = frozenset((
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+))
+AGY_DIRECT_FILE_TOOLS = frozenset((
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+))
+AGY_ALLOWED_BUILTIN_TOOLS = frozenset(
+    list(AGY_READ_TOOLS)
+    + (list(AGY_EDIT_TOOLS) if ALLOW_EDITS else [])
+    + (["run_command"] if (ALLOW_EXEC and ALLOW_EDITS) else [])
+)
+
 _PROTECTED_GLOB_RE = re.compile(
     r"(?:^|[/\\{,])(?:\.git|_live|\.agents)(?:$|[/\\},*])",
     re.IGNORECASE,
@@ -915,7 +981,21 @@ _LITERAL_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,12}\Z")
 _MAX_GLOB_BRANCHES = 64
 
 
+def allow() -> None:
+    if HARNESS == "antigravity":
+        sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
+        sys.stdout.flush()
+    sys.exit(0)
+
+
 def deny(reason: str) -> None:
+    if HARNESS == "antigravity":
+        sys.stdout.write(
+            json.dumps({"decision": "deny", "reason": f"Privacy Shield mirror_guard blocked tool call: {reason}"})
+            + "\n"
+        )
+        sys.stdout.flush()
+        sys.exit(0)
     sys.stderr.write(f"Privacy Shield mirror_guard blocked tool call: {reason}\n")
     sys.exit(2)
 
@@ -1100,6 +1180,159 @@ def _validate_glob_pattern(
             deny(f"Media/document extension {ext!r} in {field_name} is blocked; use Privacy Shield Safe Tools.")
 
 
+def _validate_find_extensions(raw_exts: object) -> None:
+    if isinstance(raw_exts, str):
+        items = [raw_exts]
+    elif isinstance(raw_exts, list):
+        items = raw_exts
+    else:
+        deny("find_by_name Extensions must be a list of extension strings.")
+        return
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            deny("Empty or non-string entry in find_by_name Extensions is blocked.")
+        val = item.strip().lower()
+        if "\x00" in val or any(ch.isspace() for ch in val) or any(ch in val for ch in ("*", "?", "[", "]", "/", "\\")):
+            deny(f"Unsafe find_by_name extension {item!r} is blocked.")
+        ext = val if val.startswith(".") else "." + val
+        if ext in IMAGE_MEDIA_EXTS or ext in DOCUMENT_ARCHIVE_EXTS:
+            deny(f"Media/document extension {ext!r} in find_by_name Extensions is blocked; use Privacy Shield Safe Tools.")
+        if ext in BINARY_TABULAR_EXTS or (PREFER_DETERMINISTIC_TABLES and ext in TEXT_TABULAR_EXTS):
+            deny(f"Tabular extension {ext!r} in find_by_name Extensions is blocked; use privacy_shield analyze_table.")
+
+
+def _handle_antigravity_payload(payload: dict) -> None:
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        deny("Missing toolCall in PreToolUse hook payload.")
+    tool_name = str(tool_call.get("name") or "").strip()
+    tool_args = tool_call.get("args")
+    if not isinstance(tool_args, dict):
+        tool_args = {}
+    cwd = str(payload.get("cwd") or os.getcwd())
+    if not tool_name:
+        deny("Missing toolCall.name in PreToolUse hook payload.")
+
+    if tool_name == "call_mcp_tool":
+        srv = str(tool_args.get("ServerName") or "").strip()
+        mtool = str(tool_args.get("ToolName") or "").strip()
+        if srv in ALLOWED_AGY_MCP_SERVERS and mtool in ALLOWED_MCP_SHORT_NAMES:
+            allow()
+        deny(f"Non-allowlisted MCP tool call {srv!r}/{mtool!r} is blocked.")
+
+    if tool_name in ALLOWED_MCP_TOOLS:
+        allow()
+    if tool_name.startswith(("mcp__", "mcp_")):
+        deny(f"Non-allowlisted MCP tool {tool_name!r} is blocked.")
+    if tool_name not in AGY_ALLOWED_BUILTIN_TOOLS:
+        deny(f"Tool {tool_name!r} is not allowlisted inside Privacy Shield sandbox.")
+
+    if tool_name == "run_command":
+        if not (ALLOW_EXEC and ALLOW_EDITS):
+            deny("run_command is blocked unless both allow_exec and allow_edits are enabled.")
+        allow()
+
+    path_keys = (
+        "Path",
+        "AbsolutePath",
+        "TargetFile",
+        "File",
+        "SearchPath",
+        "DirectoryPath",
+        "SearchDirectory",
+        "file_path",
+        "path",
+    )
+    candidate_paths: list[str] = []
+    for path_key in path_keys:
+        if path_key not in tool_args:
+            continue
+        raw_val = tool_args[path_key]
+        if raw_val is None:
+            continue
+        if not isinstance(raw_val, str):
+            deny(f"Non-string path argument {path_key!r} is blocked.")
+        if raw_val.strip():
+            candidate_paths.append(raw_val)
+        elif tool_name in AGY_DIRECT_FILE_TOOLS:
+            deny(f"Empty path argument {path_key!r} is blocked.")
+        else:
+            candidate_paths.append(cwd)
+
+    if tool_name in AGY_DIRECT_FILE_TOOLS:
+        if not candidate_paths:
+            deny("Missing required path argument.")
+        for candidate in candidate_paths:
+            real_target = _check_path_contained(candidate, cwd)
+            blocked_kind = _is_blocked_media_or_doc(real_target)
+            if blocked_kind == "image/media":
+                deny(f"Direct {tool_name} on image/media files is blocked; use privacy_shield read_image.")
+            if blocked_kind == "document/archive":
+                deny(f"Direct {tool_name} on documents/archives is blocked; use privacy_shield read_document.")
+            if _is_tabular_file(real_target):
+                deny(f"Direct {tool_name} on tabular files is blocked; use privacy_shield analyze_table.")
+        allow()
+
+    effective_targets = candidate_paths or [cwd]
+    real_targets: list[str] = []
+    for candidate in effective_targets:
+        real_target = _check_path_contained(candidate, cwd)
+        if _is_tabular_file(real_target):
+            deny("Direct search targeting a tabular file is blocked; use privacy_shield analyze_table.")
+        real_targets.append(real_target)
+
+    if tool_name == "grep_search":
+        for real_target in real_targets:
+            if _is_blocked_media_or_doc(real_target):
+                deny("Direct grep_search targeting a media/document file is blocked; use Privacy Shield Safe Tools.")
+        has_valid_filter = False
+        for field_name in ("Includes", "glob"):
+            includes = tool_args.get(field_name)
+            if includes is None:
+                continue
+            if isinstance(includes, list):
+                if includes:
+                    for pat in includes:
+                        if not isinstance(pat, str):
+                            deny(f"Non-string entry in grep_search {field_name} is blocked.")
+                        _validate_glob_pattern(pat, field_name=field_name, block_media_doc=PREFER_DETERMINISTIC_TABLES)
+                    has_valid_filter = True
+                elif PREFER_DETERMINISTIC_TABLES:
+                    deny(f"Unfiltered grep_search is blocked; pass explicit non-tabular {field_name} glob (e.g. '*.md').")
+            elif isinstance(includes, str):
+                if includes.strip():
+                    _validate_glob_pattern(includes, field_name=field_name, block_media_doc=PREFER_DETERMINISTIC_TABLES)
+                    has_valid_filter = True
+                elif PREFER_DETERMINISTIC_TABLES:
+                    deny(f"Unfiltered grep_search is blocked; pass explicit non-tabular {field_name} glob (e.g. '*.md').")
+            else:
+                deny(f"grep_search {field_name} must be a string or list of strings.")
+        if PREFER_DETERMINISTIC_TABLES and not has_valid_filter:
+            deny("Unfiltered grep_search is blocked; pass explicit non-tabular Includes glob (e.g. '*.md').")
+        allow()
+    if tool_name == "find_by_name":
+        for ext_field in ("Extensions", "extensions"):
+            raw_exts = tool_args.get(ext_field)
+            if raw_exts is not None:
+                _validate_find_extensions(raw_exts)
+        has_valid_pattern = False
+        for pat_field in ("Pattern", "pattern"):
+            raw_pat = tool_args.get(pat_field)
+            if raw_pat is None:
+                continue
+            if not isinstance(raw_pat, str):
+                deny(f"Non-string find_by_name {pat_field} is blocked.")
+            if raw_pat.strip():
+                _validate_glob_pattern(raw_pat, field_name=pat_field, block_media_doc=False)
+                has_valid_pattern = True
+            elif PREFER_DETERMINISTIC_TABLES:
+                deny(f"find_by_name requires an explicit non-tabular {pat_field} (e.g. '*.md').")
+        if PREFER_DETERMINISTIC_TABLES and not has_valid_pattern:
+            deny("find_by_name requires an explicit non-tabular Pattern (e.g. '*.md').")
+        allow()
+    allow()
+
+
 def main() -> None:
     raw = sys.stdin.read(512 * 1024)
     if not raw or not raw.strip():
@@ -1111,6 +1344,10 @@ def main() -> None:
     if not isinstance(payload, dict):
         deny("PreToolUse hook payload must be a JSON object.")
 
+    if HARNESS == "antigravity" or ("toolCall" in payload and "tool_name" not in payload):
+        _handle_antigravity_payload(payload)
+        return
+
     tool_name = str(payload.get("tool_name") or "").strip()
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
@@ -1121,7 +1358,7 @@ def main() -> None:
         deny("Missing tool_name in PreToolUse hook payload.")
 
     if tool_name in ALLOWED_MCP_TOOLS:
-        sys.exit(0)
+        allow()
     if tool_name.startswith("mcp__"):
         deny(f"Non-allowlisted MCP tool {tool_name!r} is blocked.")
     if tool_name not in ALLOWED_BUILTIN_TOOLS:
@@ -1130,7 +1367,7 @@ def main() -> None:
     if tool_name == "Bash":
         if tool_input.get("dangerouslyDisableSandbox"):
             deny("dangerouslyDisableSandbox is permanently forbidden.")
-        sys.exit(0)
+        allow()
 
     if tool_name in PATH_TOOLS:
         raw_target = (
@@ -1147,7 +1384,7 @@ def main() -> None:
                 deny(f"Direct {tool_name} on documents/archives is blocked; use mcp__privacy_shield__read_document.")
             if _is_tabular_file(real_target):
                 deny(f"Direct {tool_name} on tabular files is blocked; use mcp__privacy_shield__analyze_table.")
-            sys.exit(0)
+            allow()
 
         effective = raw_target if (isinstance(raw_target, str) and raw_target.strip()) else cwd
         real_target = _check_path_contained(effective, cwd)
@@ -1172,7 +1409,7 @@ def main() -> None:
                     t_low = raw_type.strip().lower()
                     if (f".{t_low}" in BINARY_TABULAR_EXTS) or any(ch.isspace() for ch in t_low):
                         deny("Binary tabular ripgrep type filter is blocked; use mcp__privacy_shield__analyze_table.")
-            sys.exit(0)
+            allow()
 
         if tool_name == "Glob":
             raw_pat = tool_input.get("pattern")
@@ -1182,7 +1419,7 @@ def main() -> None:
                 _validate_glob_pattern(raw_pat, field_name="pattern", block_media_doc=False)
             elif isinstance(raw_pat, str) and raw_pat.strip():
                 _validate_glob_pattern(raw_pat, field_name="pattern", block_media_doc=False)
-            sys.exit(0)
+            allow()
 
     deny(f"Unhandled tool {tool_name!r} blocked fail-closed.")
 
@@ -1198,22 +1435,48 @@ def render_claude_mirror_guard_script(
     allow_edits: bool,
     allow_exec: bool,
     prefer_deterministic_tables: bool,
+    harness: Literal["claude", "antigravity"] = "claude",
 ) -> str:
     """Render a standalone stdlib-only `0500` Python PreToolUse hook enforcing mirror boundaries."""
+    mcp_tools = [f"mcp__privacy_shield__{name}" for name in PRIVACY_MCP_TOOL_NAMES]
+    if harness == "antigravity":
+        mcp_tools.extend(f"mcp_privacy_shield_{name}" for name in PRIVACY_MCP_TOOL_NAMES)
+        mcp_tools.extend(f"mcp_privacy-kit_privacy_shield_{name}" for name in PRIVACY_MCP_TOOL_NAMES)
+        mcp_tools.extend(f"mcp__privacy-kit_privacy_shield__{name}" for name in PRIVACY_MCP_TOOL_NAMES)
+    effective_allow_exec = bool(allow_exec and allow_edits) if harness == "antigravity" else bool(allow_exec)
     policy_payload = {
+        "harness": harness,
         "allowed_roots": [os.path.realpath(r) for r in allowed_roots],
         "allow_edits": bool(allow_edits),
-        "allow_exec": bool(allow_exec),
+        "allow_exec": effective_allow_exec,
         "prefer_deterministic_tables": bool(prefer_deterministic_tables),
         "protected_segments": list(PROTECTED_MIRROR_SEGMENTS),
         "image_media_exts": list(IMAGE_MEDIA_EXTENSIONS),
         "document_archive_exts": list(DOCUMENT_ARCHIVE_EXTENSIONS),
         "binary_tabular_exts": list(BINARY_TABULAR_EXTENSIONS),
         "text_tabular_exts": list(TEXT_TABULAR_EXTENSIONS),
-        "allowed_mcp_tools": [f"mcp__privacy_shield__{name}" for name in PRIVACY_MCP_TOOL_NAMES],
+        "allowed_mcp_tools": mcp_tools,
+        "allowed_mcp_short_names": list(PRIVACY_MCP_TOOL_NAMES),
     }
     policy_literal = repr(json.dumps(policy_payload, ensure_ascii=True, separators=(",", ":")))
     return _CLAUDE_MIRROR_GUARD_TEMPLATE.replace("__PRIVACY_SHIELD_POLICY_JSON__", policy_literal, 1)
+
+
+def render_antigravity_mirror_guard_script(
+    *,
+    allowed_roots: Sequence[str],
+    allow_edits: bool,
+    allow_exec: bool,
+    prefer_deterministic_tables: bool,
+) -> str:
+    """Render a standalone `0500` Antigravity `PreToolUse` mirror guard reusing Claude's policy engine."""
+    return render_claude_mirror_guard_script(
+        allowed_roots=allowed_roots,
+        allow_edits=allow_edits,
+        allow_exec=bool(allow_exec and allow_edits),
+        prefer_deterministic_tables=prefer_deterministic_tables,
+        harness="antigravity",
+    )
 
 
 def _blocked_mirror_extensions(*, prefer_deterministic_tables: bool) -> tuple[str, ...]:
@@ -1236,6 +1499,7 @@ def build_claude_sandbox_artifacts(
     session_dir: Path | None = None,
     home_dir: Path | None = None,
     python_executable: str | None = None,
+    mcp_env: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     """Build Claude Code `settings.json`, `mcp.json`, and `mirror_guard.py` contents."""
     py = python_executable or sys.executable
@@ -1346,12 +1610,15 @@ def build_claude_sandbox_artifacts(
         },
     }
 
+    mcp_server_entry: dict[str, Any] = {
+        "command": mcp_command[0],
+        "args": list(mcp_command[1:]),
+    }
+    if mcp_env:
+        mcp_server_entry["env"] = {str(k): str(v) for k, v in mcp_env.items()}
     claude_mcp_config: dict[str, Any] = {
         "mcpServers": {
-            "privacy_shield": {
-                "command": mcp_command[0],
-                "args": list(mcp_command[1:]),
-            }
+            "privacy_shield": mcp_server_entry,
         }
     }
 
@@ -1377,6 +1644,8 @@ def build_codex_config_toml(
     mcp_command: Sequence[str],
     boundary_prompt: str,
     effort: str | None = None,
+    mcp_env: Mapping[str, str] | None = None,
+    approval_policy: str | None = None,
 ) -> str:
     """Build strict `0400` Codex `config.toml` confining Seatbelt to mounted mirrors only."""
     resolved_mirrors = _dedupe_preserve_order(
@@ -1387,11 +1656,19 @@ def build_codex_config_toml(
         prefer_deterministic_tables=prefer_deterministic_tables
     )
 
-    lines: list[str] = [
+    lines: list[str] = []
+    if approval_policy is not None:
+        norm_policy = str(approval_policy).strip().lower()
+        if norm_policy not in CODEX_APPROVAL_POLICIES:
+            raise SandboxCliSecurityError(
+                f"Invalid Codex approval_policy {approval_policy!r}; expected one of: {', '.join(CODEX_APPROVAL_POLICIES)}."
+            )
+        lines.append(f"approval_policy = {_toml_quote(norm_policy)}")
+    lines.extend([
         'default_permissions = "mirror_only"',
         'web_search = "disabled"',
         f"developer_instructions = {_toml_quote(boundary_prompt)}",
-    ]
+    ])
     if effort:
         lines.append(f"model_reasoning_effort = {_toml_quote(effort)}")
 
@@ -1428,8 +1705,13 @@ def build_codex_config_toml(
         "[mcp_servers.privacy_shield]",
         f"command = {_toml_quote(mcp_command[0])}",
         f"args = [{args_toml}]",
-        "",
     ])
+    if mcp_env:
+        lines.append("")
+        lines.append("[mcp_servers.privacy_shield.env]")
+        for k in sorted(mcp_env.keys()):
+            lines.append(f"{_toml_quote(str(k))} = {_toml_quote(str(mcp_env[k]))}")
+    lines.append("")
 
     toml_text = "\n".join(lines)
     # Self-verify syntactically with stdlib tomllib before returning.
@@ -1445,16 +1727,22 @@ def build_codex_config_toml(
 def _build_child_env(
     base_env: Mapping[str, str],
     *,
-    cli: SandboxCliName,
+    cli: Literal["claude", "codex", "antigravity"],
     codex_home: Path | None = None,
     isolated_home: Path | None = None,
 ) -> dict[str, str]:
     env = {k: v for k, v in base_env.items() if k not in SCRUBBED_ENV_VARS}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     if cli == "codex":
         if codex_home is not None:
             env["CODEX_HOME"] = str(codex_home)
         if isolated_home is not None:
             env["HOME"] = str(isolated_home)
+    elif cli == "antigravity":
+        if isolated_home is not None:
+            env["HOME"] = str(isolated_home)
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
     return env
 
 
@@ -1522,8 +1810,9 @@ def sweep_stale_sandbox_sessions(
     base_dir: Path | str,
     *,
     max_age_seconds: float = DEFAULT_STALE_SESSION_MAX_AGE_SECONDS,
+    prefixes: Sequence[str] = ("claude-", "codex-", "antigravity-", "bridge-"),
 ) -> int:
-    """Safely remove orphaned `claude-*`/`codex-*` session dirs (`O_NOFOLLOW`, uid-owned, dead PID or expired)."""
+    """Safely remove orphaned sandbox session dirs (`O_NOFOLLOW`, uid-owned, dead PID or expired)."""
     base = Path(base_dir).expanduser()
     reject_symlinks(base, error_cls=SandboxCliSecurityError, label="sandbox cli base dir")
     if not base.exists():
@@ -1535,12 +1824,13 @@ def sweep_stale_sandbox_sessions(
     now = time.time()
     cur_uid = os.getuid() if hasattr(os, "getuid") else None
     stale_names: list[str] = []
+    prefix_tuple = tuple(prefixes)
     try:
         base_st = os.fstat(base_fd)
         if cur_uid is not None and base_st.st_uid != cur_uid:
             return 0
         for name in sorted(os.listdir(base_fd)):
-            if not (name.startswith("claude-") or name.startswith("codex-")):
+            if not name.startswith(prefix_tuple):
                 continue
             try:
                 st = os.lstat(name, dir_fd=base_fd)
@@ -1920,6 +2210,7 @@ def _stage_cow_edits(
     *,
     proposals_dir: Path,
     keystore: MirrorKeyStore | None = None,
+    keystore_dir: Path | str | None = None,
 ) -> StagedProposal | None:
     session_edited_files: dict[str, list[str]] = {}
     for entry in entries:
@@ -1952,7 +2243,8 @@ def _stage_cow_edits(
 
     eff_keystore = keystore
     if eff_keystore is None and encrypted_state_dir is not None:
-        eff_keystore = resolve_default_keystore(state_dir=encrypted_state_dir)
+        eff_ks_dir = Path(keystore_dir).expanduser() if keystore_dir is not None else None
+        eff_keystore = resolve_default_keystore(key_file_dir=eff_ks_dir, state_dir=encrypted_state_dir)
 
     store = StagedProposalStore(proposals_dir)
     with contextlib.ExitStack() as lock_stack:
@@ -2307,6 +2599,18 @@ def format_sandbox_cli_summary(result: SandboxCliRunResult) -> str:
     return ""
 
 
+# Public shared helper exports reused by `gateway.core.sandbox_bridge`.
+build_boundary_prompt = _build_boundary_prompt
+build_mcp_command = _build_mcp_command
+build_sandbox_child_env = _build_child_env
+claude_tool_policy = _claude_tool_policy
+copy_codex_auth_if_present = _copy_codex_auth_if_present
+diff_cow_snapshots = _diff_cow_snapshots
+load_onboarded_mirrors = _load_selected_mirrors
+snapshot_cow_tree = _snapshot_cow_tree
+stage_cow_edits = _stage_cow_edits
+
+
 __all__ = [
     "ALL_TABULAR_EXTENSIONS",
     "BINARY_TABULAR_EXTENSIONS",
@@ -2318,6 +2622,7 @@ __all__ = [
     "CLAUDE_FORBIDDEN_EXTRA_FLAGS",
     "CLAUDE_SUBCOMMANDS",
     "CODEX_ALLOWED_EXTRA_FLAGS",
+    "CODEX_APPROVAL_POLICIES",
     "CODEX_DISABLED_FEATURES",
     "CODEX_EFFORT_LEVELS",
     "CODEX_FORBIDDEN_EXTRA_FLAGS",
@@ -2339,13 +2644,23 @@ __all__ = [
     "SandboxCliSecurityError",
     "TEXT_TABULAR_EXTENSIONS",
     "VALID_SANDBOX_CLIS",
+    "build_boundary_prompt",
     "build_claude_sandbox_artifacts",
     "build_codex_config_toml",
+    "build_mcp_command",
+    "build_sandbox_child_env",
     "build_sandbox_cli_plan",
+    "claude_tool_policy",
+    "copy_codex_auth_if_present",
+    "diff_cow_snapshots",
     "format_sandbox_cli_summary",
     "is_seatbelt_available",
     "launch_sandbox_cli",
+    "load_onboarded_mirrors",
+    "render_antigravity_mirror_guard_script",
     "render_claude_mirror_guard_script",
+    "snapshot_cow_tree",
+    "stage_cow_edits",
     "sweep_stale_sandbox_sessions",
     "validate_cli_effort",
     "validate_cli_model",

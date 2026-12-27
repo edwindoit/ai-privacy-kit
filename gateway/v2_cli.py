@@ -148,6 +148,7 @@ from .core.proxy import (
     normalize_control_cors_origins,
 )
 from .core.router import PrivacyRouter, TierAvailability
+from .core.sandbox_bridge import build_default_sandbox_chat_handler
 from .core.schema_exec import execute_restricted_sqlite, extract_sanitized_schema, load_tabular_bytes
 from .core.telemetry import AuditLedger, TelemetrySecurityError, open_parent_dir_nofollow, reject_symlinks
 
@@ -927,6 +928,7 @@ def build_default_proxy_server(
     browser_driver_available: bool | Callable[[], Any] | None = None,
     desktop_driver_info_provider: Callable[[], Mapping[str, Any]] | None = None,
     desktop_permission_request_fn: Callable[[str], Mapping[str, Any]] | None = None,
+    sandbox_chat_handler: Callable[..., Any] | None = None,
 ) -> PrivacyProxyServer:
     cfg = config or load_runtime_config()
     resolved_proxy_cfg = proxy_config or ProxyConfig(
@@ -972,6 +974,21 @@ def build_default_proxy_server(
         else build_mirror_status_provider(cfg.mirrors_root)
     )
 
+    resolved_mirrors_root = resolved_proxy_cfg.mirrors_root or cfg.mirrors_root
+    resolved_proposals_dir = resolved_proxy_cfg.proposals_dir or resolve_proposals_dir()
+    resolved_sandbox_handler = (
+        sandbox_chat_handler
+        if sandbox_chat_handler is not None
+        else build_default_sandbox_chat_handler(
+            mirrors_root=resolved_mirrors_root,
+            proposals_dir=resolved_proposals_dir,
+            settings_path=resolved_proxy_cfg.control_settings_path,
+            audit_log_path=resolved_proxy_cfg.audit_ledger_path or cfg.audit_ledger_path,
+            image_policy_mode=resolved_proxy_cfg.image_policy_mode,
+            dashboard_port=resolved_proxy_cfg.port,
+        )
+    )
+
     return PrivacyProxyServer(
         resolved_proxy_cfg,
         router=resolved_router,
@@ -980,11 +997,12 @@ def build_default_proxy_server(
         ledger=resolved_ledger,
         strict_excluded_files_provider=resolved_strict_provider,
         mirror_status_provider=resolved_mirror_provider,
-        mirrors_root=resolved_proxy_cfg.mirrors_root or cfg.mirrors_root,
-        proposals_dir=resolved_proxy_cfg.proposals_dir or resolve_proposals_dir(),
+        mirrors_root=resolved_mirrors_root,
+        proposals_dir=resolved_proposals_dir,
         browser_driver_available=browser_driver_available,
         desktop_driver_info_provider=desktop_driver_info_provider,
         desktop_permission_request_fn=desktop_permission_request_fn,
+        sandbox_chat_handler=resolved_sandbox_handler,
     )
 
 
