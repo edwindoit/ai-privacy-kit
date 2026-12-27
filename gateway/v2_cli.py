@@ -922,6 +922,9 @@ def build_default_proxy_server(
     ledger: AuditLedger | None = None,
     strict_excluded_files_provider: Callable[[], Sequence[str]] | None = None,
     mirror_status_provider: Callable[[], list[dict[str, Any]] | dict[str, Any]] | None = None,
+    browser_driver_available: bool | Callable[[], Any] | None = None,
+    desktop_driver_info_provider: Callable[[], Mapping[str, Any]] | None = None,
+    desktop_permission_request_fn: Callable[[str], Mapping[str, Any]] | None = None,
 ) -> PrivacyProxyServer:
     cfg = config or load_runtime_config()
     resolved_proxy_cfg = proxy_config or ProxyConfig(
@@ -966,6 +969,7 @@ def build_default_proxy_server(
         if mirror_status_provider is not None
         else build_mirror_status_provider(cfg.mirrors_root)
     )
+
     return PrivacyProxyServer(
         resolved_proxy_cfg,
         router=resolved_router,
@@ -976,7 +980,9 @@ def build_default_proxy_server(
         mirror_status_provider=resolved_mirror_provider,
         mirrors_root=resolved_proxy_cfg.mirrors_root or cfg.mirrors_root,
         proposals_dir=resolved_proxy_cfg.proposals_dir or resolve_proposals_dir(),
-        browser_driver_available=lambda: discover_local_browser_driver().available,
+        browser_driver_available=browser_driver_available,
+        desktop_driver_info_provider=desktop_driver_info_provider,
+        desktop_permission_request_fn=desktop_permission_request_fn,
     )
 
 

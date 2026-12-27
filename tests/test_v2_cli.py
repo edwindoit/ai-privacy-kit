@@ -5010,5 +5010,185 @@ class MirrorProgressAndBackgroundCliTests(unittest.TestCase):
                 _release_mirror_sync_lock(lock_fd)
 
 
+class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
+    """Regression tests for vanilla build_default_proxy_server() browser & desktop wiring."""
+
+    def test_build_default_proxy_server_browser_driver_no_nameerror_and_detects_opencode_and_playwright(self) -> None:
+        import urllib.request
+        from gateway.core.browser_agent import LocalBrowserDriverInfo
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            rt_cfg = v2_cli.V2RuntimeConfig(
+                proxy_host="127.0.0.1",
+                proxy_port=0,
+                audit_ledger_path=root / "audit.jsonl",
+                control_settings_path=root / "control.json",
+                mirrors_root=root / "mirrors",
+            )
+            fake_opencode = LocalBrowserDriverInfo(
+                available=True,
+                driver_kind="opencode_browse",
+                version="1.2.3",
+                summary="OpenCode Browse ready",
+            )
+            with mock.patch("gateway.core.proxy.discover_local_browser_driver", return_value=fake_opencode):
+                with v2_cli.build_default_proxy_server(rt_cfg) as srv:
+                    self.assertIsNone(srv._state.browser_driver_available)
+                    self.assertIsNone(srv._state.desktop_driver_info_provider)
+                    self.assertIsNone(srv._state.desktop_permission_request_fn)
+                    with urllib.request.urlopen(f"{srv.base_url}/v1/control/capabilities", timeout=3.0) as resp:
+                        caps = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(caps["browser_driver_available"])
+                    self.assertTrue(caps["browser_driver"]["available"])
+                    self.assertEqual(caps["browser_driver"]["name"], "OpenCode Browse")
+                    self.assertEqual(caps["browser_driver"]["version"], "1.2.3")
+
+            fake_playwright = LocalBrowserDriverInfo(
+                available=True,
+                driver_kind="playwright_cli",
+                version="1.49.0",
+                summary="Playwright ready",
+            )
+            with mock.patch("gateway.core.proxy.discover_local_browser_driver", return_value=fake_playwright):
+                with v2_cli.build_default_proxy_server(rt_cfg) as srv_pw:
+                    with urllib.request.urlopen(f"{srv_pw.base_url}/v1/control/capabilities", timeout=3.0) as resp:
+                        caps_pw = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(caps_pw["browser_driver_available"])
+                    self.assertTrue(caps_pw["browser_driver"]["available"])
+                    self.assertEqual(caps_pw["browser_driver"]["name"], "Playwright")
+                    self.assertEqual(caps_pw["browser_driver"]["version"], "1.49.0")
+
+    def test_build_default_proxy_server_defaults_to_proxy_builtin_desktop_handlers_and_forwards_overrides(self) -> None:
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            rt_cfg = v2_cli.V2RuntimeConfig(
+                proxy_host="127.0.0.1",
+                proxy_port=0,
+                audit_ledger_path=root / "audit.jsonl",
+                control_settings_path=root / "control.json",
+                mirrors_root=root / "mirrors",
+            )
+
+            # Default passthrough leaves browser & desktop handlers as None so
+            # PrivacyProxyServer runs its built-in macOS TCC/app-name handlers.
+            for platform_name in ("darwin", "linux"):
+                with mock.patch.object(v2_cli.sys, "platform", platform_name):
+                    srv_default = v2_cli.build_default_proxy_server(rt_cfg)
+                    self.assertIsNone(srv_default._state.browser_driver_available)
+                    self.assertIsNone(srv_default._state.desktop_driver_info_provider)
+                    self.assertIsNone(srv_default._state.desktop_permission_request_fn)
+
+            # Verify default None delegates to proxy.py's built-in macOS TCC probe & request fn.
+            fake_probe = {
+                "screen_recording_granted": True,
+                "accessibility_granted": False,
+                "grant_target_name": "Terminal",
+            }
+            fake_req_result = {
+                "ok": True,
+                "permission": "accessibility",
+                "prompted": True,
+                "opened_settings": True,
+                "already_granted": False,
+                "screen_recording_granted": True,
+                "accessibility_granted": False,
+                "grant_target_name": "Terminal",
+            }
+            with (
+                mock.patch("gateway.core.proxy.sys.platform", "darwin"),
+                mock.patch("gateway.core.proxy._probe_macos_desktop_permissions", return_value=fake_probe) as probe_mock,
+                mock.patch("gateway.core.proxy._request_macos_desktop_permission", return_value=fake_req_result) as req_mock,
+                v2_cli.build_default_proxy_server(rt_cfg) as srv_builtin,
+            ):
+                with urllib.request.urlopen(f"{srv_builtin.base_url}/v1/control/capabilities", timeout=3.0) as resp:
+                    caps_builtin = json.loads(resp.read().decode("utf-8"))
+                probe_mock.assert_called()
+                self.assertTrue(caps_builtin["desktop_driver"]["screen_recording_granted"])
+                self.assertFalse(caps_builtin["desktop_driver"]["accessibility_granted"])
+                self.assertEqual(caps_builtin["desktop_driver"]["grant_target_name"], "Terminal")
+                self.assertTrue(caps_builtin["desktop_driver"]["can_request_permission"])
+
+                req = urllib.request.Request(
+                    f"{srv_builtin.base_url}/v1/control/desktop/request-permission",
+                    data=json.dumps({"permission": "accessibility"}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Privacy-Control-Token": srv_builtin.control_token,
+                        "Origin": srv_builtin.base_url,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp_req:
+                    res_builtin = json.loads(resp_req.read().decode("utf-8"))
+                req_mock.assert_called_once_with("accessibility")
+                self.assertTrue(res_builtin["ok"])
+                self.assertEqual(res_builtin["grant_target_name"], "Terminal")
+
+            # Callers/tests can cleanly override browser & desktop providers.
+            calls: list[str] = []
+
+            def _fake_browser() -> bool:
+                return False
+
+            def _fake_info() -> dict[str, Any]:
+                return {
+                    "available": False,
+                    "screen_recording_granted": False,
+                    "accessibility_granted": True,
+                    "grant_target_name": "CustomApp",
+                    "can_request_permission": True,
+                }
+
+            def _fake_request(permission: str) -> dict[str, Any]:
+                calls.append(permission)
+                return {
+                    "ok": True,
+                    "permission": permission,
+                    "prompted": False,
+                    "opened_settings": True,
+                    "already_granted": False,
+                    "screen_recording_granted": True,
+                    "accessibility_granted": True,
+                    "grant_target_name": "CustomApp",
+                }
+
+            with v2_cli.build_default_proxy_server(
+                rt_cfg,
+                browser_driver_available=_fake_browser,
+                desktop_driver_info_provider=_fake_info,
+                desktop_permission_request_fn=_fake_request,
+            ) as srv_override:
+                self.assertIs(srv_override._state.browser_driver_available, _fake_browser)
+                self.assertIs(srv_override._state.desktop_driver_info_provider, _fake_info)
+                self.assertIs(srv_override._state.desktop_permission_request_fn, _fake_request)
+                with urllib.request.urlopen(f"{srv_override.base_url}/v1/control/capabilities", timeout=3.0) as resp:
+                    caps = json.loads(resp.read().decode("utf-8"))
+                self.assertFalse(caps["browser_driver_available"])
+                self.assertFalse(caps["desktop_driver"]["available"])
+                self.assertFalse(caps["desktop_driver"]["screen_recording_granted"])
+                self.assertTrue(caps["desktop_driver"]["accessibility_granted"])
+                self.assertEqual(caps["desktop_driver"]["grant_target_name"], "CustomApp")
+                self.assertTrue(caps["desktop_driver"]["can_request_permission"])
+
+                req = urllib.request.Request(
+                    f"{srv_override.base_url}/v1/control/desktop/request-permission",
+                    data=json.dumps({"permission": "screen_recording"}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Privacy-Control-Token": srv_override.control_token,
+                        "Origin": srv_override.base_url,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp_req:
+                    res_json = json.loads(resp_req.read().decode("utf-8"))
+                self.assertTrue(res_json["ok"])
+                self.assertTrue(res_json["opened_settings"])
+                self.assertEqual(calls, ["screen_recording"])
+
+
 if __name__ == "__main__":
     unittest.main()

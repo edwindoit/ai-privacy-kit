@@ -15468,5 +15468,468 @@ class BackgroundMirrorOnboardResyncAndProgressTests(unittest.TestCase):
             self.assertEqual(q2_after["error_code"], "sync_interrupted")
 
 
+class TeeModelHealthProbeTests(unittest.TestCase):
+    """Tests for TEE proxy health probing, 0600 key-file presence checks, and Funnel scrubbing."""
+
+    @staticmethod
+    def _write_key_file(path: Path, content: bytes, mode: int = 0o600) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags, 0o600)
+        try:
+            if content:
+                os.write(fd, content)
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _start_fake_tee_server(
+        models_status: int = 200,
+        health_status: int = 200,
+    ) -> tuple[http.server.ThreadingHTTPServer, threading.Thread, int]:
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/v1/models":
+                    body = b'{"data":[{"id":"gemma4-31b"}]}' if models_status == 200 else b'{"error":"auth"}'
+                    self.send_response(models_status)
+                elif self.path == "/health":
+                    body = b'{"status":"ok"}'
+                    self.send_response(health_status)
+                else:
+                    body = b"{}"
+                    self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        return httpd, thread, int(httpd.server_address[1])
+
+    def test_probe_tee_endpoint_tinfoil_online_200_401_and_health_fallback(self) -> None:
+        import gateway.core.proxy as proxy_mod
+
+        secret_value = "tf_synthetic_never_read_secret_987654321"
+        with tempfile.TemporaryDirectory() as td:
+            home_dir = Path(td)
+            key_path = home_dir / ".config" / "tinfoil" / "api-key"
+            self._write_key_file(key_path, (secret_value + "\n").encode("utf-8"), mode=0o600)
+
+            for models_code, health_code in ((200, 200), (401, 200), (404, 200)):
+                httpd, thread, port = self._start_fake_tee_server(
+                    models_status=models_code,
+                    health_status=health_code,
+                )
+                try:
+                    settings = ControlCenterSettings(
+                        tee_provider="tinfoil",
+                        tee_proxy_url=f"http://127.0.0.1:{port}/v1",
+                        openweight_zdr_model="gemma4-31b",
+                    )
+                    res = proxy_mod._probe_tee_endpoint(
+                        settings,
+                        timeout_s=1.0,
+                        home_dir=home_dir,
+                        env={},
+                    )
+                    self.assertEqual(res["provider"], "tinfoil")
+                    self.assertEqual(res["url"], f"http://127.0.0.1:{port}/v1")
+                    self.assertEqual(res["model"], "gemma4-31b")
+                    self.assertEqual(res["status"], "online", f"Expected online for models={models_code}")
+                    self.assertTrue(res["key_configured"])
+                    self.assertTrue(res["verified"])
+                    self.assertIsInstance(res["latency_ms"], float)
+                    dumped = json.dumps(res)
+                    self.assertNotIn(secret_value, dumped)
+                    self.assertNotIn(str(home_dir), dumped)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+                    thread.join(timeout=2.0)
+
+    def test_probe_tee_endpoint_key_security_checks(self) -> None:
+        import gateway.core.proxy as proxy_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            httpd, thread, port = self._start_fake_tee_server(models_status=401)
+            try:
+                settings = ControlCenterSettings(
+                    tee_provider="tinfoil",
+                    tee_proxy_url=f"http://127.0.0.1:{port}/v1",
+                    openweight_zdr_model="gemma4-31b",
+                )
+
+                # 1. Loose 0644 file fails closed even if env var is set
+                home_loose = root / "home_loose"
+                self._write_key_file(home_loose / ".config" / "tinfoil" / "api-key", b"k1\n", mode=0o644)
+                res_loose = proxy_mod._probe_tee_endpoint(
+                    settings,
+                    home_dir=home_loose,
+                    env={"TINFOIL_API_KEY": "env-key-ignored"},
+                )
+                self.assertEqual(res_loose["status"], "online")
+                self.assertFalse(res_loose["key_configured"])
+                self.assertFalse(res_loose["verified"])
+                self.assertNotIn(str(home_loose), res_loose["detail"])
+
+                # 2. Symlink leaf fails closed
+                home_sym = root / "home_sym"
+                real_key = root / "real_key"
+                self._write_key_file(real_key, b"k2\n", mode=0o600)
+                sym_target = home_sym / ".config" / "tinfoil" / "api-key"
+                sym_target.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(real_key, sym_target)
+                res_sym = proxy_mod._probe_tee_endpoint(
+                    settings,
+                    home_dir=home_sym,
+                    env={"TINFOIL_API_KEY": "env-key-ignored"},
+                )
+                self.assertFalse(res_sym["key_configured"])
+                self.assertFalse(res_sym["verified"])
+
+                # 3. Symlink parent dir fails closed
+                home_symdir = root / "home_symdir"
+                real_dir = root / "real_tinfoil_dir"
+                self._write_key_file(real_dir / "api-key", b"k3\n", mode=0o600)
+                (home_symdir / ".config").mkdir(parents=True, exist_ok=True)
+                os.symlink(real_dir, home_symdir / ".config" / "tinfoil")
+                res_symdir = proxy_mod._probe_tee_endpoint(
+                    settings,
+                    home_dir=home_symdir,
+                    env={"TINFOIL_API_KEY": "env-key-ignored"},
+                )
+                self.assertFalse(res_symdir["key_configured"])
+                self.assertFalse(res_symdir["verified"])
+
+                # 4. Empty 0600 key file fails closed
+                home_empty = root / "home_empty"
+                self._write_key_file(home_empty / ".config" / "tinfoil" / "api-key", b"", mode=0o600)
+                res_empty = proxy_mod._probe_tee_endpoint(
+                    settings,
+                    home_dir=home_empty,
+                    env={"TINFOIL_API_KEY": "env-key-ignored"},
+                )
+                self.assertFalse(res_empty["key_configured"])
+                self.assertFalse(res_empty["verified"])
+
+                # 4b. Executable 0700 key file fails closed (aligns with load_secret_key 0o7177 mask)
+                home_exec = root / "home_exec"
+                self._write_key_file(home_exec / ".config" / "tinfoil" / "api-key", b"k-exec\n", mode=0o700)
+                res_exec = proxy_mod._probe_tee_endpoint(
+                    settings,
+                    home_dir=home_exec,
+                    env={"TINFOIL_API_KEY": "env-key-ignored"},
+                )
+                self.assertFalse(res_exec["key_configured"])
+                self.assertFalse(res_exec["verified"])
+
+                # 4c. Unreadable 0000 key file fails closed (owner read bit 0o400 required)
+                home_zero = root / "home_zero"
+                self._write_key_file(home_zero / ".config" / "tinfoil" / "api-key", b"k-zero\n", mode=0o000)
+                res_zero = proxy_mod._probe_tee_endpoint(
+                    settings,
+                    home_dir=home_zero,
+                    env={"TINFOIL_API_KEY": "env-key-ignored"},
+                )
+                self.assertFalse(res_zero["key_configured"])
+                self.assertFalse(res_zero["verified"])
+
+                # 4d. Oversized (>4096 bytes) 0600 key file fails closed
+                home_large = root / "home_large"
+                self._write_key_file(
+                    home_large / ".config" / "tinfoil" / "api-key",
+                    b"k" * (proxy_mod.MAX_SECRET_KEY_FILE_BYTES + 1),
+                    mode=0o600,
+                )
+                res_large = proxy_mod._probe_tee_endpoint(
+                    settings,
+                    home_dir=home_large,
+                    env={"TINFOIL_API_KEY": "env-key-ignored"},
+                )
+                self.assertFalse(res_large["key_configured"])
+                self.assertFalse(res_large["verified"])
+
+                # 5. Missing file + non-empty env var -> key_configured=True, verified=True
+                home_env = root / "home_env"
+                home_env.mkdir(parents=True, exist_ok=True)
+                res_env = proxy_mod._probe_tee_endpoint(
+                    settings,
+                    home_dir=home_env,
+                    env={"TINFOIL_API_KEY": "synthetic-env-key"},
+                )
+                self.assertEqual(res_env["status"], "online")
+                self.assertTrue(res_env["key_configured"])
+                self.assertTrue(res_env["verified"])
+                self.assertNotIn("synthetic-env-key", json.dumps(res_env))
+
+                # 6. Missing file + missing env var -> online but unverified
+                res_missing = proxy_mod._probe_tee_endpoint(
+                    settings,
+                    home_dir=home_env,
+                    env={},
+                )
+                self.assertEqual(res_missing["status"], "online")
+                self.assertFalse(res_missing["key_configured"])
+                self.assertFalse(res_missing["verified"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=2.0)
+
+    def test_probe_tee_endpoint_maple_openrouter_custom_and_ssrf_guard(self) -> None:
+        import types
+        import gateway.core.proxy as proxy_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            home_dir = Path(td)
+            self._write_key_file(home_dir / ".config" / "maple" / "api-key", b"maple-k\n", mode=0o600)
+            self._write_key_file(home_dir / ".config" / "openrouter" / "api-key", b"or-k\n", mode=0o600)
+
+            # Maple returning HTTP 403 on /v1/models -> online + verified
+            httpd, thread, port = self._start_fake_tee_server(models_status=403)
+            try:
+                maple_settings = ControlCenterSettings(
+                    tee_provider="maple",
+                    tee_proxy_url=f"http://127.0.0.1:{port}/v1",
+                    openweight_zdr_model="deepseek-v4-1-flash",
+                )
+                res_maple = proxy_mod._probe_tee_endpoint(
+                    maple_settings,
+                    home_dir=home_dir,
+                    env={},
+                )
+                self.assertEqual(res_maple["provider"], "maple")
+                self.assertEqual(res_maple["status"], "online")
+                self.assertTrue(res_maple["key_configured"])
+                self.assertTrue(res_maple["verified"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=2.0)
+
+            # openrouter_tee: online when key present, unconfigured when absent, ALWAYS verified=False
+            or_settings = ControlCenterSettings(
+                tee_provider="openrouter_tee",
+                tee_proxy_url="",
+                openweight_zdr_model="google/gemma-4-31b-it:tee",
+            )
+            spy_opener = mock.MagicMock()
+            res_or_ok = proxy_mod._probe_tee_endpoint(
+                or_settings,
+                opener=spy_opener,
+                home_dir=home_dir,
+                env={},
+            )
+            spy_opener.open.assert_not_called()
+            self.assertEqual(res_or_ok["provider"], "openrouter_tee")
+            self.assertEqual(res_or_ok["status"], "online")
+            self.assertTrue(res_or_ok["key_configured"])
+            self.assertFalse(res_or_ok["verified"])
+            self.assertIsNone(res_or_ok["latency_ms"])
+
+            empty_home = home_dir / "no_keys"
+            empty_home.mkdir()
+            res_or_missing = proxy_mod._probe_tee_endpoint(
+                or_settings,
+                opener=spy_opener,
+                home_dir=empty_home,
+                env={},
+            )
+            self.assertEqual(res_or_missing["status"], "unconfigured")
+            self.assertFalse(res_or_missing["key_configured"])
+            self.assertFalse(res_or_missing["verified"])
+
+            # custom_tee_proxy offline port + env key
+            closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            closed_sock.bind(("127.0.0.1", 0))
+            closed_port = int(closed_sock.getsockname()[1])
+            closed_sock.close()
+            custom_settings = ControlCenterSettings(
+                tee_provider="custom_tee_proxy",
+                tee_proxy_url=f"http://127.0.0.1:{closed_port}/v1",
+                openweight_zdr_model="gemma4-31b",
+            )
+            res_custom = proxy_mod._probe_tee_endpoint(
+                custom_settings,
+                timeout_s=0.5,
+                home_dir=empty_home,
+                env={"CUSTOM_TEE_PROXY_API_KEY": "custom-secret"},
+            )
+            self.assertEqual(res_custom["status"], "offline")
+            self.assertTrue(res_custom["key_configured"])
+            self.assertFalse(res_custom["verified"])
+
+            # Public SSRF URL must fail closed without touching opener
+            bad_settings = types.SimpleNamespace(
+                tee_provider="tinfoil",
+                tee_proxy_url="https://evil.example/v1",
+                openweight_zdr_model="gemma4-31b",
+            )
+            res_ssrf = proxy_mod._probe_tee_endpoint(
+                bad_settings,  # type: ignore[arg-type]
+                opener=spy_opener,
+                home_dir=empty_home,
+                env={},
+            )
+            spy_opener.open.assert_not_called()
+            self.assertEqual(res_ssrf["status"], "unconfigured")
+            self.assertEqual(res_ssrf["url"], "")
+            self.assertFalse(res_ssrf["verified"])
+
+    def test_models_probe_get_and_post_and_funnel_sanitization(self) -> None:
+        import gateway.core.proxy as proxy_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            key_path = root / "home" / ".config" / "tinfoil" / "api-key"
+            self._write_key_file(key_path, b"tf-live-probe-key\n", mode=0o600)
+            httpd, thread, tee_port = self._start_fake_tee_server(models_status=401)
+            try:
+                cfg = ProxyConfig(
+                    host="127.0.0.1",
+                    port=0,
+                    audit_ledger_path=root / "audit.jsonl",
+                    control_settings_path=root / "control.json",
+                )
+                with (
+                    mock.patch.object(proxy_mod, "default_tee_api_key_path", return_value=key_path),
+                    mock.patch.object(
+                        proxy_mod,
+                        "probe_local_endpoints",
+                        return_value={
+                            "checked_at": "2026-12-27T20:00:00Z",
+                            "local_chat": {"url": "http://127.0.0.1:11434", "status": "offline", "models": []},
+                            "local_vision": {"url": "http://127.0.0.1:1234", "status": "offline", "models": []},
+                        },
+                    ),
+                    PrivacyProxyServer(cfg) as srv,
+                ):
+                    hdrs = {
+                        "Content-Type": "application/json",
+                        "X-Privacy-Control-Token": srv.control_token,
+                        "Origin": f"http://127.0.0.1:{srv.port}",
+                    }
+                    st_cfg, _, _ = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/config",
+                        headers=hdrs,
+                        body=json.dumps({
+                            "tee_provider": "tinfoil",
+                            "tee_proxy_url": f"http://127.0.0.1:{tee_port}/v1",
+                        }).encode("utf-8"),
+                    )
+                    self.assertEqual(st_cfg, 200)
+
+                    # GET /v1/control/models/probe populates model_health.tee
+                    st_get, _, raw_get = _http_raw_request(
+                        "127.0.0.1", srv.port, "GET", "/v1/control/models/probe"
+                    )
+                    self.assertEqual(st_get, 200)
+                    body_get = json.loads(raw_get.decode("utf-8"))
+                    self.assertIn("tee", body_get)
+                    self.assertEqual(body_get["tee"]["provider"], "tinfoil")
+                    self.assertEqual(body_get["tee"]["status"], "online")
+                    self.assertTrue(body_get["tee"]["key_configured"])
+                    self.assertTrue(body_get["tee"]["verified"])
+
+                    # POST /v1/control/models/probe without token -> 403
+                    st_unauth, _, _ = _http_raw_request(
+                        "127.0.0.1", srv.port, "POST", "/v1/control/models/probe"
+                    )
+                    self.assertEqual(st_unauth, 403)
+
+                    # POST /v1/control/models/probe with valid token & empty body (no Content-Type) -> 200
+                    st_post_empty, _, raw_post_empty = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/models/probe",
+                        headers={
+                            "X-Privacy-Control-Token": srv.control_token,
+                            "Origin": f"http://127.0.0.1:{srv.port}",
+                        },
+                    )
+                    self.assertEqual(st_post_empty, 200)
+                    self.assertEqual(json.loads(raw_post_empty.decode("utf-8"))["tee"]["status"], "online")
+
+                    # POST /v1/control/models/probe with non-empty body and non-JSON Content-Type -> 415
+                    st_post_bad_ct, _, _ = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/models/probe",
+                        headers={
+                            "Content-Type": "text/plain",
+                            "X-Privacy-Control-Token": srv.control_token,
+                            "Origin": f"http://127.0.0.1:{srv.port}",
+                        },
+                        body=b"{}",
+                    )
+                    self.assertEqual(st_post_bad_ct, 415)
+
+                    # POST /v1/control/models/probe with valid token -> 200 & refreshes state
+                    st_post, _, raw_post = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/models/probe",
+                        headers=hdrs,
+                        body=b"{}",
+                    )
+                    self.assertEqual(st_post, 200)
+                    body_post = json.loads(raw_post.decode("utf-8"))
+                    self.assertEqual(body_post["tee"]["status"], "online")
+                    self.assertTrue(body_post["tee"]["verified"])
+
+                    # Control state carries model_health.tee
+                    st_state, _, raw_state = _http_raw_request(
+                        "127.0.0.1", srv.port, "GET", "/v1/control/state"
+                    )
+                    self.assertEqual(st_state, 200)
+                    self.assertEqual(
+                        json.loads(raw_state.decode("utf-8"))["model_health"]["tee"]["status"],
+                        "online",
+                    )
+
+                    # Untrusted / Funnel export strips private Tailscale URL and paths from tee and local entries
+                    srv._state.last_model_health["tee"]["url"] = "http://100.64.99.88:3301/v1"
+                    srv._state.last_model_health["tee"]["detail"] = "Checked http://100.64.99.88:3301/v1 at /tmp/priv/key"
+                    srv._state.last_model_health["local_chat"]["detail"] = "Failed http://100.64.77.66:11434 from /var/local/chat"
+                    srv._state.last_model_health["local_vision"]["detail"] = "Failed http://100.64.55.44:1234 from /var/local/vision"
+                    sanitized = proxy_mod._sanitize_model_health_for_untrusted(srv._state.last_model_health)
+                    self.assertEqual(sanitized["tee"]["url"], "")
+                    self.assertNotIn("100.64.99.88", sanitized["tee"]["detail"])
+                    self.assertNotIn("/tmp/priv/key", sanitized["tee"]["detail"])
+                    self.assertNotIn("100.64.77.66", sanitized["local_chat"]["detail"])
+                    self.assertNotIn("/var/local/chat", sanitized["local_chat"]["detail"])
+                    self.assertNotIn("100.64.55.44", sanitized["local_vision"]["detail"])
+                    self.assertNotIn("/var/local/vision", sanitized["local_vision"]["detail"])
+
+                    st_funnel, _, raw_funnel = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        "/dashboard",
+                        headers={"Tailscale-Funnel-Request": "?1"},
+                    )
+                    self.assertEqual(st_funnel, 200)
+                    funnel_html = raw_funnel.decode("utf-8")
+                    self.assertNotIn("100.64.99.88", funnel_html)
+                    self.assertNotIn("/tmp/priv/key", funnel_html)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=2.0)
+
+
 if __name__ == "__main__":
     unittest.main()
