@@ -5286,6 +5286,30 @@ class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 parser.parse_args(["config", "review"])
 
+    def test_build_default_proxy_server_wires_sandbox_chat_handler_and_models(self) -> None:
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = v2_cli.V2RuntimeConfig(
+                proxy_host="127.0.0.1",
+                proxy_port=0,
+                audit_ledger_path=root / "audit.v2.jsonl",
+                control_settings_path=root / "control-center.json",
+                mirrors_root=root / "mirrors",
+            )
+            srv = v2_cli.build_default_proxy_server(cfg)
+            self.assertIsNotNone(srv._state.sandbox_chat_handler)
+            with srv:
+                url = f"{srv.base_url}/v1/models"
+                with urllib.request.urlopen(url, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    doc = json.loads(resp.read().decode("utf-8"))
+                model_ids = {m["id"] for m in doc["data"]}
+                self.assertIn("sandbox-airlock-opus", model_ids)
+                self.assertIn("sandbox-airlock-astra", model_ids)
+                self.assertIn("sandbox-airlock-neon", model_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

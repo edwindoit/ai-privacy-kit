@@ -886,6 +886,7 @@ import sys
 
 _POLICY = json.loads(__PRIVACY_SHIELD_POLICY_JSON__)
 
+HARNESS = str(_POLICY.get("harness") or "claude")
 ALLOWED_ROOTS = tuple(_POLICY["allowed_roots"])
 ALLOW_EDITS = bool(_POLICY["allow_edits"])
 ALLOW_EXEC = bool(_POLICY["allow_exec"])
@@ -907,6 +908,39 @@ ALLOWED_BUILTIN_TOOLS = frozenset(
 DIRECT_FILE_TOOLS = frozenset(("Read", "Edit", "Write"))
 PATH_TOOLS = frozenset(("Read", "Edit", "Write", "Grep", "Glob"))
 
+AGY_READ_TOOLS = frozenset((
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "list_dir",
+    "grep_search",
+    "find_by_name",
+))
+AGY_EDIT_TOOLS = frozenset((
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+))
+AGY_DIRECT_FILE_TOOLS = frozenset((
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+))
+AGY_ALLOWED_BUILTIN_TOOLS = frozenset(
+    list(AGY_READ_TOOLS)
+    + (list(AGY_EDIT_TOOLS) if ALLOW_EDITS else [])
+    + (["run_command"] if ALLOW_EXEC else [])
+)
+
 _PROTECTED_GLOB_RE = re.compile(
     r"(?:^|[/\\{,])(?:\.git|_live|\.agents)(?:$|[/\\},*])",
     re.IGNORECASE,
@@ -915,7 +949,21 @@ _LITERAL_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,12}\Z")
 _MAX_GLOB_BRANCHES = 64
 
 
+def allow() -> None:
+    if HARNESS == "antigravity":
+        sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
+        sys.stdout.flush()
+    sys.exit(0)
+
+
 def deny(reason: str) -> None:
+    if HARNESS == "antigravity":
+        sys.stdout.write(
+            json.dumps({"decision": "deny", "reason": f"Privacy Shield mirror_guard blocked tool call: {reason}"})
+            + "\n"
+        )
+        sys.stdout.flush()
+        sys.exit(0)
     sys.stderr.write(f"Privacy Shield mirror_guard blocked tool call: {reason}\n")
     sys.exit(2)
 
@@ -1100,6 +1148,76 @@ def _validate_glob_pattern(
             deny(f"Media/document extension {ext!r} in {field_name} is blocked; use Privacy Shield Safe Tools.")
 
 
+def _handle_antigravity_payload(payload: dict) -> None:
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        deny("Missing toolCall in PreToolUse hook payload.")
+    tool_name = str(tool_call.get("name") or "").strip()
+    tool_args = tool_call.get("args")
+    if not isinstance(tool_args, dict):
+        tool_args = {}
+    cwd = str(payload.get("cwd") or os.getcwd())
+    if not tool_name:
+        deny("Missing toolCall.name in PreToolUse hook payload.")
+
+    if tool_name in ALLOWED_MCP_TOOLS:
+        allow()
+    if tool_name.startswith(("mcp__", "mcp_")):
+        deny(f"Non-allowlisted MCP tool {tool_name!r} is blocked.")
+    if tool_name not in AGY_ALLOWED_BUILTIN_TOOLS:
+        deny(f"Tool {tool_name!r} is not allowlisted inside Privacy Shield sandbox.")
+
+    if tool_name == "run_command":
+        allow()
+
+    raw_target = (
+        tool_args.get("Path")
+        or tool_args.get("AbsolutePath")
+        or tool_args.get("TargetFile")
+        or tool_args.get("SearchPath")
+        or tool_args.get("DirectoryPath")
+        or tool_args.get("SearchDirectory")
+        or tool_args.get("file_path")
+        or tool_args.get("path")
+    )
+    if tool_name in AGY_DIRECT_FILE_TOOLS:
+        real_target = _check_path_contained(raw_target, cwd)
+        blocked_kind = _is_blocked_media_or_doc(real_target)
+        if blocked_kind == "image/media":
+            deny(f"Direct {tool_name} on image/media files is blocked; use privacy_shield read_image.")
+        if blocked_kind == "document/archive":
+            deny(f"Direct {tool_name} on documents/archives is blocked; use privacy_shield read_document.")
+        if _is_tabular_file(real_target):
+            deny(f"Direct {tool_name} on tabular files is blocked; use privacy_shield analyze_table.")
+        allow()
+
+    effective = raw_target if (isinstance(raw_target, str) and raw_target.strip()) else cwd
+    real_target = _check_path_contained(effective, cwd)
+    if _is_tabular_file(real_target):
+        deny("Direct search targeting a tabular file is blocked; use privacy_shield analyze_table.")
+    if tool_name == "grep_search":
+        if _is_blocked_media_or_doc(real_target):
+            deny("Direct grep_search targeting a media/document file is blocked; use Privacy Shield Safe Tools.")
+        includes = tool_args.get("Includes") or tool_args.get("glob")
+        if PREFER_DETERMINISTIC_TABLES:
+            if isinstance(includes, list) and includes:
+                for pat in includes:
+                    _validate_glob_pattern(str(pat), field_name="Includes", block_media_doc=True)
+            elif isinstance(includes, str) and includes.strip():
+                _validate_glob_pattern(includes, field_name="Includes", block_media_doc=True)
+            else:
+                deny("Unfiltered grep_search is blocked; pass explicit non-tabular Includes glob (e.g. '*.md').")
+        allow()
+    if tool_name == "find_by_name":
+        raw_pat = tool_args.get("Pattern") or tool_args.get("pattern")
+        if isinstance(raw_pat, str) and raw_pat.strip():
+            _validate_glob_pattern(raw_pat, field_name="Pattern", block_media_doc=False)
+        elif PREFER_DETERMINISTIC_TABLES:
+            deny("find_by_name requires an explicit non-tabular Pattern (e.g. '*.md').")
+        allow()
+    allow()
+
+
 def main() -> None:
     raw = sys.stdin.read(512 * 1024)
     if not raw or not raw.strip():
@@ -1111,6 +1229,10 @@ def main() -> None:
     if not isinstance(payload, dict):
         deny("PreToolUse hook payload must be a JSON object.")
 
+    if HARNESS == "antigravity" or ("toolCall" in payload and "tool_name" not in payload):
+        _handle_antigravity_payload(payload)
+        return
+
     tool_name = str(payload.get("tool_name") or "").strip()
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
@@ -1121,7 +1243,7 @@ def main() -> None:
         deny("Missing tool_name in PreToolUse hook payload.")
 
     if tool_name in ALLOWED_MCP_TOOLS:
-        sys.exit(0)
+        allow()
     if tool_name.startswith("mcp__"):
         deny(f"Non-allowlisted MCP tool {tool_name!r} is blocked.")
     if tool_name not in ALLOWED_BUILTIN_TOOLS:
@@ -1130,7 +1252,7 @@ def main() -> None:
     if tool_name == "Bash":
         if tool_input.get("dangerouslyDisableSandbox"):
             deny("dangerouslyDisableSandbox is permanently forbidden.")
-        sys.exit(0)
+        allow()
 
     if tool_name in PATH_TOOLS:
         raw_target = (
@@ -1147,7 +1269,7 @@ def main() -> None:
                 deny(f"Direct {tool_name} on documents/archives is blocked; use mcp__privacy_shield__read_document.")
             if _is_tabular_file(real_target):
                 deny(f"Direct {tool_name} on tabular files is blocked; use mcp__privacy_shield__analyze_table.")
-            sys.exit(0)
+            allow()
 
         effective = raw_target if (isinstance(raw_target, str) and raw_target.strip()) else cwd
         real_target = _check_path_contained(effective, cwd)
@@ -1172,7 +1294,7 @@ def main() -> None:
                     t_low = raw_type.strip().lower()
                     if (f".{t_low}" in BINARY_TABULAR_EXTS) or any(ch.isspace() for ch in t_low):
                         deny("Binary tabular ripgrep type filter is blocked; use mcp__privacy_shield__analyze_table.")
-            sys.exit(0)
+            allow()
 
         if tool_name == "Glob":
             raw_pat = tool_input.get("pattern")
@@ -1182,7 +1304,7 @@ def main() -> None:
                 _validate_glob_pattern(raw_pat, field_name="pattern", block_media_doc=False)
             elif isinstance(raw_pat, str) and raw_pat.strip():
                 _validate_glob_pattern(raw_pat, field_name="pattern", block_media_doc=False)
-            sys.exit(0)
+            allow()
 
     deny(f"Unhandled tool {tool_name!r} blocked fail-closed.")
 
@@ -1198,9 +1320,15 @@ def render_claude_mirror_guard_script(
     allow_edits: bool,
     allow_exec: bool,
     prefer_deterministic_tables: bool,
+    harness: Literal["claude", "antigravity"] = "claude",
 ) -> str:
     """Render a standalone stdlib-only `0500` Python PreToolUse hook enforcing mirror boundaries."""
+    mcp_tools = [f"mcp__privacy_shield__{name}" for name in PRIVACY_MCP_TOOL_NAMES]
+    if harness == "antigravity":
+        mcp_tools.extend(f"mcp_privacy_shield_{name}" for name in PRIVACY_MCP_TOOL_NAMES)
+        mcp_tools.extend(f"mcp_privacy-kit_privacy_shield_{name}" for name in PRIVACY_MCP_TOOL_NAMES)
     policy_payload = {
+        "harness": harness,
         "allowed_roots": [os.path.realpath(r) for r in allowed_roots],
         "allow_edits": bool(allow_edits),
         "allow_exec": bool(allow_exec),
@@ -1210,10 +1338,27 @@ def render_claude_mirror_guard_script(
         "document_archive_exts": list(DOCUMENT_ARCHIVE_EXTENSIONS),
         "binary_tabular_exts": list(BINARY_TABULAR_EXTENSIONS),
         "text_tabular_exts": list(TEXT_TABULAR_EXTENSIONS),
-        "allowed_mcp_tools": [f"mcp__privacy_shield__{name}" for name in PRIVACY_MCP_TOOL_NAMES],
+        "allowed_mcp_tools": mcp_tools,
     }
     policy_literal = repr(json.dumps(policy_payload, ensure_ascii=True, separators=(",", ":")))
     return _CLAUDE_MIRROR_GUARD_TEMPLATE.replace("__PRIVACY_SHIELD_POLICY_JSON__", policy_literal, 1)
+
+
+def render_antigravity_mirror_guard_script(
+    *,
+    allowed_roots: Sequence[str],
+    allow_edits: bool,
+    allow_exec: bool,
+    prefer_deterministic_tables: bool,
+) -> str:
+    """Render a standalone `0500` Antigravity `PreToolUse` mirror guard reusing Claude's policy engine."""
+    return render_claude_mirror_guard_script(
+        allowed_roots=allowed_roots,
+        allow_edits=allow_edits,
+        allow_exec=allow_exec,
+        prefer_deterministic_tables=prefer_deterministic_tables,
+        harness="antigravity",
+    )
 
 
 def _blocked_mirror_extensions(*, prefer_deterministic_tables: bool) -> tuple[str, ...]:
@@ -1236,6 +1381,7 @@ def build_claude_sandbox_artifacts(
     session_dir: Path | None = None,
     home_dir: Path | None = None,
     python_executable: str | None = None,
+    mcp_env: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     """Build Claude Code `settings.json`, `mcp.json`, and `mirror_guard.py` contents."""
     py = python_executable or sys.executable
@@ -1346,12 +1492,15 @@ def build_claude_sandbox_artifacts(
         },
     }
 
+    mcp_server_entry: dict[str, Any] = {
+        "command": mcp_command[0],
+        "args": list(mcp_command[1:]),
+    }
+    if mcp_env:
+        mcp_server_entry["env"] = {str(k): str(v) for k, v in mcp_env.items()}
     claude_mcp_config: dict[str, Any] = {
         "mcpServers": {
-            "privacy_shield": {
-                "command": mcp_command[0],
-                "args": list(mcp_command[1:]),
-            }
+            "privacy_shield": mcp_server_entry,
         }
     }
 
@@ -1377,6 +1526,7 @@ def build_codex_config_toml(
     mcp_command: Sequence[str],
     boundary_prompt: str,
     effort: str | None = None,
+    mcp_env: Mapping[str, str] | None = None,
 ) -> str:
     """Build strict `0400` Codex `config.toml` confining Seatbelt to mounted mirrors only."""
     resolved_mirrors = _dedupe_preserve_order(
@@ -1428,8 +1578,13 @@ def build_codex_config_toml(
         "[mcp_servers.privacy_shield]",
         f"command = {_toml_quote(mcp_command[0])}",
         f"args = [{args_toml}]",
-        "",
     ])
+    if mcp_env:
+        lines.append("")
+        lines.append("[mcp_servers.privacy_shield.env]")
+        for k in sorted(mcp_env.keys()):
+            lines.append(f"{_toml_quote(str(k))} = {_toml_quote(str(mcp_env[k]))}")
+    lines.append("")
 
     toml_text = "\n".join(lines)
     # Self-verify syntactically with stdlib tomllib before returning.
@@ -1522,8 +1677,9 @@ def sweep_stale_sandbox_sessions(
     base_dir: Path | str,
     *,
     max_age_seconds: float = DEFAULT_STALE_SESSION_MAX_AGE_SECONDS,
+    prefixes: Sequence[str] = ("claude-", "codex-", "antigravity-", "bridge-"),
 ) -> int:
-    """Safely remove orphaned `claude-*`/`codex-*` session dirs (`O_NOFOLLOW`, uid-owned, dead PID or expired)."""
+    """Safely remove orphaned sandbox session dirs (`O_NOFOLLOW`, uid-owned, dead PID or expired)."""
     base = Path(base_dir).expanduser()
     reject_symlinks(base, error_cls=SandboxCliSecurityError, label="sandbox cli base dir")
     if not base.exists():
@@ -1535,12 +1691,13 @@ def sweep_stale_sandbox_sessions(
     now = time.time()
     cur_uid = os.getuid() if hasattr(os, "getuid") else None
     stale_names: list[str] = []
+    prefix_tuple = tuple(prefixes)
     try:
         base_st = os.fstat(base_fd)
         if cur_uid is not None and base_st.st_uid != cur_uid:
             return 0
         for name in sorted(os.listdir(base_fd)):
-            if not (name.startswith("claude-") or name.startswith("codex-")):
+            if not name.startswith(prefix_tuple):
                 continue
             try:
                 st = os.lstat(name, dir_fd=base_fd)
@@ -2307,6 +2464,17 @@ def format_sandbox_cli_summary(result: SandboxCliRunResult) -> str:
     return ""
 
 
+# Public shared helper exports reused by `gateway.core.sandbox_bridge`.
+build_boundary_prompt = _build_boundary_prompt
+build_mcp_command = _build_mcp_command
+build_sandbox_child_env = _build_child_env
+claude_tool_policy = _claude_tool_policy
+copy_codex_auth_if_present = _copy_codex_auth_if_present
+diff_cow_snapshots = _diff_cow_snapshots
+snapshot_cow_tree = _snapshot_cow_tree
+stage_cow_edits = _stage_cow_edits
+
+
 __all__ = [
     "ALL_TABULAR_EXTENSIONS",
     "BINARY_TABULAR_EXTENSIONS",
@@ -2339,13 +2507,22 @@ __all__ = [
     "SandboxCliSecurityError",
     "TEXT_TABULAR_EXTENSIONS",
     "VALID_SANDBOX_CLIS",
+    "build_boundary_prompt",
     "build_claude_sandbox_artifacts",
     "build_codex_config_toml",
+    "build_mcp_command",
+    "build_sandbox_child_env",
     "build_sandbox_cli_plan",
+    "claude_tool_policy",
+    "copy_codex_auth_if_present",
+    "diff_cow_snapshots",
     "format_sandbox_cli_summary",
     "is_seatbelt_available",
     "launch_sandbox_cli",
+    "render_antigravity_mirror_guard_script",
     "render_claude_mirror_guard_script",
+    "snapshot_cow_tree",
+    "stage_cow_edits",
     "sweep_stale_sandbox_sessions",
     "validate_cli_effort",
     "validate_cli_model",

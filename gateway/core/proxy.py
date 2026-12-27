@@ -199,6 +199,12 @@ from .reconciler_review import (
     is_review_result_blocked,
 )
 from .router import PrivacyRouter, TierAvailability
+from .sandbox_bridge import (
+    SandboxBridgeError,
+    SandboxBridgeResult,
+    is_sandbox_bridge_model,
+    list_sandbox_bridge_models,
+)
 from .telemetry import (
     AuditLedger,
     DEFAULT_RECENT_LIMIT,
@@ -5245,6 +5251,7 @@ class _ProxyRuntimeState:
     bug_report_builder: Callable[..., Mapping[str, Any]] | None = None
     cloud_retention_detector: Callable[..., Mapping[str, Any]] | None = None
     cloud_retention_applier: Callable[..., Mapping[str, Any]] | None = None
+    sandbox_chat_handler: Callable[..., Any] | None = None
     diagnostics_lock: threading.Lock = field(default_factory=threading.Lock)
     diagnostics_rate_lock: threading.Lock = field(default_factory=threading.Lock)
     diagnostics_rate_timestamps: list[float] = field(default_factory=list)
@@ -5690,6 +5697,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         if route_path in (
             "/",
             "/health",
+            "/v1/models",
             "/v1/audit/recent",
             "/dashboard",
             "/v1/audit/dashboard",
@@ -10821,6 +10829,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(200, self._health_payload())
                     return
 
+                if route_path == "/v1/models":
+                    self._send_json(200, self._models_list_payload())
+                    return
+
                 if route_path == "/v1/audit/recent":
                     self._enforce_loopback_only()
                     qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
@@ -11317,6 +11329,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 if route_path in (
                     "/",
                     "/health",
+                    "/v1/models",
                     "/v1/audit/recent",
                     "/dashboard",
                     "/v1/audit/dashboard",
@@ -11572,6 +11585,140 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             extra_call_meta={"session_id": session_id} if session_id else None,
         )
 
+    def _models_list_payload(self) -> dict[str, Any]:
+        """Return OpenAI-compatible `GET /v1/models` payload including sandbox bridge models when wired."""
+        data: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def _add(model_id: str, *, owned_by: str = "ai-privacy-kit", extra: Mapping[str, Any] | None = None) -> None:
+            mid = str(model_id or "").strip()
+            if not mid or mid in seen:
+                return
+            seen.add(mid)
+            entry: dict[str, Any] = {
+                "id": mid,
+                "object": "model",
+                "created": 0,
+                "owned_by": owned_by,
+            }
+            if extra:
+                entry.update(extra)
+            data.append(entry)
+
+        if self._state.sandbox_chat_handler is not None:
+            for item in list_sandbox_bridge_models():
+                _add(
+                    item["id"],
+                    owned_by=str(item.get("owned_by") or "ai-privacy-kit"),
+                    extra={"sandbox_cli": item.get("sandbox_cli")},
+                )
+
+        ctrl = self._state.control_store.get()
+        if ctrl.local_chat_model:
+            _add(ctrl.local_chat_model, owned_by="local")
+        if self._state.availability.local_model:
+            _add(self._state.availability.local_model, owned_by="local")
+        if self._state.availability.airlock_model:
+            _add(self._state.availability.airlock_model, owned_by="airlock")
+        for group_models in self._state.models_catalog.values():
+            for mid in group_models:
+                _add(mid, owned_by="catalog")
+
+        return {"object": "list", "data": data}
+
+    def _begin_sandbox_sse_response(self, privacy_headers: Mapping[str, str]) -> None:
+        self.close_connection = True
+        self.send_response(200)
+        for name, value in SECURITY_HEADERS:
+            if name.lower() == "cache-control":
+                continue
+            self.send_header(name, value)
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Connection", "close")
+        for k, v in privacy_headers.items():
+            self.send_header(k, v)
+        self.end_headers()
+
+    def _handle_sandbox_bridge_request(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        started: float,
+        request_id: str,
+        trace_id: str,
+    ) -> None:
+        handler = self._state.sandbox_chat_handler
+        raw_model = str(payload.get("model") or "").strip()
+        if handler is None:
+            self._record_routing_failure(
+                request_id=request_id,
+                trace_id=trace_id,
+                preset=Preset.SAFE_FRONTIER,
+                sensitivity=SensitivityLevel.MEDIUM,
+                outcome="blocked_policy",
+                error_code="sandbox_model_unsupported",
+                latency_ms=(time.monotonic() - started) * 1000.0,
+            )
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "sandbox_model_unsupported",
+                (
+                    f"Sandbox model {raw_model!r} is not enabled on this server instance. "
+                    "Start via `privacy-kit serve` or provide `sandbox_chat_handler` on PrivacyProxyServer."
+                ),
+            )
+
+        sse_started = False
+
+        def _on_sse_start(headers: Mapping[str, str]) -> None:
+            nonlocal sse_started
+            if not sse_started:
+                sse_started = True
+                self._begin_sandbox_sse_response(headers)
+
+        def _on_sse_chunk(item: Mapping[str, Any] | str) -> None:
+            self._write_sse(item)
+
+        try:
+            result = handler(
+                payload,
+                settings=self._state.control_store.get(),
+                request_id=request_id,
+                trace_id=trace_id,
+                mirrors_root=self._state.mirrors_root,
+                proposals_dir=self._state.proposals_dir,
+                settings_path=self._state.control_store.path,
+                audit_ledger=self._state.ledger,
+                shield_event_log=self._state.shield_event_log,
+                vision_reader=self._state.vision_reader or self._state.default_vision_reader,
+                mirror_keystore=self._state.mirror_keystore,
+                mirror_keystore_dir=self._state.mirror_keystore_dir,
+                on_sse_start=_on_sse_start,
+                on_sse_chunk=_on_sse_chunk,
+            )
+        except SandboxBridgeError as exc:
+            if sse_started:
+                self._emit_sse_error("openai", error_code=exc.error_code, message=str(exc))
+                return
+            raise _HttpRequestError(
+                exc.http_status,
+                exc.error_type,
+                exc.error_code,
+                str(exc),
+            ) from exc
+
+        if isinstance(result, SandboxBridgeResult):
+            if result.streamed:
+                return
+            if result.response_body is not None:
+                self._send_json(200, result.response_body, extra_headers=result.privacy_headers)
+                return
+        elif isinstance(result, Mapping):
+            self._send_json(200, result)
+            return
+
     def _handle_inference_request(
         self,
         protocol: Literal["openai", "anthropic"],
@@ -11582,6 +11729,15 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         trace_id = generate_trace_id("tr")
 
         raw_model = payload.get("model")
+        if protocol == "openai" and isinstance(raw_model, str) and is_sandbox_bridge_model(raw_model):
+            self._handle_sandbox_bridge_request(
+                payload,
+                started=started,
+                request_id=request_id,
+                trace_id=trace_id,
+            )
+            return
+
         ctrl_settings = self._state.control_store.get()
         header_preset_raw = self.headers.get("X-Privacy-Preset")
         try:
@@ -13675,6 +13831,7 @@ class PrivacyProxyServer:
         bug_report_builder: Callable[..., Mapping[str, Any]] | None = None,
         cloud_retention_detector: Callable[..., Mapping[str, Any]] | None = None,
         cloud_retention_applier: Callable[..., Mapping[str, Any]] | None = None,
+        sandbox_chat_handler: Callable[..., Any] | None = None,
     ) -> None:
         cfg = config if config is not None else ProxyConfig()
         if not isinstance(cfg, ProxyConfig):
@@ -13854,6 +14011,7 @@ class PrivacyProxyServer:
             bug_report_builder=bug_report_builder,
             cloud_retention_detector=cloud_retention_detector,
             cloud_retention_applier=cloud_retention_applier,
+            sandbox_chat_handler=sandbox_chat_handler,
         )
         self._httpd: _PrivacyThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None

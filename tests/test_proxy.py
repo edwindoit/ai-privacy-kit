@@ -265,6 +265,7 @@ class ProxyAndTelemetryPurityTests(unittest.TestCase):
                 "masked_mirror",
                 "reconciler_review",
                 "router",
+                "sandbox_bridge",
                 "telemetry",
                 "tool_restore",
                 "vision_reader",
@@ -15929,6 +15930,84 @@ class TeeModelHealthProbeTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
                 thread.join(timeout=2.0)
+
+    def test_sandbox_bridge_hook_and_models_endpoint(self) -> None:
+        from gateway.core.sandbox_bridge import SandboxBridgeResult
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "audit.jsonl",
+                control_settings_path=root / "control.json",
+            )
+
+            # 1. Without sandbox_chat_handler -> clean 400 sandbox_model_unsupported (never pricing error)
+            with PrivacyProxyServer(cfg) as srv_plain:
+                st_m, _, raw_m = _http_raw_request("127.0.0.1", srv_plain.port, "GET", "/v1/models")
+                self.assertEqual(st_m, 200)
+                plain_ids = {m["id"] for m in json.loads(raw_m.decode("utf-8"))["data"]}
+                self.assertNotIn("sandbox-airlock-opus", plain_ids)
+
+                body = json.dumps({
+                    "model": "sandbox-airlock-opus",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                }).encode("utf-8")
+                st_err, _, raw_err = _http_raw_request(
+                    "127.0.0.1",
+                    srv_plain.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers={"Content-Type": "application/json"},
+                    body=body,
+                )
+                self.assertEqual(st_err, 400)
+                err_doc = json.loads(raw_err.decode("utf-8"))
+                self.assertEqual(err_doc["error"]["code"], "sandbox_model_unsupported")
+                self.assertNotIn("pricing", err_doc["error"]["message"].lower())
+
+            # 2. With sandbox_chat_handler -> GET /v1/models exposes sandbox-airlock-* & delegates chat
+            seen_models: list[str] = []
+
+            def _custom_handler(payload: dict[str, Any], **_kw: Any) -> SandboxBridgeResult:
+                seen_models.append(str(payload.get("model") or ""))
+                return SandboxBridgeResult(
+                    streamed=False,
+                    response_body={
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": str(payload.get("model")),
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                    },
+                    privacy_headers={"X-Privacy-Sandbox-Cli": "claude"},
+                )
+
+            with PrivacyProxyServer(cfg, sandbox_chat_handler=_custom_handler) as srv_wired:
+                st_m2, _, raw_m2 = _http_raw_request("127.0.0.1", srv_wired.port, "GET", "/v1/models")
+                self.assertEqual(st_m2, 200)
+                wired_ids = {m["id"] for m in json.loads(raw_m2.decode("utf-8"))["data"]}
+                self.assertIn("sandbox-airlock-opus", wired_ids)
+                self.assertIn("sandbox-airlock-neon", wired_ids)
+
+                body = json.dumps({
+                    "model": "sandbox-airlock-opus",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                }).encode("utf-8")
+                st_ok, hdrs_ok, raw_ok = _http_raw_request(
+                    "127.0.0.1",
+                    srv_wired.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers={"Content-Type": "application/json"},
+                    body=body,
+                )
+                self.assertEqual(st_ok, 200)
+                self.assertEqual(hdrs_ok.get("x-privacy-sandbox-cli"), "claude")
+                self.assertEqual(json.loads(raw_ok.decode("utf-8"))["choices"][0]["message"]["content"], "ok")
+                self.assertEqual(seen_models, ["sandbox-airlock-opus"])
 
 
 if __name__ == "__main__":
