@@ -274,6 +274,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     # Settings that the page does not offer. You change them with `privacy-kit config set`.
     CLI_ONLY_SETTINGS = {
+        "cloud_retention_checked_providers",
         "default_engine",
         "default_cloud_target",
         "execution_lane",

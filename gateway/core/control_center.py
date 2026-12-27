@@ -99,6 +99,7 @@ MAX_MIRROR_STRICT_ALLOWLIST = 1000
 MAX_DESKTOP_ALLOWED_APPS = 50
 MAX_BROWSER_BLOCKED_DOMAINS = 200
 MAX_DESKTOP_BLOCKED_APPS = 100
+MAX_CLOUD_RETENTION_CHECKED_PROVIDERS = 16
 MIN_SANDBOX_MAX_WALL_SECONDS = 30
 MAX_SANDBOX_MAX_WALL_SECONDS = 900
 DEFAULT_SANDBOX_MAX_WALL_SECONDS = 900
@@ -228,6 +229,17 @@ _BROWSER_INTERACTION_ALIASES: dict[str, str] = {
 }
 VALID_DESKTOP_CONTROL_MODES: tuple[str, ...] = ("off", "inspect", "interactive_confirm")
 VALID_RECONCILER_REVIEW_MODES: tuple[str, ...] = ("off", "auto", "always")
+VALID_CLOUD_RETENTION_PROVIDER_IDS: tuple[str, ...] = (
+    "claude",
+    "openai",
+    "google",
+    "openrouter",
+    "cursor",
+    "grok",
+)
+_VALID_CLOUD_RETENTION_PROVIDER_ID_SET: frozenset[str] = frozenset(
+    VALID_CLOUD_RETENTION_PROVIDER_IDS
+)
 
 RETIRED_CONTROL_CENTER_KEYS: frozenset[str] = frozenset({
     "require_confirmation_gate",
@@ -1443,6 +1455,37 @@ def _validate_desktop_blocked_apps(raw: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _validate_cloud_retention_checked_providers(raw: Any) -> tuple[str, ...]:
+    """Validate `cloud_retention_checked_providers` fail-closed against the provider allowlist."""
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        raise ControlCenterValidationError(
+            "cloud_retention_checked_providers must be a sequence of provider IDs."
+        )
+    if len(raw) > MAX_CLOUD_RETENTION_CHECKED_PROVIDERS:
+        raise ControlCenterValidationError(
+            "cloud_retention_checked_providers exceeds maximum of "
+            f"{MAX_CLOUD_RETENTION_CHECKED_PROVIDERS} entries."
+        )
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ControlCenterValidationError(
+                "cloud_retention_checked_providers entries must be strings."
+            )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+            raise ControlCenterValidationError(
+                "cloud_retention_checked_providers entries must not contain control characters."
+            )
+        cleaned = item.strip().lower()
+        if cleaned not in _VALID_CLOUD_RETENTION_PROVIDER_ID_SET:
+            raise ControlCenterValidationError(
+                f"Unknown cloud_retention_checked_providers entry {item!r}; "
+                f"expected one of: {', '.join(VALID_CLOUD_RETENTION_PROVIDER_IDS)}."
+            )
+        seen.add(cleaned)
+    return tuple(sorted(seen))
+
+
 def _validate_desktop_allowed_apps(raw: Any, *, strict: bool = False) -> tuple[str, ...]:
     if raw is None:
         return ()
@@ -1489,6 +1532,37 @@ def _validate_desktop_allowed_apps(raw: Any, *, strict: bool = False) -> tuple[s
             seen.add(key)
             out.append(app)
     return tuple(out)
+
+
+def _validate_cloud_retention_checked_providers(raw: Any) -> tuple[str, ...]:
+    """Validate `cloud_retention_checked_providers` fail-closed against the provider allowlist."""
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        raise ControlCenterValidationError(
+            "cloud_retention_checked_providers must be a sequence of provider IDs."
+        )
+    if len(raw) > MAX_CLOUD_RETENTION_CHECKED_PROVIDERS:
+        raise ControlCenterValidationError(
+            "cloud_retention_checked_providers exceeds maximum of "
+            f"{MAX_CLOUD_RETENTION_CHECKED_PROVIDERS} entries."
+        )
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ControlCenterValidationError(
+                "cloud_retention_checked_providers entries must be strings."
+            )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+            raise ControlCenterValidationError(
+                "cloud_retention_checked_providers entries must not contain control characters."
+            )
+        cleaned = item.strip().lower()
+        if cleaned not in _VALID_CLOUD_RETENTION_PROVIDER_ID_SET:
+            raise ControlCenterValidationError(
+                f"Unknown cloud_retention_checked_providers entry {item!r}; "
+                f"expected one of: {', '.join(VALID_CLOUD_RETENTION_PROVIDER_IDS)}."
+            )
+        seen.add(cleaned)
+    return tuple(sorted(seen))
 
 
 # ---------------------------------------------------------------------------
@@ -1561,6 +1635,7 @@ class ControlCenterSettings:
     desktop_blocked_apps: tuple[str, ...] = DEFAULT_DESKTOP_BLOCKED_APPS
     gliner_auto_learn_enabled: bool = True
     newmean_pii_enabled: bool = True
+    cloud_retention_checked_providers: tuple[str, ...] = ()
     updated_at: str = field(default_factory=_utc_now_iso)
 
     # ------------------------------------------------------------------
@@ -1932,6 +2007,11 @@ class ControlCenterSettings:
             "desktop_blocked_apps",
             _validate_desktop_blocked_apps(self.desktop_blocked_apps),
         )
+        object.__setattr__(
+            self,
+            "cloud_retention_checked_providers",
+            _validate_cloud_retention_checked_providers(self.cloud_retention_checked_providers),
+        )
 
         # Enforce immutable Lockdown kill-switch invariants AFTER validating every field.
         if self.lockdown:
@@ -2032,6 +2112,7 @@ class ControlCenterSettings:
             "desktop_blocked_apps": list(self.desktop_blocked_apps),
             "gliner_auto_learn_enabled": self.gliner_auto_learn_enabled,
             "newmean_pii_enabled": self.newmean_pii_enabled,
+            "cloud_retention_checked_providers": list(self.cloud_retention_checked_providers),
             "updated_at": self.updated_at,
         }
 
@@ -3508,6 +3589,7 @@ __all__ = [
     "LocalShieldEventLog",
     "MASKED_THIRD_PARTY_ENTITIES",
     "MAX_BROWSER_BLOCKED_DOMAINS",
+    "MAX_CLOUD_RETENTION_CHECKED_PROVIDERS",
     "MAX_CUSTOM_STRIP_TERMS",
     "MAX_DESKTOP_ALLOWED_APPS",
     "MAX_DESKTOP_BLOCKED_APPS",
@@ -3530,6 +3612,7 @@ __all__ = [
     "TeeTrustLevel",
     "VALID_BROWSER_DESKTOP_ACCESS_MODES",
     "VALID_BROWSER_INTERACTION_MODES",
+    "VALID_CLOUD_RETENTION_PROVIDER_IDS",
     "VALID_COMMS_PERSONAL_MODES",
     "VALID_DEFAULT_ENGINES",
     "VALID_DESKTOP_CONTROL_MODES",

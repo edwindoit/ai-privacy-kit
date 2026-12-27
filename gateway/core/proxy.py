@@ -274,6 +274,8 @@ def register_default_diagnostics_runners(
     selftest_sanitizer: Callable[[Any], dict[str, Any]] | None = None,
     doctor_sanitizer: Callable[[Any], dict[str, Any]] | None = None,
     text_sanitizer: Callable[[str], str] | None = None,
+    cloud_retention_detector: Callable[..., Mapping[str, Any]] | None = None,
+    cloud_retention_applier: Callable[..., Mapping[str, Any]] | None = None,
 ) -> None:
     """Register default diagnostics callables without introducing a proxy -> diagnostics import cycle."""
     with _DEFAULT_DIAGNOSTICS_LOCK:
@@ -289,6 +291,10 @@ def register_default_diagnostics_runners(
             _DEFAULT_DIAGNOSTICS_RUNNERS["doctor_sanitizer"] = doctor_sanitizer
         if text_sanitizer is not None:
             _DEFAULT_DIAGNOSTICS_RUNNERS["text_sanitizer"] = text_sanitizer
+        if cloud_retention_detector is not None:
+            _DEFAULT_DIAGNOSTICS_RUNNERS["cloud_retention_detector"] = cloud_retention_detector
+        if cloud_retention_applier is not None:
+            _DEFAULT_DIAGNOSTICS_RUNNERS["cloud_retention_applier"] = cloud_retention_applier
 _DEFAULT_BROWSER_INSTALL_COMMAND = "npm install -g playwright && playwright install chromium"
 _DEFAULT_DESKTOP_DRIVER_NAME = "macOS Accessibility + Local Vision"
 _DEFAULT_DESKTOP_PERMISSIONS_HINT = (
@@ -2693,6 +2699,38 @@ def _iter_anthropic_sse_text_chunks(
         inner.close()
 
 
+def enforce_minimal_retention_payload(
+    payload: Mapping[str, Any],
+    *,
+    target_url: str = "",
+    endpoint_path: str = "",
+) -> dict[str, Any]:
+    """Enforce provider-supported minimal-retention request fields without mutating non-matching hosts.
+
+    - Targeting ``api.openai.com`` (Chat Completions or Responses API): sets ``"store": False``.
+    - Targeting ``openrouter.ai``: enforces ``provider.zdr = True`` and
+      ``provider.data_collection = "deny"``.
+    - All other destinations (local llama.cpp, Ollama, LM Studio, custom endpoints, Anthropic):
+      returns a shallow copy unchanged so strict third-party servers never reject unknown fields.
+    """
+    out = dict(payload)
+    parsed = urllib.parse.urlsplit(str(target_url or "").strip())
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    path = (str(endpoint_path or "").strip() or parsed.path or "").strip().lower().rstrip("/")
+
+    if host == "api.openai.com":
+        if not path or path.endswith("/chat/completions") or path.endswith("/responses"):
+            out["store"] = False
+    elif host == "openrouter.ai":
+        if not path or path.endswith("/chat/completions") or path.endswith("/responses"):
+            existing_provider = out.get("provider")
+            provider_cfg = dict(existing_provider) if isinstance(existing_provider, Mapping) else {}
+            provider_cfg["zdr"] = True
+            provider_cfg["data_collection"] = "deny"
+            out["provider"] = provider_cfg
+    return out
+
+
 class HttpUpstreamDispatcher:
     """Default safe HTTP upstream dispatcher using `build_safe_opener()` (no proxy, no redirects)."""
 
@@ -2768,6 +2806,7 @@ class HttpUpstreamDispatcher:
             if param_key in request.extra_params:
                 payload[param_key] = request.extra_params[param_key]
 
+        payload = enforce_minimal_retention_payload(payload, target_url=safe_url)
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         http_req = urllib.request.Request(safe_url, data=body, headers=headers, method="POST")
 
@@ -4674,6 +4713,8 @@ class _ProxyRuntimeState:
     selftest_runner: Callable[[], Any] | None = None
     doctor_runner: Callable[..., Any] | None = None
     bug_report_builder: Callable[..., Mapping[str, Any]] | None = None
+    cloud_retention_detector: Callable[..., Mapping[str, Any]] | None = None
+    cloud_retention_applier: Callable[..., Mapping[str, Any]] | None = None
     diagnostics_lock: threading.Lock = field(default_factory=threading.Lock)
     diagnostics_rate_lock: threading.Lock = field(default_factory=threading.Lock)
     diagnostics_rate_timestamps: list[float] = field(default_factory=list)
@@ -5070,6 +5111,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/control/mirrors/preview",
             "/v1/control/mirrors/files",
             "/v1/control/proposals",
+            "/v1/control/retention",
         ):
             return "GET"
         if route_path in (
@@ -5094,6 +5136,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/control/mirrors/encrypt",
             "/v1/control/gliner/run",
             "/v1/control/desktop/request-permission",
+            "/v1/control/retention/apply-cli",
             "/v1/diagnostics/selftest",
             "/v1/diagnostics/doctor",
             "/v1/diagnostics/bug-report",
@@ -6473,6 +6516,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "mirror_status": mirror_status,
             "capabilities": self._build_capabilities_payload(),
         }
+        if not slim:
+            payload["cloud_retention"] = self._build_cloud_retention_payload(
+                settings,
+                trusted=self._is_trusted_control_request(),
+            )
         if include_analytics:
             payload["analytics"] = eff_analytics
         if include_shield_events:
@@ -8950,8 +8998,181 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             return self._state.doctor_runner
         if name == "bug_report" and self._state.bug_report_builder is not None:
             return self._state.bug_report_builder
+        if name == "cloud_retention_detector" and self._state.cloud_retention_detector is not None:
+            return self._state.cloud_retention_detector
+        if name == "cloud_retention_applier" and self._state.cloud_retention_applier is not None:
+            return self._state.cloud_retention_applier
         with _DEFAULT_DIAGNOSTICS_LOCK:
             return _DEFAULT_DIAGNOSTICS_RUNNERS.get(name)
+
+    @staticmethod
+    def _empty_cloud_retention_payload() -> dict[str, Any]:
+        return {
+            "schema_version": "cloud_retention.v1",
+            "connected_provider_ids": [],
+            "providers": [],
+            "summary": {
+                "connected_total": 0,
+                "connected_done": 0,
+                "cli_needs_fix_count": 0,
+            },
+        }
+
+    def _build_cloud_retention_payload(
+        self,
+        settings: ControlCenterSettings,
+        *,
+        trusted: bool,
+    ) -> dict[str, Any]:
+        if not trusted:
+            return self._empty_cloud_retention_payload()
+        detector = self._resolve_diagnostics_runner("cloud_retention_detector")
+        if detector is None:
+            return self._empty_cloud_retention_payload()
+        try:
+            raw = detector(
+                checked_providers=settings.cloud_retention_checked_providers,
+                zdr_enabled=settings.openweight_zdr_enabled,
+            )
+            if isinstance(raw, Mapping):
+                return dict(raw)
+        except Exception:
+            pass
+        return self._empty_cloud_retention_payload()
+
+    def _handle_get_control_retention(self) -> None:
+        self._enforce_control_write_guard()
+        detector = self._resolve_diagnostics_runner("cloud_retention_detector")
+        if detector is None:
+            self._send_json(503, {"ok": False, "error": "cloud_retention_unavailable"})
+            return
+        settings = self._state.control_store.get()
+        try:
+            status = detector(
+                checked_providers=settings.cloud_retention_checked_providers,
+                zdr_enabled=settings.openweight_zdr_enabled,
+            )
+        except Exception as exc:
+            raise _HttpRequestError(
+                500,
+                "server_error",
+                "cloud_retention_failed",
+                self._scrub_warning(f"Cloud retention check failed ({type(exc).__name__})."),
+            ) from exc
+        if not isinstance(status, Mapping):
+            raise _HttpRequestError(
+                500,
+                "server_error",
+                "cloud_retention_failed",
+                "Invalid cloud retention status payload.",
+            )
+        self._send_json(200, {"ok": True, **dict(status)})
+
+    def _handle_post_control_retention_apply_cli(self, payload: Mapping[str, Any]) -> None:
+        allowed_keys = {"provider_id"}
+        unknown_keys = [k for k in payload.keys() if k not in allowed_keys]
+        if unknown_keys:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_retention_request",
+                "Unexpected field in cloud retention CLI lockdown request.",
+            )
+        raw_pid = payload.get("provider_id")
+        if not isinstance(raw_pid, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_pid):
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_provider_id",
+                "Field 'provider_id' must be 'claude', 'google', or 'all_connected'.",
+            )
+        pid = raw_pid.strip().lower()
+        if pid not in ("claude", "google", "all_connected"):
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_provider_id",
+                "Field 'provider_id' must be 'claude', 'google', or 'all_connected'.",
+            )
+
+        detector = self._resolve_diagnostics_runner("cloud_retention_detector")
+        applier = self._resolve_diagnostics_runner("cloud_retention_applier")
+        if detector is None or applier is None:
+            self._send_json(503, {"ok": False, "error": "cloud_retention_unavailable"})
+            return
+
+        settings = self._state.control_store.get()
+        targets: list[str]
+        if pid == "all_connected":
+            try:
+                cur_status = detector(
+                    checked_providers=settings.cloud_retention_checked_providers,
+                    zdr_enabled=settings.openweight_zdr_enabled,
+                )
+            except Exception as exc:
+                raise _HttpRequestError(
+                    500,
+                    "server_error",
+                    "cloud_retention_failed",
+                    self._scrub_warning(f"Cloud retention check failed ({type(exc).__name__})."),
+                ) from exc
+            targets = [
+                str(p["id"])
+                for p in (cur_status.get("providers") or ())
+                if isinstance(p, Mapping)
+                and p.get("connected") is True
+                and isinstance(p.get("cli_check"), Mapping)
+                and p["cli_check"].get("can_auto_fix") is True
+                and p["cli_check"].get("status") == "needs_fix"
+                and str(p.get("id") or "") in ("claude", "google")
+            ]
+        else:
+            targets = [pid]
+
+        applied: list[dict[str, Any]] = []
+        for target_pid in targets:
+            try:
+                res = applier(target_pid)
+            except Exception as exc:
+                err_code = str(getattr(exc, "code", "") or "").strip()
+                scrubbed = self._scrub_warning(str(exc))
+                if err_code == "invalid_provider":
+                    raise _HttpRequestError(
+                        400,
+                        "invalid_request_error",
+                        "invalid_provider_id",
+                        scrubbed or "Invalid provider_id.",
+                    ) from exc
+                if err_code in ("symlink_refused", "corrupt_config") or isinstance(
+                    exc, TelemetrySecurityError
+                ):
+                    raise _HttpRequestError(
+                        409,
+                        "conflict",
+                        err_code or "config_conflict",
+                        scrubbed or "Refusing unsafe or corrupt local CLI configuration.",
+                    ) from exc
+                raise _HttpRequestError(
+                    500,
+                    "server_error",
+                    "cloud_retention_apply_failed",
+                    scrubbed or f"Unable to update local CLI config ({type(exc).__name__}).",
+                ) from exc
+            if isinstance(res, Mapping):
+                applied.append(dict(res))
+
+        updated_status = detector(
+            checked_providers=settings.cloud_retention_checked_providers,
+            zdr_enabled=settings.openweight_zdr_enabled,
+        )
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "applied": applied,
+                "updated_status": dict(updated_status) if isinstance(updated_status, Mapping) else {},
+            },
+        )
 
     def _enforce_diagnostics_rate_limit(self) -> None:
         now = time.monotonic()
@@ -9397,6 +9618,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._handle_get_proposals()
                     return
 
+                if route_path == "/v1/control/retention":
+                    self._handle_get_control_retention()
+                    return
+
                 if route_path in (
                     "/v1/chat/completions",
                     "/v1/messages",
@@ -9419,6 +9644,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/v1/control/mirrors/encrypt",
                     "/v1/control/gliner/run",
                     "/v1/control/desktop/request-permission",
+                    "/v1/control/retention/apply-cli",
                     "/v1/diagnostics/selftest",
                     "/v1/diagnostics/doctor",
                     "/v1/diagnostics/bug-report",
@@ -9710,6 +9936,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._handle_post_desktop_request_permission(payload)
                     return
 
+                if route_path == "/v1/control/retention/apply-cli":
+                    payload = self._read_guarded_control_json()
+                    body_consumed = True
+                    self._handle_post_control_retention_apply_cli(payload)
+                    return
+
                 if route_path == "/v1/diagnostics/selftest":
                     _ = self._read_guarded_control_json(
                         allow_empty=True,
@@ -9766,6 +9998,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/v1/control/mirrors/preview",
                     "/v1/control/mirrors/files",
                     "/v1/control/proposals",
+                    "/v1/control/retention",
                 ):
                     raise _HttpRequestError(
                         405,
@@ -12107,6 +12340,8 @@ class PrivacyProxyServer:
         selftest_runner: Callable[[], Any] | None = None,
         doctor_runner: Callable[..., Any] | None = None,
         bug_report_builder: Callable[..., Mapping[str, Any]] | None = None,
+        cloud_retention_detector: Callable[..., Mapping[str, Any]] | None = None,
+        cloud_retention_applier: Callable[..., Mapping[str, Any]] | None = None,
     ) -> None:
         cfg = config if config is not None else ProxyConfig()
         if not isinstance(cfg, ProxyConfig):
@@ -12284,6 +12519,8 @@ class PrivacyProxyServer:
             selftest_runner=selftest_runner,
             doctor_runner=doctor_runner,
             bug_report_builder=bug_report_builder,
+            cloud_retention_detector=cloud_retention_detector,
+            cloud_retention_applier=cloud_retention_applier,
         )
         self._httpd: _PrivacyThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -12426,6 +12663,7 @@ __all__ = [
     "UpstreamUnavailableError",
     "default_tee_api_key_path",
     "dispatch_local_tee_proxy_chat",
+    "enforce_minimal_retention_payload",
     "load_bearer_token",
     "load_tee_provider_api_key",
     "normalize_control_cors_origins",

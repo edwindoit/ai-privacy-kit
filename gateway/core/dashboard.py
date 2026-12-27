@@ -1441,6 +1441,7 @@ def _sanitize_exported_value(value: Any, *, key_name: str = "") -> Any:
                 "desktop_blocked_apps",
                 "browser_allowed_domains",
                 "desktop_allowed_apps",
+                "cloud_retention_checked_providers",
             ):
                 out[k] = []
                 continue

@@ -1845,5 +1845,303 @@ class TestSafeBugReportAndSanitizedApi(unittest.TestCase):
             self.assertNotIn(secret_val, payload["github_issue_url"])
 
 
+class CloudDataRetentionTests(unittest.TestCase):
+    """Tests for Minimal Cloud Data Retention catalog, auto-detection, and 0600 CLI auto-lockdown."""
+
+    def test_catalog_and_auto_detection_connected_vs_disconnected_zero_leakage(self) -> None:
+        from gateway.core.diagnostics import (
+            CLOUD_RETENTION_PROVIDERS,
+            CLOUD_RETENTION_SCHEMA_VERSION,
+            detect_cloud_retention_status,
+        )
+
+        # Catalog invariants: 6 providers, strictly https:// links, 1-2-3 steps
+        ids = [p["id"] for p in CLOUD_RETENTION_PROVIDERS]
+        self.assertEqual(ids, ["claude", "openai", "google", "openrouter", "cursor", "grok"])
+        for p in CLOUD_RETENTION_PROVIDERS:
+            self.assertEqual(len(p["steps"]), 3)
+            self.assertGreaterEqual(len(p["links"]), 1)
+            for lnk in p["links"]:
+                self.assertTrue(lnk["url"].startswith("https://"), lnk)
+
+        with tempfile.TemporaryDirectory(prefix="apk-retention-detect-") as td:
+            fake_home = Path(td) / "home"
+            fake_home.mkdir(mode=0o700)
+            fake_apps = Path(td) / "Applications"
+            fake_apps.mkdir(mode=0o700)
+
+            # 1. Clean empty home + empty env -> zero connected providers (zero host leakage!)
+            empty_status = detect_cloud_retention_status(
+                home_dir=fake_home,
+                env={},
+                checked_providers=(),
+                zdr_enabled=False,
+            )
+            self.assertEqual(empty_status["schema_version"], CLOUD_RETENTION_SCHEMA_VERSION)
+            self.assertEqual(empty_status["connected_provider_ids"], [])
+            self.assertEqual(
+                empty_status["summary"],
+                {"connected_total": 0, "connected_done": 0, "cli_needs_fix_count": 0},
+            )
+            for p in empty_status["providers"]:
+                self.assertFalse(p["connected"])
+                self.assertEqual(p["detected_via"], [])
+
+            # 2. Populate Claude dir, Codex dir, Gemini env+bin, OpenRouter ZDR, Cursor.app, Grok env
+            (fake_home / ".claude").mkdir(mode=0o700)
+            (fake_home / ".codex").mkdir(mode=0o700)
+            (fake_apps / "Cursor.app").mkdir(mode=0o700)
+            secret_sentinel_1 = "sk" + "-ant-secret-sentinel-987654321"
+            secret_sentinel_2 = "AIzaSy-Fake-Secret-Sentinel-12345"
+            secret_sentinel_3 = "xai-secret-sentinel-55555"
+
+            status = detect_cloud_retention_status(
+                home_dir=fake_home,
+                env={
+                    "ANTHROPIC_API_KEY": secret_sentinel_1,
+                    "GEMINI_API_KEY": secret_sentinel_2,
+                    "XAI_API_KEY": secret_sentinel_3,
+                },
+                checked_providers=("claude", "openrouter"),
+                zdr_enabled=True,
+                which_fn=lambda name: "/opt/bin/gemini" if name == "gemini" else None,
+                applications_dir=fake_apps,
+            )
+            self.assertEqual(
+                status["connected_provider_ids"],
+                ["claude", "openai", "google", "openrouter", "cursor", "grok"],
+            )
+            by_id = {p["id"]: p for p in status["providers"]}
+            self.assertEqual(by_id["claude"]["detected_via"], ["local_cli_dir", "env_var"])
+            self.assertTrue(by_id["claude"]["checked"])
+            self.assertEqual(by_id["claude"]["cli_check"]["status"], "needs_fix")
+            self.assertTrue(by_id["claude"]["cli_check"]["can_auto_fix"])
+            self.assertEqual(by_id["claude"]["cli_check"]["config_display"], "~/.claude/settings.json")
+
+            self.assertEqual(by_id["openai"]["detected_via"], ["local_cli_dir"])
+            self.assertEqual(by_id["openai"]["cli_check"]["status"], "verified")
+            self.assertFalse(by_id["openai"]["cli_check"]["can_auto_fix"])
+            self.assertTrue(any('"store": false' in n for n in by_id["openai"]["proxy_auto_enforced"]))
+
+            self.assertEqual(by_id["google"]["detected_via"], ["env_var", "cli_binary"])
+            self.assertEqual(by_id["google"]["cli_check"]["status"], "needs_fix")
+            self.assertTrue(by_id["google"]["cli_check"]["can_auto_fix"])
+
+            self.assertEqual(by_id["openrouter"]["detected_via"], ["zdr_enabled"])
+            self.assertTrue(by_id["openrouter"]["auto_enforced"])
+            self.assertTrue(by_id["openrouter"]["checked"])
+
+            self.assertEqual(by_id["cursor"]["detected_via"], ["local_app"])
+            self.assertEqual(by_id["grok"]["detected_via"], ["env_var"])
+
+            self.assertEqual(
+                status["summary"],
+                {"connected_total": 6, "connected_done": 2, "cli_needs_fix_count": 2},
+            )
+
+            # Strict metadata-only check: zero raw paths or env secret values anywhere in JSON
+            blob = json.dumps(status)
+            for forbidden in (
+                str(fake_home),
+                str(fake_apps),
+                td,
+                secret_sentinel_1,
+                secret_sentinel_2,
+                secret_sentinel_3,
+                "/opt/bin/gemini",
+            ):
+                self.assertNotIn(forbidden, blob)
+
+    def test_claude_and_gemini_atomic_lockdown_preserves_keys_and_enforces_0600_0700(self) -> None:
+        import stat
+        from gateway.core.diagnostics import (
+            CLAUDE_TELEMETRY_LOCKDOWN_ENV,
+            apply_local_cli_telemetry_lockdown,
+            detect_cloud_retention_status,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="apk-retention-apply-") as td:
+            fake_home = Path(td) / "home"
+            fake_home.mkdir(mode=0o700)
+
+            # Seed existing ~/.claude/settings.json with unrelated keys + existing env key
+            claude_dir = fake_home / ".claude"
+            claude_dir.mkdir(mode=0o755)
+            claude_file = claude_dir / "settings.json"
+            claude_file.write_text(
+                json.dumps(
+                    {
+                        "theme": "dark",
+                        "env": {"CUSTOM_FLAG": "keep_me", "DISABLE_TELEMETRY": "0"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Seed existing ~/.gemini/settings.json with unrelated keys + telemetry.enabled=True
+            gemini_dir = fake_home / ".gemini"
+            gemini_dir.mkdir(mode=0o755)
+            gemini_file = gemini_dir / "settings.json"
+            gemini_file.write_text(
+                json.dumps(
+                    {
+                        "model": "gemini-2.5-pro",
+                        "telemetry": {"enabled": True, "target": "local"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            before = detect_cloud_retention_status(home_dir=fake_home, env={})
+            by_id_before = {p["id"]: p for p in before["providers"]}
+            self.assertEqual(by_id_before["claude"]["cli_check"]["status"], "needs_fix")
+            self.assertEqual(by_id_before["google"]["cli_check"]["status"], "needs_fix")
+
+            res_claude = apply_local_cli_telemetry_lockdown("claude", home_dir=fake_home)
+            self.assertTrue(res_claude["ok"])
+            self.assertEqual(res_claude["status"], "verified")
+            self.assertTrue(res_claude["changed"])
+            self.assertEqual(res_claude["config_display"], "~/.claude/settings.json")
+            self.assertNotIn(str(fake_home), json.dumps(res_claude))
+
+            saved_claude = json.loads(claude_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved_claude["theme"], "dark")
+            self.assertEqual(saved_claude["env"]["CUSTOM_FLAG"], "keep_me")
+            for k, v in CLAUDE_TELEMETRY_LOCKDOWN_ENV.items():
+                self.assertEqual(saved_claude["env"][k], v)
+            self.assertEqual(stat.S_IMODE(os.lstat(claude_file).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(claude_dir).st_mode), 0o700)
+
+            res_google = apply_local_cli_telemetry_lockdown("google", home_dir=fake_home)
+            self.assertTrue(res_google["ok"])
+            self.assertEqual(res_google["status"], "verified")
+            self.assertTrue(res_google["changed"])
+            self.assertEqual(res_google["config_display"], "~/.gemini/settings.json")
+            self.assertNotIn(str(fake_home), json.dumps(res_google))
+
+            saved_gemini = json.loads(gemini_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved_gemini["model"], "gemini-2.5-pro")
+            self.assertIs(saved_gemini["telemetry"]["enabled"], False)
+            self.assertEqual(saved_gemini["telemetry"]["target"], "local")
+            self.assertEqual(stat.S_IMODE(os.lstat(gemini_file).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(gemini_dir).st_mode), 0o700)
+
+            after = detect_cloud_retention_status(home_dir=fake_home, env={})
+            by_id_after = {p["id"]: p for p in after["providers"]}
+            self.assertEqual(by_id_after["claude"]["cli_check"]["status"], "verified")
+            self.assertFalse(by_id_after["claude"]["cli_check"]["can_auto_fix"])
+            self.assertEqual(by_id_after["google"]["cli_check"]["status"], "verified")
+            self.assertFalse(by_id_after["google"]["cli_check"]["can_auto_fix"])
+            self.assertEqual(after["summary"]["cli_needs_fix_count"], 0)
+
+    def test_lockdown_fails_closed_on_symlinks_corrupt_json_and_invalid_provider(self) -> None:
+        from gateway.core.diagnostics import (
+            CloudRetentionError,
+            apply_local_cli_telemetry_lockdown,
+            detect_cloud_retention_status,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="apk-retention-failclosed-") as td:
+            root = Path(td)
+            outside = root / "outside.json"
+            outside.write_text('{"untouched": true}\n', encoding="utf-8")
+
+            # 1. Symlinked settings.json file
+            home_sym_file = root / "home_sym_file"
+            (home_sym_file / ".claude").mkdir(parents=True, mode=0o700)
+            (home_sym_file / ".claude" / "settings.json").symlink_to(outside)
+
+            st_sym = detect_cloud_retention_status(home_dir=home_sym_file, env={})
+            claude_sym = next(p for p in st_sym["providers"] if p["id"] == "claude")
+            self.assertEqual(claude_sym["cli_check"]["status"], "invalid_config")
+            self.assertFalse(claude_sym["cli_check"]["can_auto_fix"])
+            with self.assertRaises(CloudRetentionError) as ctx_sym:
+                apply_local_cli_telemetry_lockdown("claude", home_dir=home_sym_file)
+            self.assertEqual(ctx_sym.exception.code, "symlink_refused")
+            self.assertNotIn(str(root), str(ctx_sym.exception))
+            self.assertEqual(outside.read_text(encoding="utf-8"), '{"untouched": true}\n')
+
+            # 2. Symlinked parent directory (~/.gemini -> outside_dir)
+            outside_dir = root / "outside_dir"
+            outside_dir.mkdir(mode=0o700)
+            home_sym_dir = root / "home_sym_dir"
+            home_sym_dir.mkdir(mode=0o700)
+            (home_sym_dir / ".gemini").symlink_to(outside_dir)
+
+            with self.assertRaises(CloudRetentionError) as ctx_dir:
+                apply_local_cli_telemetry_lockdown("google", home_dir=home_sym_dir)
+            self.assertEqual(ctx_dir.exception.code, "symlink_refused")
+            self.assertNotIn(str(root), str(ctx_dir.exception))
+            self.assertFalse((outside_dir / "settings.json").exists())
+
+            # 3. Corrupt JSON is NEVER overwritten
+            home_corrupt = root / "home_corrupt"
+            (home_corrupt / ".claude").mkdir(parents=True, mode=0o700)
+            corrupt_body = "{not valid json"
+            corrupt_path = home_corrupt / ".claude" / "settings.json"
+            corrupt_path.write_text(corrupt_body, encoding="utf-8")
+
+            st_corrupt = detect_cloud_retention_status(home_dir=home_corrupt, env={})
+            claude_corrupt = next(p for p in st_corrupt["providers"] if p["id"] == "claude")
+            self.assertEqual(claude_corrupt["cli_check"]["status"], "invalid_config")
+            self.assertFalse(claude_corrupt["cli_check"]["can_auto_fix"])
+            with self.assertRaises(CloudRetentionError) as ctx_corrupt:
+                apply_local_cli_telemetry_lockdown("claude", home_dir=home_corrupt)
+            self.assertEqual(ctx_corrupt.exception.code, "corrupt_config")
+            self.assertEqual(corrupt_path.read_text(encoding="utf-8"), corrupt_body)
+
+            # 4. Non-object 'telemetry' field is rejected without overwriting
+            home_bad_field = root / "home_bad_field"
+            (home_bad_field / ".gemini").mkdir(parents=True, mode=0o700)
+            bad_tel_path = home_bad_field / ".gemini" / "settings.json"
+            bad_tel_path.write_text('{"telemetry": "disabled"}\n', encoding="utf-8")
+            with self.assertRaises(CloudRetentionError) as ctx_bf:
+                apply_local_cli_telemetry_lockdown("google", home_dir=home_bad_field)
+            self.assertEqual(ctx_bf.exception.code, "corrupt_config")
+            self.assertEqual(bad_tel_path.read_text(encoding="utf-8"), '{"telemetry": "disabled"}\n')
+
+            # 5. Unsupported provider_id fails closed
+            for bad_pid in ("openai", "openrouter", "unknown", "", 123):
+                with self.assertRaises(CloudRetentionError) as ctx_bad:
+                    apply_local_cli_telemetry_lockdown(bad_pid, home_dir=home_corrupt)  # type: ignore[arg-type]
+                self.assertEqual(ctx_bad.exception.code, "invalid_provider")
+
+    def test_codex_toml_readonly_verification_verified_vs_needs_review_and_corrupt(self) -> None:
+        from gateway.core.diagnostics import detect_cloud_retention_status
+
+        with tempfile.TemporaryDirectory(prefix="apk-retention-codex-") as td:
+            fake_home = Path(td) / "home"
+            codex_dir = fake_home / ".codex"
+            codex_dir.mkdir(parents=True, mode=0o700)
+            cfg_path = codex_dir / "config.toml"
+
+            # Absent config.toml -> verified (default off)
+            st0 = detect_cloud_retention_status(home_dir=fake_home, env={})
+            oai0 = next(p for p in st0["providers"] if p["id"] == "openai")
+            self.assertEqual(oai0["cli_check"]["status"], "verified")
+            self.assertFalse(oai0["cli_check"]["can_auto_fix"])
+
+            # [otel] log_user_prompt = true -> needs_review (read-only, file untouched)
+            toml_on = "# Keep user comments intact\n[otel]\nlog_user_prompt = true\n"
+            cfg_path.write_text(toml_on, encoding="utf-8")
+            st1 = detect_cloud_retention_status(home_dir=fake_home, env={})
+            oai1 = next(p for p in st1["providers"] if p["id"] == "openai")
+            self.assertEqual(oai1["cli_check"]["status"], "needs_review")
+            self.assertFalse(oai1["cli_check"]["can_auto_fix"])
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), toml_on)
+
+            # [otel] log_user_prompt = false -> verified
+            cfg_path.write_text("[otel]\nlog_user_prompt = false\n", encoding="utf-8")
+            st2 = detect_cloud_retention_status(home_dir=fake_home, env={})
+            oai2 = next(p for p in st2["providers"] if p["id"] == "openai")
+            self.assertEqual(oai2["cli_check"]["status"], "verified")
+
+            # Invalid TOML -> invalid_config
+            cfg_path.write_text("[otel\nbroken = ", encoding="utf-8")
+            st3 = detect_cloud_retention_status(home_dir=fake_home, env={})
+            oai3 = next(p for p in st3["providers"] if p["id"] == "openai")
+            self.assertEqual(oai3["cli_check"]["status"], "invalid_config")
+
+
 if __name__ == "__main__":
     unittest.main()

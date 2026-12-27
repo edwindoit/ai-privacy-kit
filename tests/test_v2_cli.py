@@ -3388,8 +3388,17 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
         )
 
         parser = v2_cli.build_v2_parser()
+        no_cloud_retention = {
+            "schema_version": "cloud_retention.v1",
+            "connected_provider_ids": [],
+            "providers": [],
+            "summary": {"connected_total": 0, "connected_done": 0, "cli_needs_fix_count": 0},
+        }
 
-        with tempfile.TemporaryDirectory(prefix="apk-setup-interactive-") as td:
+        with (
+            mock.patch.object(v2_cli, "detect_cloud_retention_status", return_value=no_cloud_retention),
+            tempfile.TemporaryDirectory(prefix="apk-setup-interactive-") as td,
+        ):
             root = Path(td)
             settings_path = root / "state" / "control-center.json"
             mirrors_root = root / "mirrors"
@@ -4269,6 +4278,151 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                 )
                 self.assertNotEqual(proc.returncode, 0, f"Expected rejection for {bad_url!r}; stdout={proc.stdout}")
                 self.assertFalse(log_file.exists(), f"Installer was invoked for invalid URL {bad_url!r}")
+
+    def test_interactive_setup_cloud_retention_step_and_retention_cli(self) -> None:
+        from gateway.core.diagnostics import (
+            DiagnosticCheck,
+            DoctorReport,
+            SelftestReport,
+            apply_local_cli_telemetry_lockdown,
+            detect_cloud_retention_status,
+        )
+
+        pass_doc = DoctorReport(
+            ok=True,
+            checks=(DiagnosticCheck(id="python-runtime", status="pass", category="host", summary="Python OK"),),
+            failed_count=0,
+            warn_count=0,
+            skipped_count=0,
+            duration_ms=4.0,
+        )
+        pass_st = SelftestReport(
+            ok=True,
+            checks=(DiagnosticCheck(id="outbound_raw_and_encoded_leaks", status="pass", category="selftest", summary="OK"),),
+            failed_count=0,
+            duration_ms=3.0,
+        )
+        parser = v2_cli.build_v2_parser()
+
+        with tempfile.TemporaryDirectory(prefix="apk-setup-retention-") as td:
+            root = Path(td)
+            fake_home = root / "home"
+            (fake_home / ".claude").mkdir(parents=True, mode=0o700)
+            (fake_home / ".codex").mkdir(parents=True, mode=0o700)
+            (fake_home / ".codex" / "config.toml").write_text(
+                "[otel]\nlog_user_prompt = true\n", encoding="utf-8"
+            )
+            settings_path = root / "state" / "control-center.json"
+            mirrors_root = root / "mirrors"
+
+            # 1. Connected providers: auto-apply Claude telemetry (Enter=Y), mark Claude done (y),
+            #    decline OpenAI on Enter (fail-closed default_yes=False)
+            answers = iter(["", "y", ""])
+            prompts: list[str] = []
+
+            def _fake_input(prompt: str) -> str:
+                prompts.append(prompt)
+                return next(answers)
+
+            args = parser.parse_args([
+                "setup",
+                "--no-models",
+                "--no-service",
+                "--no-open",
+                "--port", "8795",
+                "--settings-path", str(settings_path),
+                "--mirrors-root", str(mirrors_root),
+            ])
+            buf = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                redirect_stdout(buf),
+            ):
+                rc = v2_cli._run_setup(
+                    args,
+                    input_fn=_fake_input,
+                    cloud_retention_detector_fn=lambda **kw: detect_cloud_retention_status(
+                        home_dir=fake_home, env={}, **kw
+                    ),
+                    cloud_retention_applier_fn=lambda pid: apply_local_cli_telemetry_lockdown(
+                        pid, home_dir=fake_home
+                    ),
+                )
+            out = buf.getvalue()
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Step 4 — Minimal Cloud Data Retention", out)
+            self.assertIn("✓ Verified (~/.claude/settings.json)", out)
+            self.assertIn("https://claude.ai/settings/data-privacy-controls", out)
+            self.assertIn("https://chatgpt.com/#settings/DataControls", out)
+            self.assertIn("log_user_prompt = true", out)
+            self.assertEqual(len(prompts), 3)
+
+            # Claude telemetry file written at 0600; only Claude marked done in ControlCenterStore
+            saved_claude = json.loads((fake_home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_claude["env"]["DISABLE_TELEMETRY"], "1")
+            self.assertEqual(stat.S_IMODE(os.lstat(fake_home / ".claude" / "settings.json").st_mode), 0o600)
+            persisted = v2_cli.ControlCenterStore(path=settings_path).get()
+            self.assertEqual(persisted.cloud_retention_checked_providers, ("claude",))
+
+            # 2. Zero cloud providers -> 1-line note, zero prompts
+            empty_home = root / "empty_home"
+            empty_home.mkdir(mode=0o700)
+            buf_empty = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                redirect_stdout(buf_empty),
+            ):
+                rc_empty = v2_cli._run_setup(
+                    args,
+                    input_fn=lambda _p: (_ for _ in ()).throw(AssertionError("must not prompt with 0 providers")),
+                    cloud_retention_detector_fn=lambda **kw: detect_cloud_retention_status(
+                        home_dir=empty_home, env={}, **kw
+                    ),
+                )
+            self.assertEqual(rc_empty, 0)
+            self.assertIn("No cloud providers detected — nothing to configure.", buf_empty.getvalue())
+
+            # 3. Standalone `privacy-kit retention --check --json` and `--apply-cli --json`
+            (fake_home / ".gemini").mkdir(mode=0o700)
+            ret_args_check = parser.parse_args([
+                "retention",
+                "--check",
+                "--settings-path", str(settings_path),
+                "--json",
+            ])
+            buf_ret_chk = io.StringIO()
+            with redirect_stdout(buf_ret_chk):
+                rc_chk = v2_cli._run_retention(ret_args_check, home_dir=fake_home, env={})
+            self.assertEqual(rc_chk, 0)
+            chk_data = json.loads(buf_ret_chk.getvalue())
+            self.assertTrue(chk_data["ok"])
+            self.assertEqual(chk_data["connected_provider_ids"], ["claude", "openai", "google"])
+            self.assertEqual(chk_data["summary"]["cli_needs_fix_count"], 1)  # only google left
+
+            ret_args_apply = parser.parse_args([
+                "retention",
+                "--apply-cli",
+                "--settings-path", str(settings_path),
+                "--json",
+            ])
+            buf_ret_ap = io.StringIO()
+            with redirect_stdout(buf_ret_ap):
+                rc_ap = v2_cli._run_retention(ret_args_apply, home_dir=fake_home, env={})
+            self.assertEqual(rc_ap, 0)
+            ap_data = json.loads(buf_ret_ap.getvalue())
+            self.assertEqual([a["provider_id"] for a in ap_data["applied"]], ["google"])
+            self.assertEqual(ap_data["summary"]["cli_needs_fix_count"], 0)
+
+            # 4. `privacy-kit config schema` includes cloud_retention_checked_providers
+            schema = v2_cli.build_control_settings_schema(persisted)
+            self.assertIn("cloud_retention_checked_providers", schema)
+            self.assertEqual(schema["cloud_retention_checked_providers"]["type"], "array")
 
 
 if __name__ == "__main__":
