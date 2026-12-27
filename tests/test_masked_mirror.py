@@ -6086,8 +6086,128 @@ class CompactMirrorMapTests(unittest.TestCase):
                 ),
             ):
                 enc_map = build_compact_mirror_map([enc_cfg], keystore=ks)
-            self.assertIn("Workspace 'enc-proj' (code, 1 files):", enc_map)
+            self.assertIn("Workspace 'enc-proj' (code, 1 file):", enc_map)
             self.assertIn("readme.md", enc_map)
+
+    def test_compact_mirror_map_closes_all_four_outbound_leak_bypasses(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mirror_map_bypasses_") as tmp:
+            root = Path(tmp)
+
+            # Bypass 1: non-root excluded STRICT path (`health/blood_panel.md`) smuggled via another entry
+            # or same non-trivial basename in another folder MUST fail closed.
+            v_src = root / "v_src"
+            v_mir = root / "v_mir"
+            v_st = root / "v_state"
+            (v_src / "health").mkdir(parents=True)
+            (v_src / "notes").mkdir(parents=True)
+            (v_src / "README.md").write_text("# Root\n", encoding="utf-8")
+            (v_src / "health" / "README.md").write_text("Medical notes index.\n", encoding="utf-8")
+            (v_src / "health" / "blood_panel.md").write_text("Ferritin 45 medical report.\n", encoding="utf-8")
+            (v_src / "notes" / "roadmap.md").write_text("Q4 plan.\n", encoding="utf-8")
+
+            v_cfg = ProjectMirrorConfig(
+                project_id="bypass1-vault",
+                source_root=v_src,
+                mirror_root=v_mir,
+                state_dir=v_st,
+                profile="vault",
+                exclude_strict=True,
+                seed_entities=False,
+            )
+            sync_project_mirror(v_cfg)
+
+            # Generic excluded stem (`health/README.md`) must NOT false-positive on root `README.md`.
+            clean_v = build_compact_mirror_map([v_cfg])
+            self.assertIn("README.md", clean_v)
+            self.assertNotIn("blood_panel", clean_v)
+
+            # Tamper: another entry re-exposes `health/blood_panel.md` -> MUST fail closed.
+            v_store = ProjectPseudonymStore.load(v_st, project_id="bypass1-vault")
+            v_store.file_manifest["notes/roadmap.md"]["mirror_relpath"] = "health/blood_panel.md"
+            v_store.save()
+            with self.assertRaises(MirrorSecurityError):
+                build_compact_mirror_map([v_cfg])
+
+            # Tamper: another entry exposes the non-trivial basename in a different directory -> MUST fail closed.
+            v_store.file_manifest["notes/roadmap.md"]["mirror_relpath"] = "archive/blood_panel.md"
+            v_store.save()
+            with self.assertRaises(MirrorSecurityError):
+                build_compact_mirror_map([v_cfg])
+
+            # Restore clean manifest.
+            v_store.file_manifest["notes/roadmap.md"]["mirror_relpath"] = "notes/roadmap.md"
+            v_store.save()
+
+            # Bypass 2: empty `file_manifest` fallback to `mirror_relpath_to_real_relpath`
+            # MUST still filter out hard-locked secret files and STRICT vault files.
+            v_store.file_manifest.clear()
+            fallback_pairs = {
+                "notes/roadmap.md": "notes/roadmap.md",
+                "health/blood_panel.md": "health/blood_panel.md",
+                "secrets/prod.pem": "secrets/prod.pem",
+                ".env": ".env",
+            }
+            v_store.mirror_relpath_to_real_relpath = dict(fallback_pairs)
+            v_store.real_relpath_to_mirror_relpath = {v: k for k, v in fallback_pairs.items()}
+            v_store.save()
+            fallback_map = build_compact_mirror_map([v_cfg])
+            self.assertIn("Workspace 'bypass1-vault' (vault, 1 file):", fallback_map)
+            self.assertIn("roadmap.md", fallback_map)
+            self.assertNotIn("blood_panel", fallback_map)
+            self.assertNotIn("prod.pem", fallback_map)
+            self.assertNotIn(".env", fallback_map)
+
+            # Bypass 3: unmasked `store.mask_to_real` org/entity name (e.g. `Northbridge Holdings`)
+            # and case-insensitive `real_stem_to_mirror_stem` leak MUST fail closed.
+            v_store.file_manifest = {
+                "notes/roadmap.md": {
+                    "mirror_relpath": "Northbridge Holdings/memo.md",
+                    "excluded_strict": False,
+                }
+            }
+            sess_org = v_store.build_airlock_session(v_cfg)
+            sess_org.mask(
+                "Met at Northbridge Holdings.",
+                known_entities=[("Northbridge Holdings", "ORG")],
+            )
+            v_store.sync_from_vault(sess_org.vault)
+            v_store.save()
+            with self.assertRaises(MirrorSecurityError):
+                build_compact_mirror_map([v_cfg])
+
+            # Case-insensitive real stem check (`clara mercer` vs `Clara Mercer`).
+            v_store.file_manifest["notes/roadmap.md"]["mirror_relpath"] = "people/clara mercer.md"
+            v_store.real_stem_to_mirror_stem["Clara Mercer"] = "<<PERSON_abc123_1>>"
+            v_store.mirror_stem_to_real_stem["<<PERSON_abc123_1>>"] = "Clara Mercer"
+            v_store.save()
+            with self.assertRaises(MirrorSecurityError):
+                build_compact_mirror_map([v_cfg])
+
+            # Bypass 4: `cfg.custom_strip_terms` (`ProjectTopSecret_notes.py`) on a `code` profile mirror
+            # MUST fail closed.
+            c_src = root / "c_src"
+            c_mir = root / "c_mir"
+            c_st = root / "c_state"
+            (c_src / "src").mkdir(parents=True)
+            (c_src / "src" / "ProjectTopSecret_notes.py").write_text("x = 1\n", encoding="utf-8")
+            c_cfg = ProjectMirrorConfig(
+                project_id="bypass4-code",
+                source_root=c_src,
+                mirror_root=c_mir,
+                state_dir=c_st,
+                profile="code",
+                custom_strip_terms=("ProjectTopSecret",),
+                seed_entities=False,
+            )
+            sync_project_mirror(c_cfg)
+            c_store = ProjectPseudonymStore.load(c_st, project_id="bypass4-code")
+            c_store.file_manifest["src/ProjectTopSecret_notes.py"] = {
+                "mirror_relpath": "src/ProjectTopSecret_notes.py",
+                "excluded_strict": False,
+            }
+            c_store.save()
+            with self.assertRaises(MirrorSecurityError):
+                build_compact_mirror_map([c_cfg])
 
 
 if __name__ == "__main__":

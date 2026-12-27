@@ -6122,6 +6122,106 @@ class StandardizedPolicyNoticeTests(unittest.TestCase):
             self.assertNotIn(synthetic_secret, val, f"Secret leaked into {field_name}")
             self.assertNotIn(fake_path, val, f"Raw path leaked into {field_name}")
             self.assertNotIn("ProjectTopSecret", val, f"Custom strip term leaked into {field_name}")
+        # S3: blocked_leak notice phrasing must be grammatical (not "return output from run a command...").
+        self.assertNotIn("return output from run a command", p["blocked_action"])
+        self.assertNotIn("return output from run a command", p["user_approval_prompt"])
+        self.assertEqual(p["blocked_action"], "return output from 'sandbox_exec'")
+
+    def test_policy_notices_never_fall_back_to_raw_input_when_scrubber_returns_empty(self) -> None:
+        from gateway.core.privacy_mcp import _CallShieldCollector
+
+        raw_canary = "RAW_CANARY_MUST_NOT_LEAK"
+        h = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(default_engine="local_only"),
+        )
+        with mock.patch.object(h, "_scrub_and_mask_text", return_value=""):
+            # 1. `_safe_policy_error` path
+            res_err = h._safe_policy_error(
+                "sandbox_exec",
+                "sandbox",
+                "disabled_by_policy",
+                raw_canary,
+                raw_canary,
+                settings=h.current_settings(),
+                collector=_CallShieldCollector(),
+                extra={
+                    "blocked_action": raw_canary,
+                    "user_approval_prompt": raw_canary,
+                    "detail": raw_canary,
+                },
+            )
+            p_err = self._assert_notice_contract(res_err, expected_code="disabled_by_policy")
+            self.assertNotIn(raw_canary, res_err.text)
+            self.assertEqual(p_err["detail"], "[redacted]")
+            self.assertEqual(p_err["blocked_action"], "run a command in the sandbox")
+
+            # 2. `_tool_spawn_subagent._fail_subagent` path
+            res_sub = h.call_tool("spawn_subagent", {"role": "reviewer", "task": "Inspect diff"})
+            p_sub = self._assert_notice_contract(res_sub, expected_code="disabled_by_policy")
+            self.assertEqual(p_sub["blocked_action"], "spawn a subagent")
+            self.assertIn("Privacy Control Center subagent settings", p_sub["user_approval_prompt"])
+
+        # Also verify `_fail_subagent` scrubs extra/message/remediation when custom strip reduces them.
+        h_sub = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                default_engine="local_only",
+                custom_strip_terms=(raw_canary,),
+            ),
+        )
+        with mock.patch.object(h_sub, "_scrub_and_mask_text", return_value=""):
+            res_sub2 = h_sub.call_tool("spawn_subagent", {"role": raw_canary, "task": raw_canary})
+            self.assertNotIn(raw_canary, res_sub2.text)
+
+    def test_read_image_blocks_secrets_custom_terms_paths_and_known_entities_in_question(self) -> None:
+        synthetic_key = "sk-" + "proj-" + "1234567890abcdefghij1234567890ab"
+        fake_path = "/" + "Users" + "/demo_user/private/payroll.csv"
+        image_calls = 0
+        attachment_calls = 0
+
+        def _counting_image_read(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            nonlocal image_calls
+            image_calls += 1
+            return {"ok": True, "status": "local_vision", "text": "Total: EUR 10"}
+
+        def _counting_attachment_fetch(_att_id: str) -> tuple[bytes, str]:
+            nonlocal attachment_calls
+            attachment_calls += 1
+            return (b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, "receipt.png")
+
+        h = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                image_policy_mode="ask",
+                custom_strip_terms=("SecretClientX",),
+            ),
+            image_read_fn=_counting_image_read,
+            comms_attachment_fetcher_fn=_counting_attachment_fetch,
+        )
+
+        # Register a known entity in the Airlock session vault to test known-entity leak blocking too.
+        sess = h._get_airlock_session(h.current_settings())
+        sess.mask("Met Clara Mercer today.", known_entities=[("Clara Mercer", "PERSON")])
+
+        for bad_q in (
+            f"Compare with {synthetic_key} and SecretClientX",
+            "Compare with SecretClientX",
+            f"Check {fake_path}",
+            "Does this mention Clara Mercer?",
+        ):
+            res_path = h.call_tool("read_image", {"path": "docs/receipt.png", "question": bad_q})
+            p_path = self._assert_notice_contract(res_path, expected_code="blocked_leak")
+            self.assertEqual(p_path.get("raw_pixels_sent"), 0)
+
+            res_att = h.call_tool("read_image", {"attachment_id": "att_123", "question": bad_q})
+            p_att = self._assert_notice_contract(res_att, expected_code="blocked_leak")
+            self.assertEqual(p_att.get("raw_pixels_sent"), 0)
+
+        self.assertEqual(image_calls, 0, "image_read_fn must NOT be called when question fails leak guard")
+        self.assertEqual(attachment_calls, 0, "comms_attachment_fetcher_fn must NOT be called when question fails leak guard")
+
+        # Benign question succeeds normally.
+        res_ok = h.call_tool("read_image", {"path": "docs/receipt.png", "question": "What is the total amount?"})
+        self.assertFalse(res_ok.is_error)
+        self.assertEqual(image_calls, 1)
 
 
 if __name__ == "__main__":

@@ -8416,27 +8416,108 @@ def _truncate_mirror_map_utf8_safe(text: str, max_chars: int) -> str:
     return cut.rstrip() + suffix
 
 
+_COMPACT_MAP_GENERIC_EXCLUDED_STEMS: frozenset[str] = frozenset({
+    "readme",
+    "index",
+    "notes",
+    "note",
+    "main",
+    "init",
+    "__init__",
+    "todo",
+    "changelog",
+    "license",
+    "summary",
+    "overview",
+    "draft",
+    "untitled",
+    "test",
+    "config",
+    "settings",
+    "data",
+    "file",
+    "doc",
+    "docs",
+})
+
+
+def _normalize_excluded_relpath(raw: Any) -> str | None:
+    """Normalize a manifest or mapping relpath for fail-closed exclusion tracking."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.strip("/")
+    return cleaned or None
+
+
 def _verify_compact_mirror_map_leak_free(
     text: str,
     loaded_projects: Sequence[tuple[ProjectMirrorConfig, ProjectPseudonymStore]],
     excluded_real_paths: Sequence[str],
+    *,
+    candidate_paths: Sequence[str] = (),
 ) -> None:
-    """Fail closed if any local path, hard-floor secret, or unmasked real path/stem appears."""
-    if not text:
+    """Fail closed if any local path, hard-floor secret, custom term, or unmasked real entity/path appears."""
+    if not text and not candidate_paths:
         return
-    if _has_surviving_local_path(text):
+    if text and _has_surviving_local_path(text):
         raise MirrorSecurityError("Compact mirror map blocked: local filesystem path detected.")
-    _, residual_hard = hard_redact_mirror_text(text, preserve_code_syntax=False)
-    if residual_hard:
-        raise MirrorSecurityError(
-            f"Compact mirror map blocked: hard safety floor item survived ({sorted(residual_hard)})."
-        )
-    for exc_real in excluded_real_paths:
-        if len(exc_real) >= 4 and exc_real in text:
+    if text:
+        _, residual_hard = hard_redact_mirror_text(text, preserve_code_syntax=False)
+        if residual_hard:
+            raise MirrorSecurityError(
+                f"Compact mirror map blocked: hard safety floor item survived ({sorted(residual_hard)})."
+            )
+
+    text_low = text.lower()
+    candidate_low_set = {p.lower() for p in candidate_paths if p}
+    candidate_blob = "\n".join(p for p in candidate_paths if p)
+    candidate_blob_low = candidate_blob.lower()
+
+    for raw_exc in excluded_real_paths:
+        norm_exc = _normalize_excluded_relpath(raw_exc)
+        if not norm_exc or len(norm_exc) < 4:
+            continue
+        exc_low = norm_exc.lower()
+        if exc_low in candidate_low_set or exc_low in text_low:
             raise MirrorSecurityError(
                 "Compact mirror map blocked: excluded STRICT real path appeared in output."
             )
+        exc_path_obj = Path(norm_exc)
+        exc_base = exc_path_obj.name
+        exc_stem = exc_path_obj.stem
+        if len(exc_stem) >= 4 and exc_stem.lower() not in _COMPACT_MAP_GENERIC_EXCLUDED_STEMS:
+            needles: list[str] = []
+            if len(exc_base) >= 4:
+                needles.append(exc_base)
+            if exc_stem != exc_base:
+                needles.append(exc_stem)
+            for needle in needles:
+                needle_low = needle.lower()
+                in_text = needle_low in text_low
+                in_cands = bool(candidate_blob_low) and needle_low in candidate_blob_low
+                if not in_text and not in_cands:
+                    continue
+                left_b = r"(?<!\w)" if (needle[0].isalnum() or needle[0] == "_") else ""
+                right_b = r"(?!\w)" if (needle[-1].isalnum() or needle[-1] == "_") else ""
+                pat = f"{left_b}{re.escape(needle)}{right_b}"
+                if (in_text and re.search(pat, text, re.IGNORECASE)) or (
+                    in_cands and re.search(pat, candidate_blob, re.IGNORECASE)
+                ):
+                    raise MirrorSecurityError(
+                        "Compact mirror map blocked: excluded STRICT filename appeared in output."
+                    )
+
     for cfg, store in loaded_projects:
+        if cfg.custom_strip_terms and (
+            (text and _has_surviving_custom_term(text, cfg.custom_strip_terms))
+            or (candidate_blob and _has_surviving_custom_term(candidate_blob, cfg.custom_strip_terms))
+        ):
+            raise MirrorSecurityError(
+                "Compact mirror map blocked: configured Never-Send custom strip term appeared in output."
+            )
         session = store.build_airlock_session(cfg)
         try:
             session.verify_no_outbound_leaks(text, preserve_code_syntax=False)
@@ -8444,12 +8525,40 @@ def _verify_compact_mirror_map_leak_free(
             raise MirrorSecurityError(
                 f"Compact mirror map blocked by outbound leak guard: {exc}"
             ) from exc
+        for mask_tok, real_val in store.mask_to_real.items():
+            if not isinstance(real_val, str) or len(real_val) < 4:
+                continue
+            lbl = _token_label(mask_tok)
+            if lbl in {"DATE", "AMOUNT"}:
+                continue
+            real_low = real_val.lower()
+            in_text = real_low in text_low
+            in_cands = bool(candidate_blob_low) and real_low in candidate_blob_low
+            if not in_text and not in_cands:
+                continue
+            left_b = r"(?<!\w)" if (real_val[0].isalnum() or real_val[0] == "_") else ""
+            right_b = r"(?!\w)" if (real_val[-1].isalnum() or real_val[-1] == "_") else ""
+            pat = f"{left_b}{re.escape(real_val)}{right_b}"
+            if (in_text and re.search(pat, text, re.IGNORECASE)) or (
+                in_cands and re.search(pat, candidate_blob, re.IGNORECASE)
+            ):
+                raise MirrorSecurityError(
+                    f"Compact mirror map blocked: unmasked {lbl} entity appeared in output."
+                )
         for real_stem, mir_stem in store.real_stem_to_mirror_stem.items():
             if not real_stem or len(real_stem) < 4 or real_stem == mir_stem:
                 continue
+            real_low = real_stem.lower()
+            in_text = real_low in text_low
+            in_cands = bool(candidate_blob_low) and real_low in candidate_blob_low
+            if not in_text and not in_cands:
+                continue
             left_b = r"(?<!\w)" if (real_stem[0].isalnum() or real_stem[0] == "_") else ""
             right_b = r"(?!\w)" if (real_stem[-1].isalnum() or real_stem[-1] == "_") else ""
-            if re.search(f"{left_b}{re.escape(real_stem)}{right_b}", text):
+            pat = f"{left_b}{re.escape(real_stem)}{right_b}"
+            if (in_text and re.search(pat, text, re.IGNORECASE)) or (
+                in_cands and re.search(pat, candidate_blob, re.IGNORECASE)
+            ):
                 raise MirrorSecurityError(
                     "Compact mirror map blocked: unmasked real filename stem appeared in output."
                 )
@@ -8495,6 +8604,7 @@ def build_compact_mirror_map(
     sections: list[str] = []
     loaded_projects: list[tuple[ProjectMirrorConfig, ProjectPseudonymStore]] = []
     excluded_real_paths: list[str] = []
+    all_candidate_paths: list[str] = []
 
     for cfg in norm_configs:
         try:
@@ -8509,6 +8619,7 @@ def build_compact_mirror_map(
 
         loaded_projects.append((cfg, store))
         masked_paths: set[str] = set()
+        project_excluded_low: set[str] = set()
         if store.file_manifest:
             for real_key, meta in store.file_manifest.items():
                 if not isinstance(meta, Mapping):
@@ -8519,17 +8630,58 @@ def build_compact_mirror_map(
                     or str(meta.get("status") or "").strip().lower() == "blocked"
                 )
                 if is_excluded:
-                    if isinstance(real_key, str) and real_key.strip():
-                        excluded_real_paths.append(real_key.strip())
+                    norm_real = _normalize_excluded_relpath(real_key)
+                    if norm_real is not None:
+                        excluded_real_paths.append(norm_real)
+                        project_excluded_low.add(norm_real.lower())
+                    norm_exc_mir = _normalize_excluded_relpath(meta.get("mirror_relpath"))
+                    if norm_exc_mir is not None:
+                        project_excluded_low.add(norm_exc_mir.lower())
+                        if norm_exc_mir != norm_real:
+                            excluded_real_paths.append(norm_exc_mir)
                     continue
                 norm_mir = _normalize_masked_mirror_relpath(meta.get("mirror_relpath"))
                 if norm_mir is not None:
                     masked_paths.add(norm_mir)
         elif store.mirror_relpath_to_real_relpath:
-            for mir_key in store.mirror_relpath_to_real_relpath.keys():
+            for mir_key, real_val in store.mirror_relpath_to_real_relpath.items():
                 norm_mir = _normalize_masked_mirror_relpath(mir_key)
+                norm_real = _normalize_excluded_relpath(real_val)
+                is_fallback_excluded = False
+                if isinstance(real_val, str) and real_val.strip():
+                    if _is_hard_locked_secret_file(real_val):
+                        is_fallback_excluded = True
+                    elif cfg.profile == "vault" and cfg.exclude_strict:
+                        override = resolve_strict_override(
+                            real_val,
+                            strict_allowlist=cfg.strict_allowlist,
+                            strict_additions=cfg.strict_additions,
+                            case_insensitive=True,
+                        )
+                        if override == "sensitive" or (
+                            override != "normal"
+                            and classify_note_sensitivity(real_val, "") == SensitivityLevel.STRICT
+                        ):
+                            is_fallback_excluded = True
+                if not is_fallback_excluded and norm_mir is not None and _is_hard_locked_secret_file(norm_mir):
+                    is_fallback_excluded = True
+                if is_fallback_excluded:
+                    if norm_real is not None:
+                        excluded_real_paths.append(norm_real)
+                        project_excluded_low.add(norm_real.lower())
+                    if norm_mir is not None:
+                        project_excluded_low.add(norm_mir.lower())
+                        if norm_mir != norm_real:
+                            excluded_real_paths.append(norm_mir)
+                    continue
                 if norm_mir is not None:
                     masked_paths.add(norm_mir)
+
+        # Record pre-filter candidate paths for fail-closed leak verification, and strip
+        # any normalized excluded paths from `masked_paths` BEFORE rendering.
+        all_candidate_paths.extend(sorted(masked_paths))
+        if project_excluded_low:
+            masked_paths = {p for p in masked_paths if p.lower() not in project_excluded_low}
 
         visible = sorted(masked_paths)
         if not visible:
@@ -8544,8 +8696,9 @@ def build_compact_mirror_map(
                 by_dir.setdefault(top_dir, []).append(rest)
         dir_names = sorted(by_dir.keys())
 
+        total_file_word = "file" if len(visible) == 1 else "files"
         lines: list[str] = [
-            f"Workspace '{cfg.project_id}' ({cfg.profile}, {len(visible)} files):"
+            f"Workspace '{cfg.project_id}' ({cfg.profile}, {len(visible)} {total_file_word}):"
         ]
         remaining_budget = max_entries_per_project
 
@@ -8599,7 +8752,12 @@ def build_compact_mirror_map(
 
     raw_output = "\n\n".join(sections)
     bounded = _truncate_mirror_map_utf8_safe(raw_output, max_chars)
-    _verify_compact_mirror_map_leak_free(bounded, loaded_projects, excluded_real_paths)
+    _verify_compact_mirror_map_leak_free(
+        bounded,
+        loaded_projects,
+        excluded_real_paths,
+        candidate_paths=all_candidate_paths,
+    )
     return bounded
 
 
