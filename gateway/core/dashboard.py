@@ -1649,7 +1649,7 @@ _DASHBOARD_CSS = """
 }
 * { box-sizing: border-box; min-width: 0; }
 [hidden] { display: none !important; }
-html { scroll-padding-top: 62px; -webkit-text-size-adjust: 100%; }
+html { scroll-padding-top: 62px; scrollbar-gutter: stable; -webkit-text-size-adjust: 100%; }
 html.locked { overflow: hidden; }
 html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 15px; line-height: 1.45; -webkit-font-smoothing: antialiased; }
 h1, h2, h3, h4, p, dl, dd, ul { margin: 0; }
@@ -1667,7 +1667,7 @@ h1:focus, h2:focus, h3:focus { outline: none; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* ---- Header, buttons, tabs ---- */
-header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 6px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
 .brand { display: flex; align-items: center; gap: 10px; margin-right: auto; } .brand > .i { width: 28px; height: 28px; color: var(--accent); }
 .brand-t { display: flex; align-items: center; gap: 9px; } .subtitle { color: var(--muted); font-size: 13px; }
 .header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
@@ -1685,18 +1685,23 @@ header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
 .icon-btn:hover { color: var(--accent); background: var(--accent-soft); }
 .link-btn { min-height: 24px; border: 0; background: none; padding: 0; color: var(--accent); font-weight: 600; font-size: 13px; text-align: left; text-decoration: none; }
 .link-btn:hover { text-decoration: underline; text-underline-offset: 3px; }
-.tab-nav { display: flex; gap: 4px; margin: 8px 0 12px; border-bottom: 1px solid var(--border); }
-.tab-btn { position: relative; min-height: 40px; padding: 4px 14px; border: 0; background: none; color: var(--muted); font-size: 15px; font-weight: 600; white-space: nowrap; }
+.tab-nav { display: flex; height: 46px; margin-bottom: 8px; border-bottom: 1px solid var(--border); }
+.tab-btn { position: relative; flex: 1 1 auto; padding: 4px 14px; border: 0; background: none; color: var(--muted); font-size: 15px; font-weight: 600; white-space: nowrap; }
 .tab-btn:hover { color: var(--text); } .tab-btn[aria-selected="true"] { color: var(--accent); }
 .tab-btn[aria-selected="true"]::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 3px; border-radius: 3px 3px 0 0; background: var(--accent); }
 .tab-btn:focus-visible { outline-offset: -3px; }
-.reading { max-width: 820px; margin-inline: auto; }
 .banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 10px; padding: 9px 14px; border: 1px solid color-mix(in srgb, var(--ask) 45%, var(--border)); border-radius: 10px; background: var(--ask-soft); color: var(--ask); font-size: 13.5px; } .banner > span { flex: 1 1 260px; }
 
-/* ---- Configuration: map and stages ---- */
+/* ---- One grid for all three tabs. The tabs and a summary stay in view on the left. ---- */
 .workbench { display: grid; grid-template-columns: 430px minmax(0, 1fr); gap: 20px; align-items: start; }
-.loop { position: sticky; top: 10px; margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
-svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 74px); min-height: 420px; margin-inline: auto; font: 12.5px var(--sans); }
+.rail { position: sticky; top: 0; } #rail { max-height: calc(100vh - 62px); overflow-y: auto; }
+.loop, .side { margin: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+/* The first row on the right is as high as the tabs, so both columns start their cards on one line. */
+.top-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; min-height: 46px; margin-bottom: 8px; }
+
+/* ---- Configuration: map and stages ---- */
+.loop { padding: 8px 10px; }
+svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 118px); min-height: 420px; margin-inline: auto; font: 12.5px var(--sans); }
 .arch text { fill: var(--text); pointer-events: none; }
 .arch .h { font-weight: 650; font-size: 13px; } .arch .s, .arch .e { fill: var(--muted); }
 .arch .j { fill: var(--info); font-weight: 650; font-size: 13px; } .arch .x { fill: var(--warn); }
@@ -1830,11 +1835,15 @@ button.eng { box-shadow: var(--lift); } button.eng:hover { border-color: var(--a
 .ag { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 3px 12px; align-items: center; padding: 10px 12px; } .ag + .ag { border-top: 1px solid var(--border); } .ag .cmds { grid-column: 2 / -1; margin-top: 3px; } .ag h4 { font-size: 14px; font-weight: 650; }
 
 /* Activity and Advanced */
-.view-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin: 2px 0 10px; } .view-h h2 { font-size: 20px; } .view-h .end { margin-left: auto; }
-.sub-head { margin: 20px 0 7px; font-size: 13px; font-weight: 650; color: var(--muted); letter-spacing: 0; } .view-h + .sub-head { margin-top: 0; }
-.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0 0 12px; border: 1px solid var(--border); border-radius: 12px; background: color-mix(in srgb, var(--good-soft) 46%, var(--bg)); overflow: hidden; }
-.stats > span { padding: 10px 16px 11px; font-size: 13px; line-height: 1.3; color: var(--text); } .stats > span + span { border-left: 1px solid var(--border); } .stats b { display: block; font-size: 22px; font-weight: 700; line-height: 1.2; color: var(--good); font-variant-numeric: tabular-nums; } .stats .blocked b { color: var(--warn); } .stats .none b { color: var(--muted); }
-.act-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.side { overflow: hidden; } .side-h { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 46px; padding: 6px 10px 6px 16px; } .side-h h2 { font-size: 16px; }
+.side > .d { padding: 9px 16px 11px; text-wrap: balance; } .side-h + .d { padding-top: 0; } .side-n { padding: 0 16px 11px; }
+.stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; border-block: 1px solid var(--border); background: var(--border); }
+.stats > span { padding: 12px 16px 13px; background: color-mix(in srgb, var(--good-soft) 46%, var(--bg)); font-size: 13px; line-height: 1.3; } .stats b { display: block; font-size: 24px; font-weight: 700; line-height: 1.2; color: var(--good); font-variant-numeric: tabular-nums; } .stats .blocked b { color: var(--warn); } .stats .none b { color: var(--muted); }
+.facts { display: grid; gap: 0 28px; padding: 5px 16px; border-block: 1px solid var(--border); } .facts > div { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 32px; font-size: 13px; } .facts dt { color: var(--muted); }
+.jumps { display: grid; gap: 2px; padding: 8px; } .jumps a { display: block; padding: 6px 8px 7px; border-radius: 8px; color: var(--text); font-size: 14px; font-weight: 600; line-height: 1.35; text-decoration: none; transition: background .15s; } .jumps a .d { display: block; font-size: 12.5px; font-weight: 400; }
+.jumps a:hover { background: var(--surface-2); } .jumps a[aria-current="true"] { background: var(--accent-soft); color: var(--accent); }
+.adv + .adv { margin-top: 14px; } .adv .top-row h3 { font-size: 17px; }
+.sub-head { margin: 18px 0 7px; font-size: 13px; font-weight: 650; color: var(--muted); letter-spacing: 0; } .top-row + .sub-head { margin-top: 0; }
 .filters { display: flex; flex-wrap: wrap; gap: 5px; } .filters button { min-height: 32px; padding: 3px 12px; border: 1px solid var(--border); border-radius: 99px; background: none; color: var(--muted); font-size: 13px; font-weight: 600; } .filters button:hover { border-color: var(--accent); color: var(--text); } .filters button[aria-pressed="true"] { background: var(--accent); border-color: transparent; color: var(--accent-ink); }
 .feed { padding: 0; list-style: none; } .feed > li { display: grid; grid-template-columns: 62px minmax(0, 1fr) auto; gap: 2px 14px; align-items: start; padding: 11px 0; } .feed > li + li { border-top: 1px solid var(--border); }
 .feed .t { padding-top: 1px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; } .feed h3 { overflow-wrap: anywhere; } .feed .end { display: grid; justify-items: end; gap: 4px; }
@@ -1848,7 +1857,7 @@ summary::-webkit-details-marker { display: none; } summary .ch { width: 11px; he
 .modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
 .mode { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 3px 9px; align-content: start; padding: 11px 13px 12px; border: 1px solid var(--border); border-radius: var(--r); background: none; font-size: 13px; color: var(--muted); text-align: left; } .mode b { font-size: 14px; font-weight: 650; color: var(--text); } .mode > span:last-child { grid-column: 2; } .mode .radio { margin-top: 2px; }
 .mode:hover { border-color: var(--accent); } .mode[aria-checked="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: color-mix(in srgb, var(--accent) 7%, var(--bg)); }
-.lists { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; } .lists h4 { display: flex; align-items: center; gap: 7px; margin-bottom: 4px; font-size: 13px; font-weight: 650; } .lists .tokens input { flex-basis: 84px; }
+.lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px 18px; } .lists h4 { display: flex; align-items: center; gap: 7px; margin-bottom: 4px; font-size: 13px; font-weight: 650; } .lists .tokens input { flex-basis: 84px; }
 .more-card > summary { display: flex; align-items: center; gap: 8px; min-height: 46px; cursor: pointer; list-style: none; font-weight: 650; } .more-card > summary .d { font-weight: 400; } .more-card form { padding: 2px 0 14px; }
 .dg { padding: 12px 0 8px; border-top: 1px solid var(--border); } .dg:first-child { border-top: 0; } .dg-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; } .dg-h > .i { color: var(--accent); } .dg .d { margin-top: 2px; } .dg-a { display: flex; flex-wrap: wrap; gap: 7px; margin: 9px 0 4px; } .dg .bar { margin: 9px 0 6px; }
 .dg details { margin-top: 2px; } .dg summary { display: inline-flex; align-items: center; gap: 7px; min-height: 32px; cursor: pointer; list-style: none; font-size: 13px; font-weight: 600; color: var(--muted); } .dg summary:hover { color: var(--text); }
@@ -1889,17 +1898,21 @@ dialog.askbox { width: min(460px, calc(100vw - 28px)); padding: 18px 20px 16px; 
 .foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; margin-top: 26px; padding-top: 10px; border-top: 1px solid var(--border); font-size: 12.5px; color: var(--muted); }
 
 @media (max-width: 1180px) { .cnt .line { white-space: normal; } .cnt .dot, .cnt .ch { flex: none; } }
-@media (max-width: 1100px) { .workbench { grid-template-columns: 360px minmax(0, 1fr); gap: 16px; } }
+@media (max-width: 1100px) { .workbench { grid-template-columns: 360px minmax(0, 1fr); gap: 16px; } .modes { grid-template-columns: minmax(0, 1fr); } }
+/* One column: the tabs stay on top, then the summary, then the content. Nothing sticks over the page. */
+@media (max-width: 979px) {
+  .workbench { grid-template-columns: minmax(0, 1fr); gap: 12px; } .rail { position: static; } #rail { max-height: none; overflow: visible; } svg.arch { max-height: 640px; }
+  .tab-btn { flex: none; } .stats { grid-template-columns: repeat(4, minmax(0, 1fr)); } .facts, .jumps { grid-template-columns: repeat(2, minmax(0, 1fr)); } .modes { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 @media (max-width: 920px) {
-  .workbench { grid-template-columns: minmax(0, 1fr); } .loop { position: static; } svg.arch { max-height: 640px; }
-  .modes, .lists { grid-template-columns: minmax(0, 1fr); } .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .stats > span:nth-child(3) { border-left: 0; } .stats > span:nth-child(n+3) { border-top: 1px solid var(--border); }
+  .modes { grid-template-columns: minmax(0, 1fr); }
   /* The modal becomes one column. Each action stays directly above what it protects. */
   .veil { padding: 10px; } .heads { display: none; } .sr { grid-template-columns: minmax(0, 1fr); } .sr-r { border-left: 0; border-top: 1px solid var(--border); }
 }
 @media (max-width: 640px) {
   .veil { padding: 8px 6px 0; place-items: end center; } .setup { border-radius: 14px 14px 0 0; }
   .wrap { padding: 12px 14px 48px; } .stage, .card { padding-left: 13px; padding-right: 13px; }
-  .tab-nav { gap: 0; } .tab-btn { flex: 1 1 auto; padding: 4px; font-size: 14px; }
+  .tab-btn { flex: 1 1 auto; padding: 4px; font-size: 14px; } .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .facts { grid-template-columns: minmax(0, 1fr); } .jumps a .d { display: none; }
   .header-actions { width: 100%; } .header-actions .btn-agent { flex: 1 1 auto; }
   .stage-nav { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin-inline: -14px; padding-inline: 14px; } .stage-nav a { flex: none; }
   .setup-h { flex-wrap: wrap; padding: 11px 10px 9px 14px; } .setup-h > .i { display: none; } .setup-h .btn-agent { order: 3; flex: 1 1 100%; } .sr-l, .sr-r { padding-left: 14px; padding-right: 14px; } .setup-f { padding: 10px 14px; } .setup-f > * { flex: 1 1 auto; }
@@ -2327,16 +2340,19 @@ _DASHBOARD_JS = r"""
       wire("ask", "M116 476H161", [138, 448, "prompt", "middle"], [137, 476, "shield"]) + wire("reply", "M164 503H119", null, [144, 503, "loop"]) +
       wire("work", "M300 453V407", [311, 440, "masked work"], null, 1) + wires + "</svg>";
   }
-  function config() {
+  // Each tab has two parts: `...Rail` is the sticky left column, the view itself is the right column.
+  function configRail() {
     var t = today(), h = health("chat");
-    return '<div class="workbench"><figure class="loop" aria-label="Flow map">' + mapSvg() +
-      '<div class="status-strip"><span class="' + h[0] + '"><span class="dot"></span>Local AI: ' + escHtml(h[1].toLowerCase()) + '</span><span><span class="dot"></span>Today: ' + t.items.toLocaleString("en-US") + " masked, " + t.blocked + ' blocked</span></div></figure><div class="stages" id="stages">' +
-      '<div class="stage-bar"><nav class="stage-nav" id="stage-nav" aria-label="Go to stage">' + [1, 2, 3, 4, 5].map(function (n) {
+    return '<figure class="loop" aria-label="Flow map">' + mapSvg() +
+      '<div class="status-strip"><span class="' + h[0] + '"><span class="dot"></span>Local AI: ' + escHtml(h[1].toLowerCase()) + '</span><span><span class="dot"></span>Today: ' + t.items.toLocaleString("en-US") + " masked, " + t.blocked + ' blocked</span></div></figure>';
+  }
+  function config() {
+    return '<div class="stage-bar"><nav class="stage-nav" id="stage-nav" aria-label="Go to stage">' + [1, 2, 3, 4, 5].map(function (n) {
         return '<a href="#stage-' + n + '"' + act("stage", n) + (U.spy === n ? ' aria-current="true"' : "") + ">" + n + " " + escHtml(STAGES[n].short) + "</a>";
       }).join("") + "</nav></div>" +
       [1, 2, 3, 4, 5].map(function (n) {
         return '<section class="stage" data-stage="' + n + '" id="stage-' + n + '" aria-labelledby="stage-t-' + n + '"><div class="stage-head"><span class="num" aria-hidden="true">' + n + '</span><h2 id="stage-t-' + n + '" tabindex="-1">' + escHtml(STAGES[n].title) + "</h2>" + info("s" + n, STAGES[n].short, STAGES[n].info) + '</div><div class="stage-body">' + BODY[n]() + "</div></section>";
-      }).join("") + "</div></div>";
+      }).join("");
   }
 
   // ---- Setup modal: five steps. Left is what you do, right is what it protects. ----
@@ -2456,20 +2472,24 @@ _DASHBOARD_JS = r"""
     return items.filter(function (i) { if (!i || typeof i !== "object") return false; var k = i.label + "|" + i.placeholder; if (seen[k]) return false; seen[k] = true; return true; }).slice(0, 30);
   }
   function threadLink(t) { return [t.thread_url, t.url].concat(list(t.events).map(function (e) { return e.thread_url; })).map(safeUrl).filter(Boolean)[0] || ""; }
-  function activity() {
-    var t = today(), rows = threads().map(function (x) { return [x, outcome(x)]; }), shown = rows.filter(function (r) { return U.filter === "all" || r[1].kind === U.filter || (U.filter === "masked" && r[1].items); }).slice(0, 100), day = "", now = todayKey();
-    var BADGES = { blocked: ["warn", "Blocked"], local: ["good", "Kept local"], masked: ["info", "Masked"], checked: ["off", "Checked"] };
+  function activityRail() {
+    var t = today();
     function stat(n, text, cls) { return '<span class="' + (n ? cls : "none") + '"><b>' + n.toLocaleString("en-US") + "</b>" + text + "</span>"; }
-    return '<div class="reading"><div class="view-h"><h2 tabindex="-1">Protected today</h2><span class="end"><button type="button" class="btn sm"' + act("reload-activity") + (U.busy.activity || !LIVE ? " disabled" : "") + ">" + (U.busy.activity ? "Loading\u2026" : "Refresh") + "</button></span></div>" +
-      '<div class="stats" aria-label="Summary of today">' + stat(t.threads, t.threads === 1 ? "protected thread" : "protected threads", "") + stat(t.items, "details masked or removed", "") + stat(t.local, "kept " + ON_HOST, "") + stat(t.blocked, t.blocked === 1 ? "leak blocked" : "leaks blocked", "blocked") + "</div>" +
+    return '<section class="side" aria-labelledby="side-t"><div class="side-h"><h2 id="side-t">Protected today</h2><button type="button" class="btn sm"' + act("reload-activity") + (U.busy.activity || !LIVE ? " disabled" : "") + ">" + (U.busy.activity ? "Loading\u2026" : "Refresh") + "</button></div>" +
+      '<div class="stats">' + stat(t.threads, t.threads === 1 ? "protected thread" : "protected threads", "") + stat(t.items, "details masked or removed", "") + stat(t.local, "kept " + ON_HOST, "") + stat(t.blocked, t.blocked === 1 ? "leak blocked" : "leaks blocked", "blocked") + '</div><p class="d">Secrets are never written to this log.</p></section>';
+  }
+  function activity() {
+    var rows = threads().map(function (x) { return [x, outcome(x)]; }), shown = rows.filter(function (r) { return U.filter === "all" || r[1].kind === U.filter || (U.filter === "masked" && r[1].items); }).slice(0, 100), day = "", now = todayKey();
+    var BADGES = { blocked: ["warn", "Blocked"], local: ["good", "Kept local"], masked: ["info", "Masked"], checked: ["off", "Checked"] };
+    return '<h2 class="sr-only">Activity</h2><div class="top-row"><div class="filters" role="group" aria-label="Filter activity">' + [["all", "All"], ["blocked", "Blocked"], ["masked", "Masked"], ["local", "Kept local"]].map(function (f) { return '<button type="button"' + act("filter", f[0]) + ' aria-pressed="' + (U.filter === f[0]) + '">' + f[1] + "</button>"; }).join("") + "</div></div>" +
       (feed.state === "error" ? note("ask", "warn", feed.error) : "") +
       (!rows.length ? '<div class="card"><div class="empty">' + ic("shield") + "<b>" + (feed.state === "loading" ? "Loading your activity\u2026" : "Nothing to show yet") + "</b><span>Start a chat in your agent. Everything Privacy Shield protects shows up here.</span></div></div>" :
-      '<div class="act-bar"><div class="filters" role="group" aria-label="Filter activity">' + [["all", "All"], ["blocked", "Blocked"], ["masked", "Masked"], ["local", "Kept local"]].map(function (f) { return '<button type="button"' + act("filter", f[0]) + ' aria-pressed="' + (U.filter === f[0]) + '">' + f[1] + "</button>"; }).join("") + '</div><span class="d">Secrets are never written to this log.</span></div><div class="card"><ul class="feed">' + (shown.length ? shown.map(function (r) {
+      '<div class="card"><ul class="feed">' + (shown.length ? shown.map(function (r) {
         var x = r[0], o = r[1], b = BADGES[o.kind], d = when(x.last_at), key = dayKey(x.last_at), head = key !== day ? '<li class="day">' + (key && key === now ? "Today" : d ? escHtml(d.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })) : "Earlier") + "</li>" : "", hid = hiddenOf(x), url = threadLink(x), app = list(x.products).map(function (p) { return APPS[p] || p; }).filter(Boolean)[0];
         day = key;
         return head + '<li data-key="t-' + escHtml(x.thread_key) + '"><span class="t">' + (d ? escHtml(d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })) : "") + "</span><div><h3>" + escHtml(clip(plain(x.label) || "Thread", 160)) + '</h3><div class="outs">' + (o.outs.length ? o.outs.map(function (p) { return "<span" + (p[2] ? ' class="bad"' : "") + ">" + ic(p[0]) + escHtml(p[1]) + "</span>"; }).join("") : "<span>" + ic("check") + "Checked, nothing to hide</span>") + "</div>" +
           (hid.length ? "<details><summary>" + ic("right", "ch") + plural(hid.length, "stand-in", "stand-ins") + '</summary><ul class="hid">' + hid.map(function (i) { return "<li>" + escHtml((KINDS[i.label] || ["detail"])[0]) + (i.action === "stripped" ? " removed" : " \u2192 <code>" + escHtml(i.placeholder) + "</code>") + "</li>"; }).join("") + "</ul></details>" : "") + '</div><span class="end">' + badge(b[0], b[1]) + (url ? link(url, "Open thread \u2197") : app ? '<span class="d">' + escHtml(app) + "</span>" : "") + "</span></li>";
-      }).join("") : '<li class="day">Nothing in this group.</li>') + "</ul></div>") + "</div>";
+      }).join("") : '<li class="day">Nothing in this group.</li>') + "</ul></div>");
   }
 
   // ---- Advanced ----
@@ -2495,8 +2515,9 @@ _DASHBOARD_JS = r"""
       '<div class="row"><div><div class="ttl">' + ic("stop") + "<h3>Always blocked apps</h3>" + info("blockedapps", "Always blocked apps", ["Your AI can never see or use these apps, in any mode. Password managers, Terminal, and system tools are also on a permanent safety list.", "Your AI cannot help you inside these apps."]) + '</div></div><button type="button" class="btn sm"' + act("restoreapps") + '>Restore defaults</button><div class="full gap">' + tokens(terms("desktop_blocked_apps"), "desktop_blocked_apps", "Add an app", "Add an always blocked app", "stop") + "</div></div>" +
       '<div class="row"><div class="full"><div class="lists">' + wordList("Blocked websites", "browser_blocked_domains", "Add a website", "stop", ["Your AI never opens these websites, in any mode.", "Links to these sites fail, also when you ask for them."]) + wordList("Allowed websites", "browser_allowed_domains", "Add a website", "plain", ["`Ask first` opens these without a question. `Allowlist only` opens nothing else.", "Your AI can open every page on a site you add."]) + wordList("Allowed apps", "desktop_allowed_apps", "Add an app", "plain", ["`Ask first` uses these without a question. `Allowlist only` uses nothing else. You cannot add a sensitive app.", "Your local model can see everything in the window of an app you add."]) + "</div></div></div></div>";
   }
+  function unencrypted() { return folders.items.filter(function (m) { return m.encrypted === false; }).length; }
   function encryptRow() {
-    var sec = cap("pseudonym_security"), on = cfg("encrypt_pseudonym_maps") === true, plainMaps = folders.items.filter(function (m) { return m.encrypted === false; }).length, can = sec.encryption_available === true, store = lookup({ macos_keychain: "macOS Keychain", secret_tool: "secret-tool", linux_secret_tool: "secret-tool" }, sec.keystore_backend, "system keychain");
+    var sec = cap("pseudonym_security"), on = cfg("encrypt_pseudonym_maps") === true, plainMaps = unencrypted(), can = sec.encryption_available === true, store = lookup({ macos_keychain: "macOS Keychain", secret_tool: "secret-tool", linux_secret_tool: "secret-tool" }, sec.keystore_backend, "system keychain");
     return row({ id: "adv-encrypt", ico: "lock", cls: "stackable", t: "Encrypt saved maps (AES-256-GCM)", tip: ["The maps turn stand-ins back into your real names. Encryption turns on automatically with `ai-privacy-kit[recommended]`: the key goes to macOS Keychain, or to `secret-tool` on Linux. You do nothing extra.", "Without the key in your keychain, the maps cannot be read. Then you sync the folders again."],
       d: on && !plainMaps ? "On. The key stays in your " + store + "." : can ? on ? plural(plainMaps, "folder still has", "folders still have") + " an unencrypted map." : "Off. The maps are readable for anyone who can read your files." : "Not available yet. Install `ai-privacy-kit[recommended]`." + INSTALL_AT,
       ctl: on && !plainMaps ? '<span class="need-s">' + badge("good", "Encrypted", "lock") + '<button type="button" class="link-btn"' + act("encrypt", "off") + (U.busy.encrypt ? " disabled" : "") + ">Turn off</button></span>" : can ? '<button type="button" class="btn-primary"' + act("encrypt", "on") + (U.busy.encrypt ? " disabled" : "") + ">" + (U.busy.encrypt ? "Encrypting\u2026" : "Encrypt now") + "</button>" : badge("ask", "Not encrypted"),
@@ -2519,31 +2540,44 @@ _DASHBOARD_JS = r"""
     var b = U.bug, issue = b ? link(b.url, "Open GitHub Issue \u2197", "btn") : "";
     return '<section class="dg" aria-labelledby="diag-bug"><div class="dg-h">' + ic("note") + '<h3 id="diag-bug">Safe bug report</h3>' + info("diag-bug", "Safe bug report", ["Runs both checks and writes a short report without names, paths, addresses, or secrets. Nothing is sent: you decide where it goes.", "It takes a little longer, because both checks run first."]) + '</div><div class="d">A cleaned report that you can share.</div><div class="dg-a"><button type="button" class="btn-primary"' + act("bug") + (U.busy.bug ? " disabled" : "") + ">" + (U.busy.bug ? "Writing the report\u2026" : "Copy safe bug report") + "</button>" + (b ? '<button type="button" class="btn"' + act("copy", b.markdown) + ">" + (U.copied === b.markdown ? ic("check") + "Copied" : "Copy again") + "</button>" : "") + issue + "</div>" + (U.busy.bug ? '<div class="bar"><i></i></div>' : "") + errorOf("bug") + (b ? '<pre class="prompt" tabindex="0" aria-label="Bug report">' + escHtml(b.markdown) + "</pre>" : "") + "</section>";
   }
+  // The parts of Advanced, in page order. The left column links to them.
+  var PLACES = [["access", "Access & Blocked Apps", "Websites and apps your AI may open"], ["power", "Power Controls", "Agents, folders, sandbox, and saved data"], ["endpoints", "Local & TEE Endpoints", "Your own models and search service"], ["diagnostics", "Diagnostics & Bug Report", "Self-test, Doctor, and a safe report"]];
+  function place(n, body) { var p = PLACES[n - 1]; return '<section class="adv" id="part-' + p[0] + '" aria-labelledby="part-t-' + p[0] + '"><div class="top-row"><h3 class="part-t" id="part-t-' + p[0] + '" tabindex="-1">' + escHtml(p[1]) + "</h3></div>" + body + "</section>"; }
+  function advancedRail() {
+    var on = cfg("encrypt_pseudonym_maps") === true, plainMaps = unencrypted(), n = folders.items.length;
+    var facts = [
+      ["Engine", lookup({ local: ["good", "Local AI only"], tee: ["tee", "Private Cloud AI (TEE)"] }, route(), ["info", "Frontier (Masked)"])],
+      ["Access mode", lookup({ blocklist: ["ask", "Blocklist"], allowlist_only: ["good", "Allowlist only"] }, cfg("browser_desktop_access_mode"), ["good", "Ask first"])],
+      ["Encryption", on ? plainMaps ? ["ask", plural(plainMaps, "folder", "folders") + " not encrypted"] : ["good", "Encrypted"] : ["ask", "Not encrypted"]],
+      ["Masked folders", !LIVE && !D.is_demo ? ["off", "Not in this copy"] : folders.state === "loading" ? ["off", "Loading\u2026"] : folders.state === "off" ? ["ask", "Not set up"] : folders.state === "error" && !n ? ["ask", "Not available"] : n ? ["good", plural(n, "folder", "folders")] : ["ask", "None yet"]]
+    ];
+    return '<section class="side" aria-labelledby="side-t"><div class="side-h"><h2 id="side-t">Your settings now</h2></div><p class="d">The defaults are safe. Change these only if you need to.</p>' + (LIVE || D.is_demo ? "" : '<div class="side-n">' + note("", "lock", "A shared copy does not show your lists of words, websites, apps, and files.") + "</div>") + '<dl class="facts">' + facts.map(function (f) { return "<div><dt>" + f[0] + "</dt><dd>" + badge(f[1][0], f[1][1]) + "</dd></div>"; }).join("") + "</dl>" +
+      '<nav class="jumps" aria-label="Go to a part of Advanced">' + PLACES.map(function (p, i) { return '<a href="#part-' + p[0] + '"' + act("jump", i + 1) + (U.spy === i + 1 ? ' aria-current="true"' : "") + ">" + escHtml(p[1]) + '<span class="d">' + escHtml(p[2]) + "</span></a>"; }).join("") + "</nav></section>";
+  }
   function advanced() {
     var adds = terms("mirror_strict_additions"), lock = cfg("lockdown") === true, engine = cfg("default_engine");
-    return '<div class="reading"><div class="view-h"><h2 tabindex="-1">Advanced</h2><span class="d">The defaults are safe. Change these only if you need to.</span></div>' +
-      (LIVE || D.is_demo ? "" : note("", "lock", "A shared copy does not show your lists of words, websites, apps, and files.")) +
-      '<h3 class="sub-head">Browser &amp; Desktop access</h3>' + accessCard() +
-      '<h3 class="sub-head">Agents and prompts</h3><div class="card">' +
+    return '<h2 class="sr-only">Advanced</h2>' +
+      place(1, accessCard()) +
+      place(2, '<h4 class="sub-head">Agents and prompts</h4><div class="card">' +
       flip({ k: "sandbox_allow_subagents", ico: "user", t: "Allow subagents", d: "Your agent can start helpers in the same offline sandbox.", tip: ["Helpers work at the same time, on the same masked copy, with the same limits.", "Faster on large tasks, but it uses more of your AI plan."], full: cfg("sandbox_allow_subagents") !== false ? '<div class="tool-p"><span class="d">Max at the same time</span>' + seg("Max parallel subagents", "num:sandbox_subagent_max_parallel", String(cfg("sandbox_subagent_max_parallel")), [["1", "1"], ["2", "2"], ["3", "3"], ["4", "4"], ["5", "5"]], "sm") + "</div>" : "" }) +
       flip({ k: "sandbox_allow_edits", not: true, ico: "lock", t: "Read-only mode", d: "Your AI can read the masked copy, but it cannot prepare file edits.", tip: ["Your AI only answers. Review & Apply has nothing to show.", "Safest, but you make every change yourself."] }) +
       row({ id: "adv-lockdown", ico: "gate", t: "Lock all prompts to Local AI / TEE", tip: ["Sends every prompt to Local AI " + ON_HOST + ". Cloud AI, web search, browser, desktop, code, edits, and subagents all stop. For Private Cloud AI (TEE) instead, run `privacy-kit config set default_engine=tee_or_zdr`.", "Nothing reaches cloud AI, but answers are less strong, and nothing works until Local AI runs."], d: lock ? "On. All prompts stay " + ON_HOST + "." : engine === "local_only" ? "Your default engine is already Local AI." : engine === "tee_or_zdr" ? "Your default engine is Private Cloud AI (TEE)." : "Off. Prompts go to Frontier AI with stand-ins.", ctl: sw("Lock all prompts to Local AI", "lockdown", lock, "lock"), full: (lock && !ready("chat") ? note("ask", "warn", "Local AI is not running, so prompts wait.") + '<div class="tool-p">' + pill("chat", "adv") + "</div>" + guide("chat", "adv") : "") + errorOf("lockdown") }) + "</div>" +
-      '<h3 class="sub-head">Folders and files</h3><div class="card">' +
+      '<h4 class="sub-head">Folders and files</h4><div class="card">' +
       flip({ k: "mirror_auto_onboard_projects", ico: "mirror", t: "Auto-mirror new folders", d: "Makes a masked copy when you start a chat in a new project folder.", tip: ["You do not have to add each project folder yourself.", "Less setup, but you do not pick each folder first."] }) +
       row({ id: "adv-patterns", ico: "filelock", t: "Mark files by pattern", b: badge("tee", plural(adds.length, "entry", "entries")), tip: ["Files that match are always handled as Private, in every folder. `*` matches any text, for example `**/taxes/**` or `*medical*.md`.", "A wide pattern also hides normal files from your AI."], d: "Matching files are always Private, in every folder. Files you mark as Sensitive in Folders are listed here too.", full: '<div class="gap">' + tokens(adds, "mirror_strict_additions", "Add a pattern, like **/contracts/**", "Add a file pattern", "pat") + "</div>" }) + "</div>" +
-      '<h3 class="sub-head">Inside the sandbox</h3><div class="card">' +
+      '<h4 class="sub-head">Inside the sandbox</h4><div class="card">' +
       flip({ k: "sandbox_allow_exec", ico: "term", t: "Let your AI run code & tests", d: "Runs only in the offline sandbox, on the masked copy.", tip: ["Your AI can test its own work. The code has no internet and cannot see your real files.", "When off, your AI cannot check if its edits work."] }) +
       pick({ k: "sandbox_action_approval", ico: "check", t: "Built-in actions", d: "Running tests and checks, and creating or updating tasks.", tip: ["`Auto` runs these safe actions without a question. Commits, pushes, and other actions you cannot undo always ask.", "`Ask each time` gives more control, but it stops your AI more often."], opts: [["off", "Off", "off"], ["ask_always", "Ask each time", "ask"], ["auto_safe", "Auto"]] }) +
       pick({ k: "sandbox_git_mode", ico: "branch", t: "Git inside sandbox", d: cfg("sandbox_git_mode") === "disabled" ? "Your AI cannot propose commits or pushes." : "Your AI can propose a commit or push. It happens only after your OK.", tip: ["A commit or push never happens without your approval.", "`Off` is the strictest, but you do all Git work yourself."], opts: [["disabled", "Off", "off"], ["ask", "Ask each time", "ask"]] }) + "</div>" +
-      '<h3 class="sub-head">Tools and saved data</h3><div class="card">' +
+      '<h4 class="sub-head">Tools and saved data</h4><div class="card">' +
       pick({ k: "image_policy_mode", ico: "image", t: "Image cloud fallback", d: cfg("image_policy_mode") === "ask" ? "If " + THIS_MAC + " cannot read an image, you decide for that one image." : "If " + THIS_MAC + " cannot read an image, it stops there.", tip: ["Images are always read " + ON_HOST + " first. `Ask` lets you approve one image for cloud AI when that fails.", "An image that you approve goes to cloud AI as it is, without masking."], opts: [["local_only", "Local only"], ["ask", "Ask before cloud", "ask"]] }) +
       (comms() ? pick({ k: "comms_personal_mode", ico: "chat", t: "Personal Chats", d: lookup({ off: "Your AI cannot search your personal chats.", ask_first: "It asks you before each lookup. Names are masked " + ON_HOST + " first.", on_demand: "It searches when needed. Names are masked " + ON_HOST + " first." }, cfg("comms_personal_mode"), ""), tip: ["Needs a local chat connector " + ON_HOST + ". Your AI gets masked results, not the original messages.", "`Allow` is faster, but masked parts of your chats can reach cloud AI without a question."], opts: [["off", "Off", "off"], ["ask_first", "Ask each time", "ask"], ["on_demand", "Allow (masked)"]] }) : "") +
       flip({ k: "schema_exec_alias_columns", ico: "table", t: "Safe Spreadsheets column aliasing", d: "Cloud AI sees `col_1`, `col_2` instead of your real column names.", tip: ["Hides column names that say too much, such as a diagnosis or a client name.", "Your AI understands the table less well, so an answer can need a second try."] }) +
-      encryptRow() + "</div>" + '<div class="gap">' + endpointsCard() + "</div>" +
-      note("", "plug", "Do you want to connect your own script or API?").replace("</span></div>", " " + (REPO ? link(REPO + "/blob/main/docs/custom-tools.md", "Adding your own safe tools \u2197") : rich("See `docs/custom-tools.md` in your `ai-privacy-kit` folder.")) + "</span></div>") +
-      '<h3 class="sub-head">Diagnostics</h3><div class="card">' +
+      encryptRow() + "</div>") +
+      place(3, endpointsCard() + note("", "plug", "Do you want to connect your own script or API?").replace("</span></div>", " " + (REPO ? link(REPO + "/blob/main/docs/custom-tools.md", "Adding your own safe tools \u2197") : rich("See `docs/custom-tools.md` in your `ai-privacy-kit` folder.")) + "</span></div>")) +
+      place(4, '<div class="card">' +
       diag("selftest", "shield", "Self-test", "Does a test secret get out?", ["Sends made-up secrets through the shield and looks for them on the other side (Wall 2).", "It uses only test data. It takes a few seconds."]) +
-      diag("doctor", "box", "Doctor", "Can anything break out of the sandbox?", ["Tries to escape from the sandbox in many ways, and checks your setup (Wall 3).", "It starts real sandbox processes, so it can take up to a minute."]) + bugCard() + "</div></div>";
+      diag("doctor", "box", "Doctor", "Can anything break out of the sandbox?", ["Tries to escape from the sandbox in many ways, and checks your setup (Wall 3).", "It starts real sandbox processes, so it can take up to a minute."]) + bugCard() + "</div>");
   }
 
   // ---- Drawing. Views are strings with escaped values; `morph` changes only what is different, so focus and typing stay. ----
@@ -2583,14 +2617,14 @@ _DASHBOARD_JS = r"""
     morph(root, box.content);
     if (was && was !== document.activeElement && root.contains(was)) { was.focus({ preventScroll: true }); if (typeof from === "number") was.setSelectionRange(from, to); }
   }
-  var TABS = [["config", "Configuration", config], ["activity", "Activity", activity], ["advanced", "Advanced", advanced]];
+  var TABS = [["config", "Configuration", config, configRail], ["activity", "Activity", activity, activityRail], ["advanced", "Advanced", advanced, advancedRail]];
   function promptBox() { return U.prompt ? '<div class="note gap"><span>Copy this text and paste it into your AI agent.</span></div><pre class="prompt" tabindex="0" aria-label="Setup prompt">' + escHtml(AGENT_PROMPT) + "</pre>" : ""; }
   function render() {
     var dark = document.documentElement.getAttribute("data-theme") === "dark";
-    draw("header-actions", '<button type="button" class="btn" id="setup-open"' + act("setup") + '>Set up</button><button type="button" class="btn-agent"' + act("agentprompt") + ">" + ic("sparkle") + (U.copied === AGENT_PROMPT ? "Prompt copied" : "Set up with my AI agent") + '</button><button type="button" class="icon-btn"' + act("theme") + ' aria-label="Use the ' + (dark ? "light" : "dark") + ' theme" title="Light or dark">' + ic(dark ? "sun" : "moon") + "</button>");
+    draw("header-actions", '<button type="button" class="btn" id="setup-open"' + act("setup") + '>Quick-start</button><button type="button" class="btn-agent"' + act("agentprompt") + ">" + ic("sparkle") + (U.copied === AGENT_PROMPT ? "Prompt copied" : "Set up with my AI agent") + '</button><button type="button" class="icon-btn"' + act("theme") + ' aria-label="Use the ' + (dark ? "light" : "dark") + ' theme" title="Light or dark">' + ic(dark ? "sun" : "moon") + "</button>");
     draw("notice", (U.notice ? '<div class="banner" role="alert"><span>' + escHtml(U.notice) + '</span><button type="button" class="btn sm"' + act("reload") + ">Reload</button></div>" : "") + (U.modal ? "" : promptBox()));
-    draw("tabs", TABS.map(function (t) { var on = U.tab === t[0]; return '<button type="button" class="tab-btn" role="tab" id="tab-' + t[0] + '" aria-controls="view-' + t[0] + '" aria-selected="' + on + '"' + (on ? "" : ' tabindex="-1"') + act("tab", t[0]) + ">" + t[1] + "</button>"; }).join(""));
-    TABS.forEach(function (t) { var on = U.tab === t[0]; byId("view-" + t[0]).hidden = !on; if (on) draw("view-" + t[0], t[2]()); });
+    draw("tabs", TABS.map(function (t) { var on = U.tab === t[0]; return '<button type="button" class="tab-btn" role="tab" id="tab-' + t[0] + '" aria-controls="rail view-' + t[0] + '" aria-selected="' + on + '"' + (on ? "" : ' tabindex="-1"') + act("tab", t[0]) + ">" + t[1] + "</button>"; }).join(""));
+    TABS.forEach(function (t) { var on = U.tab === t[0]; byId("view-" + t[0]).hidden = !on; if (on) { draw("rail", t[3]()); draw("view-" + t[0], t[2]()); } });
     if (U.modal) {
       draw("setup-prompt", promptBox());
       draw("setup-rows", setupRows());
@@ -2774,13 +2808,18 @@ _DASHBOARD_JS = r"""
     if (location.hash === "#setup") try { history.replaceState(null, "", location.pathname + location.search); } catch (e) { /* A saved file can refuse this. */ }
     set({ modal: false, adding: "", guide: "", prompt: false }); focusOn("#setup-open");
   }
-  // While a link scrolls the page, the chosen stage stays marked.
-  var pinned = false, pinTimer;
+  // The parts that the left column or the stage bar marks. While a link scrolls the page, the chosen part stays marked.
+  var SPOTS = { config: ".stage", advanced: ".adv" }, pinned = false, pinTimer;
   function unpinSoon() { clearTimeout(pinTimer); pinTimer = setTimeout(function () { pinned = false; }, 180); }
   function showStage(n, how) {
     set({ tab: "config", spy: n }); pinned = true; unpinSoon();
     byId("stage-" + n).scrollIntoView({ block: "start", behavior: how || smooth() });
     var nav = byId("stage-nav"); if (nav.scrollWidth > nav.clientWidth) nav.scrollLeft = nav.children[n - 1].offsetLeft - nav.offsetLeft - 40;
+  }
+  function showPlace(n) {
+    set({ spy: n }); pinned = true; unpinSoon();
+    var part = byId("part-" + PLACES[n - 1][0]), more = part.querySelector(".more-card"); if (more) more.open = true;
+    part.querySelector(".part-t").focus({ preventScroll: true }); part.scrollIntoView({ block: "start", behavior: smooth() });
   }
   function openGuide(key) {
     set({ guide: U.guide === key ? "" : key });
@@ -2798,8 +2837,10 @@ _DASHBOARD_JS = r"""
     theme: function () { var v = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark"; setTheme(v); kept("theme", v); render(); },
     agentprompt: function () { copyText(AGENT_PROMPT); },
     reload: function () { location.reload(); },
-    tab: function (v) { set({ tab: v, guide: "", spy: 1 }); window.scrollTo(0, 0); if (v === "activity") loadActivity(); },
+    // The new tab starts at its top, but the tabs stay where you clicked them.
+    tab: function (v) { set({ tab: v, guide: "", spy: 1 }); window.scrollTo(0, Math.min(window.scrollY, byId("workbench").offsetTop)); if (v === "activity") loadActivity(); },
     stage: function (v, k, node, e) { if (e) e.preventDefault(); showStage(Number(v)); },
+    jump: function (v, k, node, e) { e.preventDefault(); showPlace(Number(v)); },
     copy: function (v) { copyText(v, U.bug && v === U.bug.markdown ? "report" : ""); },
     guide: openGuide,
     agent: function (v) { set({ agent: v }); }, filter: function (v) { set({ filter: v }); },
@@ -2943,10 +2984,10 @@ _DASHBOARD_JS = r"""
   }, true);
   window.addEventListener("scroll", function () {
     if (pinned) { unpinSoon(); return; }
-    if (U.tab !== "config" || U.modal) return;
-    var found = 1;
-    all(".stage").forEach(function (s) { if (s.getBoundingClientRect().top < window.innerHeight * 0.35) found = Number(s.getAttribute("data-stage")); });
-    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) found = 5;
+    if (!SPOTS[U.tab] || U.modal) return;
+    var found = 1, spots = all(SPOTS[U.tab]);
+    spots.forEach(function (s, i) { if (s.getBoundingClientRect().top < window.innerHeight * 0.35) found = i + 1; });
+    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) found = spots.length;
     if (found !== U.spy) set({ spy: found });
   }, { passive: true });
   window.addEventListener("hashchange", function () { if (location.hash === "#setup") openSetup(); });
@@ -3274,11 +3315,16 @@ def render_dashboard_html(
     <div class="header-actions" id="header-actions"></div>
   </header>
   <div id="notice"></div>
-  <nav class="tab-nav" id="tabs" role="tablist" aria-label="Privacy Shield sections"></nav>
-  <main>
-    <div id="view-config" role="tabpanel" aria-labelledby="tab-config"></div>
-    <div id="view-activity" role="tabpanel" aria-labelledby="tab-activity" hidden></div>
-    <div id="view-advanced" role="tabpanel" aria-labelledby="tab-advanced" hidden></div>
+  <main class="workbench" id="workbench">
+    <div class="rail">
+      <nav class="tab-nav" id="tabs" role="tablist" aria-label="Privacy Shield sections"></nav>
+      <div id="rail"></div>
+    </div>
+    <div>
+      <div id="view-config" role="tabpanel" aria-labelledby="tab-config"></div>
+      <div id="view-activity" role="tabpanel" aria-labelledby="tab-activity" hidden></div>
+      <div id="view-advanced" role="tabpanel" aria-labelledby="tab-advanced" hidden></div>
+    </div>
   </main>
   <noscript><p>This page needs JavaScript. It loads nothing from the internet.</p></noscript>
   <footer class="foot"><span>AI Privacy Kit ({DASHBOARD_SCHEMA_VERSION})</span><span>This page loads nothing from the internet.</span></footer>

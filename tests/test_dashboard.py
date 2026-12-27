@@ -318,7 +318,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             " const text = html.replace(/<[^>]*>/g, ' ');"
             " assert.ok(!/undefined|\\[object|NaN|\\bnull\\b/.test(text), name + ': ' + (/.{60}(undefined|\\[object|NaN|\\bnull\\b).{60}/s.exec(text) || [''])[0]);"
             " return html; }",
-            "const VIEWS = { config: config, activity: activity, advanced: advanced, setup: setupRows };",
+            "const VIEWS = { configRail: configRail, config: config, activityRail: activityRail, activity: activity, advancedRail: advancedRail, advanced: advanced, setup: setupRows };",
             "function every() { return Object.keys(VIEWS).map(k => clean(k, VIEWS[k]())).join('\\n'); }",
             *asserts,
         )
@@ -343,18 +343,59 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_three_tabs_and_a_clean_header(self) -> None:
         tabs = _js_block("var TABS = [", "];")
-        self.assertEqual(re.findall(r'\["(\w+)", "(\w+)", \w+\]', tabs), [("config", "Configuration"), ("activity", "Activity"), ("advanced", "Advanced")])
+        self.assertEqual(re.findall(r'\["(\w+)", "(\w+)", (\w+), (\w+)\]', tabs), [("config", "Configuration", "config", "configRail"), ("activity", "Activity", "activity", "activityRail"), ("advanced", "Advanced", "advanced", "advancedRail")])
         self.assertEqual(re.findall(r'<div id="view-(\w+)" role="tabpanel"', self.demo), ["config", "activity", "advanced"])
         self.assertIn("<h1>Privacy Shield</h1>", self.demo)
         header = _js_block('draw("header-actions"', ";\n")
         self.assertEqual(re.findall(r'act\("(\w+)"\)', header), ["setup", "agentprompt", "theme"])
-        for text in (">Set up</button>", "Set up with my AI agent"):
-            self.assertIn(text, header)
+        self.assertIn('id="setup-open"\' + act("setup") + \'>Quick-start</button>', header)
+        self.assertIn("Set up with my AI agent", header)
+        self.assertNotIn(">Set up</button>", self.demo)
         for old in ("Full Sandbox on", "level-chip", "Edit with AI agent", "Pending edits", "Fold all", "Hide the map", "What changed", ">Models<", "goToModel"):
             self.assertNotIn(old, self.demo)
-        self.assertIn(".reading { max-width: 820px; margin-inline: auto; }", self.demo)
-        for view in ("function activity() {", "function advanced() {"):
-            self.assertIn("return '<div class=\"reading\">", _js_block(view, "\n  }\n"))
+
+    def test_tabs_sit_below_the_header_line_in_one_sticky_left_column(self) -> None:
+        page = self.demo[self.demo.index('<header class="top">'):self.demo.index('<div class="veil"')]
+        marks = ['</header>', '<main class="workbench" id="workbench">', '<div class="rail">', 'id="tabs" role="tablist"', '<div id="rail"></div>', 'id="view-config"', 'id="view-activity"', 'id="view-advanced"', "</main>"]
+        places = [page.index(m) for m in marks]
+        self.assertEqual(places, sorted(places))
+        self.assertRegex(self.demo, r"header\.top \{[^}]*border-bottom: 1px solid var\(--border\)")
+        self.assertIn(".rail { position: sticky; top: 0; }", self.demo)
+        # One grid for all three tabs. No view brings its own width.
+        self.assertEqual(self.demo.count("workbench"), len(re.findall(r"\.workbench \{", self.demo)) + 3)
+        self.assertIn(".workbench { display: grid; grid-template-columns: 430px minmax(0, 1fr);", self.demo)
+        self.assertNotIn('class="reading"', self.demo)
+        # Below 980 px there is one column, and the tabs no longer stick.
+        narrow = self.demo[self.demo.index("@media (max-width: 979px) {"):]
+        narrow = narrow[:narrow.index("\n}\n")]
+        self.assertIn(".workbench { grid-template-columns: minmax(0, 1fr);", narrow)
+        self.assertIn(".rail { position: static; }", narrow)
+        # A tab switch from far down keeps the tabs in place.
+        self.assertIn('window.scrollTo(0, Math.min(window.scrollY, byId("workbench").offsetTop));', _js_block("    tab: function (v) {", "\n"))
+
+    def test_left_column_sums_up_activity_and_links_to_each_part_of_advanced(self) -> None:
+        self._views(
+            self.demo,
+            "const today_ = clean('activityRail', activityRail()), feed_ = clean('activity', activity());",
+            "assert.strictEqual(today_.split('<b>').length, 5);",
+            "for (const t of ['protected threads', 'details masked or removed', 'kept on this Mac', 'leak blocked', 'data-act=\"reload-activity\"', 'Secrets are never written to this log.']) assert.ok(today_.includes(t), t);",
+            "assert.ok(!/class=\"stats\"|reload-activity|never written to this log/.test(feed_), 'the summary is only on the left');",
+            "assert.ok(feed_.indexOf('class=\"filters\"') > 0 && feed_.indexOf('class=\"filters\"') < feed_.indexOf('class=\"feed\"'));",
+            # Every link has its part, in the same order and with the same name.
+            "const rail = clean('advancedRail', advancedRail()), page = clean('advanced', advanced());",
+            "const links = [...rail.matchAll(/<a href=\"#(part-\\w+)\" data-act=\"jump\" data-v=\"(\\d)\"[^>]*>([^<]+)</g)].map(m => [m[1], m[3]]);",
+            "assert.deepStrictEqual(links.map(l => l[1]), ['Access &#38; Blocked Apps', 'Power Controls', 'Local &#38; TEE Endpoints', 'Diagnostics &#38; Bug Report']);",
+            "assert.deepStrictEqual([...page.matchAll(/<section class=\"adv\" id=\"(part-\\w+)\".*?<h3 class=\"part-t\"[^>]*>([^<]+)</g)].map(m => [m[1], m[2]]), links);",
+            "U.spy = 3; assert.ok(/data-v=\"3\" aria-current=\"true\"/.test(advancedRail())); U.spy = 1;",
+            # The summary follows the settings.
+            "const facts = () => [...advancedRail().matchAll(/<dt>([^<]+)<\\/dt><dd><span[^>]*>([^<]+)</g)].map(m => m[2]);",
+            "C.settings.default_engine = 'frontier_masked'; C.settings.lockdown = false; C.settings.browser_desktop_access_mode = 'ask_first'; C.settings.encrypt_pseudonym_maps = true;",
+            "folders.items = [{ project_id: 'a', encrypted: true }, { project_id: 'b', encrypted: true }]; assert.deepStrictEqual(facts(), ['Frontier (Masked)', 'Ask first', 'Encrypted', '2 folders']);",
+            "folders.items[1].encrypted = false; C.settings.default_engine = 'tee_or_zdr'; C.settings.browser_desktop_access_mode = 'blocklist'; assert.deepStrictEqual(facts(), ['Private Cloud AI (TEE)', 'Blocklist', '1 folder not encrypted', '2 folders']);",
+            "folders.items = []; C.settings.lockdown = true; C.settings.browser_desktop_access_mode = 'allowlist_only'; C.settings.encrypt_pseudonym_maps = false; assert.deepStrictEqual(facts(), ['Local AI only', 'Allowlist only', 'Not encrypted', 'None yet']);",
+        )
+        # A saved copy holds no folders and no lists, and it says so.
+        self._views(render_dashboard_html([]), "assert.ok(advancedRail().includes('Not in this copy') && advancedRail().includes('A shared copy does not show your lists'));")
 
     def test_preview_badge_shows_only_without_a_live_token(self) -> None:
         self.assertIn('title="Synthetic Demo Data. Nothing you change here is saved.">Preview</span>', self.demo)
@@ -490,6 +531,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "C.settings.private_files_mode = 'tee_or_zdr'; C.settings.tee_provider = 'tinfoil'; U.tee = 'ok|' + teeKey();",
             "const remoteS2 = stage2(); const setupHtml = setupRows();",
             "assert.ok(setupHtml.includes('on the host Mac') && !setupHtml.includes('on this Mac'));",
+            "assert.ok(activityRail().includes('kept on the host Mac') && !activityRail().includes('on this Mac'));",
             "assert.ok(remoteS2.includes('The host Mac encrypts private files') && !remoteS2.includes('This Mac encrypts'), 'remote stage2 TEE should say The host Mac');",
             "assert.ok(setupHtml.includes('The host Mac encrypts them first') && !setupHtml.includes('This Mac encrypts'), 'remote setup TEE should say The host Mac');",
         )
@@ -515,8 +557,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "const nav = html.slice(html.indexOf('id=\"stage-nav\"'), html.indexOf('</nav>'));",
             "assert.deepStrictEqual([...nav.matchAll(/>(\\d [^<]+)<\\/a>/g)].map(m => m[1]), ['1 Masking', '2 Folders', '3 Safe Tools', '4 Agents &#38; Guard', '5 Review &#38; Apply']);",
             "assert.strictEqual(html.split('<section class=\"stage\"').length, 6);",
-            "assert.strictEqual((html.match(/<g class=\"node/g) || []).length, 5);",
-            "assert.ok(!/data-v=\"models\"|Fold all|Pending edits|Code repo|Notes vault|Read-only link/.test(html));",
+            "assert.strictEqual((configRail().match(/<g class=\"node/g) || []).length, 5); assert.ok(!html.includes('<g class=\"node'));",
+            "assert.ok(!/data-v=\"models\"|Fold all|Pending edits|Code repo|Notes vault|Read-only link/.test(configRail() + html));",
             # Stage 4 only reports. These choices are not part of the page.
             "const four = stage4(); assert.ok(!/role=\"switch\"|class=\"seg/.test(four));",
             "assert.ok(!/Ask before the Sandbox|Allow subagents|Default Engine|Execution Lane/i.test(four));",
@@ -703,7 +745,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "thread('c', { kept_local_turns: 1, thread_url: 't3-thread://env/thread-1' }),"
             "thread('d', { last_at: '2026-01-02T10:00:00Z', reversibly_masked: { toString: 4 } })] };",
             "const html = clean('activity', activity());",
-            "assert.ok(html.includes('>Protected today</h2>') && html.includes('1 secret blocked') && html.includes('2 names masked'));",
+            "assert.ok(activityRail().includes('>Protected today</h2>') && html.includes('1 secret blocked') && html.includes('2 names masked'));",
             "assert.deepStrictEqual(today(), { threads: 3, items: 3, local: 1, blocked: 1 });",
             "assert.strictEqual(html.split('Open thread \\u2197').length, 3); assert.ok(html.includes('href=\"t3-thread://env/thread-1\"') && !html.includes('javascript:'));",
             "assert.ok(html.includes('[PERSON_1]') && !html.includes('Casey Sample'), 'the feed shows stand-ins, never the real value');",
