@@ -15,7 +15,7 @@ Security & privacy invariants:
 - Streaming-safe `StreamingTextRehydrator` restoring reversible tokens and mirror relpaths across
   arbitrary chunk splits while NEVER restoring hard-redacted `[SECRET_REDACTED]`/`[IBAN_REDACTED]`.
 - Optional env-only `AI_PRIVACY_KIT_MCP_COMMAND` validated fail-closed (`is_absolute()`, `O_NOFOLLOW`,
-  regular file, owned by `os.geteuid()`, executable, `mode & 0o022 == 0`, zero control chars).
+  regular file, owned by `os.geteuid()` or root, executable, `mode & 0o022 == 0`, zero control chars).
 - Zero pathname `os.chmod` (`O_NOFOLLOW | O_NONBLOCK` + `os.fchmod` only), zero `shell=True`,
   and strict process-group termination (`start_new_session=True`, `os.killpg`) on timeout or disconnect.
 """
@@ -119,6 +119,7 @@ from .telemetry import (
     reject_symlinks,
     sanitize_audit_text,
     sanitize_error_code,
+    validate_executable_path_nofollow,
 )
 from .tool_restore import ToolProtocolError, parse_image_data_uri
 from .vision_reader import (
@@ -604,129 +605,29 @@ class StreamingTextRehydrator:
 
 
 def validate_custom_mcp_command(raw_command: str) -> Path:
-    """Strictly validate env-only `AI_PRIVACY_KIT_MCP_COMMAND` (`O_NOFOLLOW`, owner, perms).
+    """Strictly validate env-only `AI_PRIVACY_KIT_MCP_COMMAND` (`O_NOFOLLOW`, owner/root, perms).
 
     Requirements (fail closed on any violation):
     - Non-empty absolute path string with zero whitespace, control chars, shell metachars, or `..`.
     - Non-symlink regular file (`O_NOFOLLOW | O_NONBLOCK` + `fstat`).
-    - Owned by current effective UID (`os.geteuid()`).
+    - Owned by current effective UID (`os.geteuid()`) or root.
     - Executable by owner (`mode & 0o100 != 0` and `os.access(..., os.X_OK)`).
     - NOT group- or world-writable (`mode & 0o022 == 0`).
     """
-    if not isinstance(raw_command, str) or not raw_command:
-        raise SandboxBridgeSecurityError(
-            f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must be a non-empty absolute executable path.",
-            http_status=500,
-            error_type="server_error",
-            error_code="invalid_mcp_command",
-        )
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_command):
-        raise SandboxBridgeSecurityError(
-            f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must not contain control characters.",
-            http_status=500,
-            error_type="server_error",
-            error_code="invalid_mcp_command",
-        )
-    if any(ch.isspace() for ch in raw_command):
-        raise SandboxBridgeSecurityError(
-            f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must not contain whitespace.",
-            http_status=500,
-            error_type="server_error",
-            error_code="invalid_mcp_command",
-        )
-    if any(ch in _SHELL_METACHARS for ch in raw_command):
-        raise SandboxBridgeSecurityError(
-            f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must not contain shell metacharacters.",
-            http_status=500,
-            error_type="server_error",
-            error_code="invalid_mcp_command",
-        )
-    if raw_command.startswith("~"):
-        raise SandboxBridgeSecurityError(
-            f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must be an explicit absolute path (no '~').",
-            http_status=500,
-            error_type="server_error",
-            error_code="invalid_mcp_command",
-        )
-    path = Path(raw_command)
-    if not path.is_absolute():
-        raise SandboxBridgeSecurityError(
-            f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must be an absolute path.",
-            http_status=500,
-            error_type="server_error",
-            error_code="invalid_mcp_command",
-        )
-    if ".." in path.parts:
-        raise SandboxBridgeSecurityError(
-            f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must not contain '..' path segments.",
-            http_status=500,
-            error_type="server_error",
-            error_code="invalid_mcp_command",
-        )
     try:
-        reject_symlinks(path, error_cls=SandboxBridgeSecurityError, label=AI_PRIVACY_KIT_MCP_COMMAND_ENV)
-        parent_fd, leaf_name = open_parent_dir_nofollow(
-            path,
-            create_missing=False,
+        return validate_executable_path_nofollow(
+            raw_command,
             error_cls=SandboxBridgeSecurityError,
             label=AI_PRIVACY_KIT_MCP_COMMAND_ENV,
+            allow_root=True,
         )
-    except (SandboxBridgeSecurityError, FileNotFoundError, OSError) as exc:
+    except SandboxBridgeSecurityError as exc:
         raise SandboxBridgeSecurityError(
-            f"Invalid {AI_PRIVACY_KIT_MCP_COMMAND_ENV}: {exc}",
+            str(exc),
             http_status=500,
             error_type="server_error",
             error_code="invalid_mcp_command",
         ) from exc
-
-    try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        try:
-            fd = os.open(leaf_name, flags, dir_fd=parent_fd)
-        except OSError as exc:
-            raise SandboxBridgeSecurityError(
-                f"Refusing {AI_PRIVACY_KIT_MCP_COMMAND_ENV} (symlink or unreadable): {exc}",
-                http_status=500,
-                error_type="server_error",
-                error_code="invalid_mcp_command",
-            ) from exc
-        try:
-            st = os.fstat(fd)
-        finally:
-            os.close(fd)
-    finally:
-        os.close(parent_fd)
-
-    if not stat.S_ISREG(st.st_mode):
-        raise SandboxBridgeSecurityError(
-            f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must point to a regular file.",
-            http_status=500,
-            error_type="server_error",
-            error_code="invalid_mcp_command",
-        )
-    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-        raise SandboxBridgeSecurityError(
-            f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must be owned by the current user.",
-            http_status=500,
-            error_type="server_error",
-            error_code="invalid_mcp_command",
-        )
-    mode_bits = stat.S_IMODE(st.st_mode)
-    if (mode_bits & 0o022) != 0:
-        raise SandboxBridgeSecurityError(
-            f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must not be group- or world-writable.",
-            http_status=500,
-            error_type="server_error",
-            error_code="invalid_mcp_command",
-        )
-    if (mode_bits & 0o100) == 0 or not os.access(str(path), os.X_OK):
-        raise SandboxBridgeSecurityError(
-            f"{AI_PRIVACY_KIT_MCP_COMMAND_ENV} must be executable by the current user.",
-            http_status=500,
-            error_type="server_error",
-            error_code="invalid_mcp_command",
-        )
-    return Path(os.path.realpath(str(path)))
 
 
 def resolve_bridge_mcp_command(
@@ -763,6 +664,7 @@ def resolve_bridge_mcp_command(
         project_ids=project_ids,
         allow_edits=allow_edits,
         python_executable=python_executable,
+        env={},
     )
     return default_cmd, explicit_env
 

@@ -38,10 +38,12 @@ from .telemetry import (
     open_parent_dir_nofollow,
     reject_symlinks,
     sanitize_audit_text,
+    validate_executable_path_nofollow,
 )
 
 SERVICE_SCHEMA_VERSION = "privacy_service.v1"
 PROXY_SERVICE_IDENTITY = "ai-privacy-kit"
+AI_PRIVACY_KIT_MCP_COMMAND_ENV = "AI_PRIVACY_KIT_MCP_COMMAND"
 
 DEFAULT_PROXY_HOST = "127.0.0.1"
 DEFAULT_PROXY_PORT = 8787
@@ -232,6 +234,17 @@ def validate_service_port(port: int, *, min_port: int = MIN_SERVICE_PORT) -> int
             f"Port must be between {min_port} and {MAX_SERVICE_PORT}, got {port}."
         )
     return port
+
+
+def validate_service_mcp_command(raw_path: str) -> str:
+    """Strictly validate `--mcp-command` fail-closed (`O_NOFOLLOW | O_NONBLOCK`, owner/root, perms)."""
+    validated = validate_executable_path_nofollow(
+        raw_path,
+        error_cls=LauncherSecurityError,
+        label=AI_PRIVACY_KIT_MCP_COMMAND_ENV,
+        allow_root=True,
+    )
+    return str(validated)
 
 
 def format_loopback_base_url(host: str, port: int) -> str:
@@ -600,10 +613,14 @@ def build_launchagent_plist_bytes(
     control_cors_allowed_origins: Sequence[str] = (),
     control_cors_allow_tokenless_desktop: bool = False,
     path_entries: Sequence[str] | None = None,
+    mcp_command: str | None = None,
 ) -> bytes:
     """Generate a macOS LaunchAgent XML plist using stdlib `plistlib.dumps(...)`."""
     clean_label = _validate_service_label(label)
     service_path = build_safe_service_path(path_entries)
+    validated_mcp_command = (
+        validate_service_mcp_command(mcp_command) if mcp_command is not None else None
+    )
     clean_allowed_hosts = normalize_allowed_host_headers(allowed_host_headers)
     clean_cors_origins = normalize_control_cors_origins(control_cors_allowed_origins)
     if not isinstance(control_cors_allow_tokenless_desktop, bool):
@@ -656,10 +673,14 @@ def build_launchagent_plist_bytes(
         str(eff_log_dir / "gateway.stderr.log"), field_name="stderr_log"
     )
 
+    env_vars: dict[str, str] = {"PATH": service_path}
+    if validated_mcp_command is not None:
+        env_vars[AI_PRIVACY_KIT_MCP_COMMAND_ENV] = validated_mcp_command
+
     plist_obj: dict[str, Any] = {
         "Label": clean_label,
         "ProgramArguments": clean_args,
-        "EnvironmentVariables": {"PATH": service_path},
+        "EnvironmentVariables": env_vars,
         "RunAtLoad": True,
         "KeepAlive": True,
         "StandardOutPath": stdout_log,
@@ -702,11 +723,15 @@ def build_systemd_unit_text(
     control_cors_allowed_origins: Sequence[str] = (),
     control_cors_allow_tokenless_desktop: bool = False,
     path_entries: Sequence[str] | None = None,
+    mcp_command: str | None = None,
 ) -> str:
     """Generate a Linux `systemd --user` service unit for the local privacy proxy."""
     clean_host = validate_loopback_host(host)
     clean_port = validate_service_port(port)
     service_path = build_safe_service_path(path_entries)
+    validated_mcp_command = (
+        validate_service_mcp_command(mcp_command) if mcp_command is not None else None
+    )
 
     raw_py = python_executable if python_executable is not None else sys.executable
     _reject_control_chars(raw_py, field_name="python_executable")
@@ -741,7 +766,10 @@ def build_systemd_unit_text(
         control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
     )
     exec_start = " ".join(_systemd_quote(a) for a in exec_args)
-    env_path_line = _systemd_env_assignment("PATH", service_path)
+    env_lines = [_systemd_env_assignment("PATH", service_path)]
+    if validated_mcp_command is not None:
+        env_lines.append(_systemd_env_assignment(AI_PRIVACY_KIT_MCP_COMMAND_ENV, validated_mcp_command))
+    env_block = "\n".join(env_lines)
     return (
         "[Unit]\n"
         "Description=AI Privacy Kit Local Privacy Gateway\n"
@@ -749,7 +777,7 @@ def build_systemd_unit_text(
         "\n"
         "[Service]\n"
         "Type=simple\n"
-        f"{env_path_line}\n"
+        f"{env_block}\n"
         f"ExecStart={exec_start}\n"
         "Restart=on-failure\n"
         "RestartSec=3\n"
@@ -856,6 +884,7 @@ def write_launchagent_plist(
     label: str = DEFAULT_LAUNCHAGENT_LABEL,
     log_dir: Path | str | None = None,
     path_entries: Sequence[str] | None = None,
+    mcp_command: str | None = None,
 ) -> Path:
     """Atomically write a `0600` macOS LaunchAgent plist via `plistlib.dumps` and secure `0700`/`0600` log files (never runs launchctl)."""
     target = Path(plist_path).expanduser()
@@ -865,6 +894,7 @@ def write_launchagent_plist(
         label=label,
         log_dir=eff_log_dir,
         path_entries=path_entries,
+        mcp_command=mcp_command,
     )
     _ensure_secure_log_files(eff_log_dir)
     _write_secure_file_atomic(target, blob, mode=0o600, label="LaunchAgent plist")
@@ -1031,6 +1061,7 @@ def install_background_service(
     control_cors_allowed_origins: Sequence[str] = (),
     control_cors_allow_tokenless_desktop: bool = False,
     path_entries: Sequence[str] | None = None,
+    mcp_command: str | None = None,
     wait_for_health_s: float | None = None,
     health_probe_fn: Callable[[str, int], ProxyHealthResult] | None = None,
     conflict_probe_fn: Callable[[str, int], ProxyHealthResult] | None = None,
@@ -1040,6 +1071,9 @@ def install_background_service(
     clean_host = validate_loopback_host(host)
     clean_port = validate_service_port(port)
     clean_label = _validate_service_label(label)
+    validated_mcp_command = (
+        validate_service_mcp_command(mcp_command) if mcp_command is not None else None
+    )
     clean_allowed_hosts = normalize_allowed_host_headers(allowed_host_headers)
     clean_cors_origins = normalize_control_cors_origins(control_cors_allowed_origins)
     if not isinstance(control_cors_allow_tokenless_desktop, bool):
@@ -1074,6 +1108,7 @@ def install_background_service(
             control_cors_allowed_origins=clean_cors_origins,
             control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
             path_entries=path_entries,
+            mcp_command=validated_mcp_command,
         )
         content = blob.decode("utf-8")
         bootout_cmd = ("launchctl", "bootout", f"gui/{eff_uid}/{clean_label}")
@@ -1091,6 +1126,7 @@ def install_background_service(
             control_cors_allowed_origins=clean_cors_origins,
             control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
             path_entries=path_entries,
+            mcp_command=validated_mcp_command,
         )
         blob = content.encode("utf-8")
         eff_label = _validate_service_label(target.name or DEFAULT_SYSTEMD_UNIT_NAME)
@@ -1468,6 +1504,7 @@ def format_service_uninstall_result(result: ServiceUninstallResult) -> str:
 
 
 __all__ = [
+    "AI_PRIVACY_KIT_MCP_COMMAND_ENV",
     "ALLOWED_LOOPBACK_HOSTS",
     "DEFAULT_HEALTH_TIMEOUT_S",
     "DEFAULT_INSTALL_HEALTH_POLL_INTERVAL_S",
@@ -1506,6 +1543,7 @@ __all__ = [
     "probe_proxy_health",
     "uninstall_background_service",
     "validate_loopback_host",
+    "validate_service_mcp_command",
     "validate_service_port",
     "write_launchagent_plist",
 ]

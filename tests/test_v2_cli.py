@@ -4583,6 +4583,7 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                     "AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS",
                     "AI_PRIVACY_KIT_CONTROL_CORS_ORIGINS",
                     "AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP",
+                    "AI_PRIVACY_KIT_MCP_COMMAND",
                 )
             }
             with mock.patch.dict(os.environ, clean_env, clear=True):
@@ -4702,6 +4703,49 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
             ):
                 rc_svc_empty, _, _ = self._run_cli(["service", "install", "--dry-run"])
                 self.assertEqual(rc_svc_empty, 2)
+
+            # 5. `service install --dry-run --mcp-command ...` validates fail-closed and is explicit-flag-only
+            mcp_root = Path(tmp).resolve()
+            good_mcp = mcp_root / "custom_mcp_wrapper.sh"
+            fd_mcp = os.open(str(good_mcp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+            try:
+                os.write(fd_mcp, b"#!/bin/sh\necho ok\n")
+                os.fchmod(fd_mcp, 0o700)
+            finally:
+                os.close(fd_mcp)
+            resolved_mcp = str(good_mcp.resolve())
+
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc_mcp_ok, out_mcp_ok, err_mcp_ok = self._run_cli([
+                    "service", "install",
+                    "--dry-run", "--json",
+                    "--mcp-command", resolved_mcp,
+                ])
+                self.assertEqual(rc_mcp_ok, 0, err_mcp_ok)
+                mcp_content = json.loads(out_mcp_ok)["content"]
+                self.assertIn("AI_PRIVACY_KIT_MCP_COMMAND", mcp_content)
+                self.assertIn(resolved_mcp, mcp_content)
+
+                # Invalid --mcp-command fails closed with exit 2 even in --dry-run
+                for bad_mcp in ("relative/wrapper.sh", str(mcp_root / "missing.sh"), f"{resolved_mcp};id"):
+                    rc_mcp_bad, _, _ = self._run_cli([
+                        "service", "install",
+                        "--dry-run",
+                        "--mcp-command", bad_mcp,
+                    ])
+                    self.assertEqual(rc_mcp_bad, 2, f"Expected exit 2 for --mcp-command {bad_mcp!r}")
+
+            # Ambient shell AI_PRIVACY_KIT_MCP_COMMAND must NOT silently persist when --mcp-command is omitted
+            with mock.patch.dict(
+                os.environ,
+                {**clean_env, "AI_PRIVACY_KIT_MCP_COMMAND": resolved_mcp},
+                clear=True,
+            ):
+                rc_ambient, out_ambient, err_ambient = self._run_cli([
+                    "service", "install", "--dry-run", "--json",
+                ])
+                self.assertEqual(rc_ambient, 0, err_ambient)
+                self.assertNotIn("AI_PRIVACY_KIT_MCP_COMMAND", json.loads(out_ambient)["content"])
 
 
 class MirrorProgressAndBackgroundCliTests(unittest.TestCase):

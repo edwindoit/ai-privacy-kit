@@ -462,6 +462,86 @@ def open_parent_dir_nofollow(
     return cur_fd, abs_target.name
 
 
+_EXECUTABLE_PATH_SHELL_METACHARS: frozenset[str] = frozenset(";|&$`'\"()<>*?[]\\\n\r")
+
+
+def validate_executable_path_nofollow(
+    raw_path: str,
+    *,
+    error_cls: type[Exception] = TelemetrySecurityError,
+    label: str = "executable path",
+    allow_root: bool = True,
+) -> Path:
+    """Strictly validate an absolute executable path fail-closed (`O_NOFOLLOW | O_NONBLOCK` + `fstat`).
+
+    Requirements (fail closed on any violation):
+    - Non-empty string with zero control chars, zero whitespace, and zero shell metacharacters.
+    - Explicit absolute path (no `~`, no `..`, no trailing `/`).
+    - Non-symlink regular file (`reject_symlinks` + `open_parent_dir_nofollow` + `O_NOFOLLOW | O_NONBLOCK`).
+    - Owned by `os.geteuid()` (or root UID 0 when `allow_root=True`).
+    - NOT group- or world-writable (`mode & 0o022 == 0`).
+    - Executable (`mode & 0o100 != 0` and `os.access(..., os.X_OK)`).
+    """
+    if not isinstance(raw_path, str) or not raw_path:
+        raise error_cls(f"{label} must be a non-empty absolute executable path.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        raise error_cls(f"{label} must not contain control characters.")
+    if any(ch.isspace() for ch in raw_path):
+        raise error_cls(f"{label} must not contain whitespace.")
+    if any(ch in _EXECUTABLE_PATH_SHELL_METACHARS for ch in raw_path):
+        raise error_cls(f"{label} must not contain shell metacharacters.")
+    if raw_path.startswith("~"):
+        raise error_cls(f"{label} must be an explicit absolute path (no '~').")
+    if raw_path.endswith("/"):
+        raise error_cls(f"{label} must point to a regular file, not a directory.")
+
+    path = Path(raw_path)
+    if not path.is_absolute():
+        raise error_cls(f"{label} must be an absolute path.")
+    if ".." in path.parts or ".." in raw_path.split("/"):
+        raise error_cls(f"{label} must not contain '..' path segments.")
+
+    try:
+        reject_symlinks(path, error_cls=error_cls, label=label)
+        parent_fd, leaf_name = open_parent_dir_nofollow(
+            path,
+            create_missing=False,
+            error_cls=error_cls,
+            label=label,
+        )
+    except error_cls:
+        raise
+    except (FileNotFoundError, OSError) as exc:
+        raise error_cls(f"Invalid {label}: {exc}") from exc
+
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+        except OSError as exc:
+            raise error_cls(f"Refusing {label} (missing, symlink, or unreadable): {exc}") from exc
+        try:
+            st = os.fstat(fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+    if not stat.S_ISREG(st.st_mode):
+        raise error_cls(f"{label} must point to a regular file.")
+    if hasattr(os, "geteuid"):
+        allowed_uids = (os.geteuid(), 0) if allow_root else (os.geteuid(),)
+        if st.st_uid not in allowed_uids:
+            owner_desc = "the current user or root" if allow_root else "the current user"
+            raise error_cls(f"{label} must be owned by {owner_desc}.")
+    mode_bits = stat.S_IMODE(st.st_mode)
+    if (mode_bits & 0o022) != 0:
+        raise error_cls(f"{label} must not be group- or world-writable.")
+    if (mode_bits & 0o100) == 0 or not os.access(str(path), os.X_OK):
+        raise error_cls(f"{label} must be executable by the current user.")
+    return Path(os.path.realpath(str(path)))
+
+
 def _sanitize_nofollow_file_mode(mode: int, *, default: int = 0o600) -> int:
     """Strip setuid/setgid/sticky and group/other write bits; never widen beyond 0o755."""
     if isinstance(mode, bool) or not isinstance(mode, int):
@@ -2034,5 +2114,6 @@ __all__ = [
     "sanitize_tool_sink_decisions",
     "serialize_audit_entry",
     "utc_now_iso",
+    "validate_executable_path_nofollow",
     "verify_local_model_file",
 ]

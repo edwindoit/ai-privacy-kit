@@ -402,6 +402,7 @@ from .launcher import (
     probe_proxy_health,
     uninstall_background_service,
     validate_loopback_host,
+    validate_service_mcp_command,
     validate_service_port,
     write_launchagent_plist,
 )
@@ -1166,6 +1167,7 @@ __all__ = [
     "resolve_sandbox_bridge_model",
     "strip_airlock_model_prefix",
     "validate_custom_mcp_command",
+    "validate_service_mcp_command",
     "validate_service_port",
     "verify_local_model_file",
     "write_launchagent_plist",

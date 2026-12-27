@@ -28,6 +28,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from gateway.core import (  # noqa: E402
+    AI_PRIVACY_KIT_MCP_COMMAND_ENV,
     ContractValidationError,
     DEFAULT_INSTALL_HEALTH_POLL_INTERVAL_S,
     DEFAULT_INSTALL_HEALTH_WAIT_S,
@@ -50,6 +51,7 @@ from gateway.core import (  # noqa: E402
     probe_proxy_health,
     uninstall_background_service,
     validate_loopback_host,
+    validate_service_mcp_command,
     validate_service_port,
     write_launchagent_plist,
 )
@@ -1249,6 +1251,203 @@ class TestBackgroundServiceLifecycle(unittest.TestCase):
                     health_probe_fn="not-callable",  # type: ignore[arg-type]
                 )
 
+    def test_validate_service_mcp_command_and_service_definition_wiring(self) -> None:
+        def _write_exec(path: Path, mode: int) -> Path:
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+            try:
+                os.write(fd, b"#!/bin/sh\necho ok\n")
+                os.fchmod(fd, mode)
+            finally:
+                os.close(fd)
+            return path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            good = _write_exec(root / "custom_mcp.sh", 0o700)
+            self.assertEqual(validate_service_mcp_command(str(good)), str(good))
+
+            # Reject relative path, missing file, directory, tilde, empty, non-str, traversal
+            for bad in (
+                "",
+                "   ",
+                "relative/custom_mcp.sh",
+                "~/custom_mcp.sh",
+                str(root / "does_not_exist.sh"),
+                str(root),
+                f"{good}/",
+                f"{root}/../{root.name}/custom_mcp.sh",
+                None,
+            ):
+                with self.subTest(bad_mcp=bad):
+                    with self.assertRaises(LauncherSecurityError):
+                        validate_service_mcp_command(bad)  # type: ignore[arg-type]
+
+            # Reject symlink (leaf and ancestor)
+            leaf_sym = root / "mcp_link.sh"
+            leaf_sym.symlink_to(good)
+            with self.assertRaises(LauncherSecurityError):
+                validate_service_mcp_command(str(leaf_sym))
+
+            anc_dir = root / "real_dir"
+            anc_dir.mkdir()
+            anc_script = _write_exec(anc_dir / "tool.sh", 0o700)
+            anc_sym = root / "dir_link"
+            anc_sym.symlink_to(anc_dir)
+            with self.assertRaises(LauncherSecurityError):
+                validate_service_mcp_command(str(anc_sym / "tool.sh"))
+            self.assertEqual(validate_service_mcp_command(str(anc_script)), str(anc_script))
+
+            # Reject world-writable (0777), group-writable (0770), and non-executable (0600)
+            ww = _write_exec(root / "ww.sh", 0o777)
+            gw = _write_exec(root / "gw.sh", 0o770)
+            noexec = _write_exec(root / "noexec.sh", 0o600)
+            for bad_perm in (ww, gw, noexec):
+                with self.subTest(bad_perm=bad_perm.name):
+                    with self.assertRaises(LauncherSecurityError):
+                        validate_service_mcp_command(str(bad_perm))
+
+            # Reject leading/trailing/internal whitespace, control chars, and shell metacharacters
+            for bad_syntax in (
+                f" {good}",
+                f"{good} ",
+                f"{good} --extra",
+                f"{good}\n--extra",
+                f"{good}\r",
+                f"{good}\x00",
+                f"{good};id",
+                f"{good}|cat",
+                f"{good}&",
+                f"{good}$(id)",
+                f"{good}`id`",
+                f"{good}'",
+                f'{good}"',
+                f"{good}(x)",
+                f"{good}<x",
+                f"{good}>x",
+                f"{good}*",
+                f"{good}?",
+                f"{good}[0]",
+                f"{good}\\x",
+            ):
+                with self.subTest(bad_syntax=bad_syntax):
+                    with self.assertRaises(LauncherSecurityError):
+                        validate_service_mcp_command(bad_syntax)
+
+            # Reject wrong non-root UID, accept root UID (0) with 0755
+            real_fstat = os.fstat
+            with mock.patch("gateway.core.telemetry.os.fstat") as mock_fstat:
+                st_real = os.lstat(good)
+                wrong_uid = (os.geteuid() + 1000) if hasattr(os, "geteuid") else 99999
+                mock_fstat.return_value = os.stat_result(
+                    (
+                        st_real.st_mode,
+                        st_real.st_ino,
+                        st_real.st_dev,
+                        st_real.st_nlink,
+                        wrong_uid,
+                        st_real.st_gid,
+                        st_real.st_size,
+                        st_real.st_atime,
+                        st_real.st_mtime,
+                        st_real.st_ctime,
+                    )
+                )
+                with self.assertRaises(LauncherSecurityError):
+                    validate_service_mcp_command(str(good))
+
+                root_mode = stat.S_IFREG | 0o755
+                mock_fstat.return_value = os.stat_result(
+                    (
+                        root_mode,
+                        st_real.st_ino,
+                        st_real.st_dev,
+                        st_real.st_nlink,
+                        0,
+                        0,
+                        st_real.st_size,
+                        st_real.st_atime,
+                        st_real.st_mtime,
+                        st_real.st_ctime,
+                    )
+                )
+                self.assertEqual(validate_service_mcp_command(str(good)), str(good))
+            self.assertIs(os.fstat, real_fstat)
+
+            # LaunchAgent plist includes AI_PRIVACY_KIT_MCP_COMMAND when provided, omits when None
+            plist_none = plistlib.loads(
+                build_launchagent_plist_bytes(
+                    python_executable="/usr/bin/python3",
+                    log_dir=root / "logs",
+                )
+            )
+            self.assertNotIn(AI_PRIVACY_KIT_MCP_COMMAND_ENV, plist_none["EnvironmentVariables"])
+
+            plist_with = plistlib.loads(
+                build_launchagent_plist_bytes(
+                    python_executable="/usr/bin/python3",
+                    log_dir=root / "logs",
+                    mcp_command=str(good),
+                )
+            )
+            self.assertEqual(
+                plist_with["EnvironmentVariables"][AI_PRIVACY_KIT_MCP_COMMAND_ENV],
+                str(good),
+            )
+
+            # systemd unit includes Environment="AI_PRIVACY_KIT_MCP_COMMAND=..." when provided, omits when None
+            unit_none = build_systemd_unit_text(
+                python_executable="/usr/bin/python3",
+                log_dir=root / "logs",
+            )
+            self.assertNotIn(AI_PRIVACY_KIT_MCP_COMMAND_ENV, unit_none)
+
+            unit_with = build_systemd_unit_text(
+                python_executable="/usr/bin/python3",
+                log_dir=root / "logs",
+                mcp_command=str(good),
+            )
+            self.assertIn(
+                f'Environment="{AI_PRIVACY_KIT_MCP_COMMAND_ENV}={good}"',
+                unit_with,
+            )
+
+            # install_background_service dry-run wires mcp_command on macOS & Linux and fails closed on invalid path
+            res_mac = install_background_service(
+                dry_run=True,
+                platform_name="darwin",
+                service_file=root / "com.ai-privacy-kit.gateway.plist",
+                log_dir=root / "logs",
+                python_executable="/usr/bin/python3",
+                uid=501,
+                mcp_command=str(good),
+            )
+            parsed_mac = plistlib.loads(res_mac.content.encode("utf-8"))
+            self.assertEqual(
+                parsed_mac["EnvironmentVariables"][AI_PRIVACY_KIT_MCP_COMMAND_ENV],
+                str(good),
+            )
+
+            res_lin = install_background_service(
+                dry_run=True,
+                platform_name="linux",
+                service_file=root / "ai-privacy-kit.service",
+                log_dir=root / "logs",
+                python_executable="/usr/bin/python3",
+                mcp_command=str(good),
+            )
+            self.assertIn(
+                f'Environment="{AI_PRIVACY_KIT_MCP_COMMAND_ENV}={good}"',
+                res_lin.content,
+            )
+
+            with self.assertRaises(LauncherSecurityError):
+                install_background_service(
+                    dry_run=True,
+                    platform_name="darwin",
+                    uid=501,
+                    mcp_command=str(root / "missing.sh"),
+                )
+
 
 class TestPackagingAndAgentDocsSanity(unittest.TestCase):
     """Verify `pyproject.toml`, `MANIFEST.in`, `llms-install.md`, and `README.md` integrity."""
@@ -1328,10 +1527,11 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             "https://<host>.<tailnet>.ts.net:<port>/",
             "CGPreflightScreenCaptureAccess()",
             "launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway",
+            "sandbox-airlock-*",
+            "--mcp-command",
+            "AI_PRIVACY_KIT_MCP_COMMAND",
         ):
             self.assertIn(required, llms_install, f"llms-install.md missing required section/term: {required!r}")
-        for premature in ("AI_PRIVACY_KIT_MCP_COMMAND", "sandbox-airlock-*"):
-            self.assertNotIn(premature, llms_install)
         # The rules come before the first step.
         rules = [llms_install.index(h) for h in ("## Strict Safety Rules", "## How to Talk to the User", "### Step 1 ")]
         self.assertEqual(rules, sorted(rules))
@@ -1356,10 +1556,11 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             "bwrap --unshare-net",
             "--control-cors-origin t3code://app --control-cors-allow-tokenless-desktop",
             "[recommended,gliner]",
+            "sandbox-airlock-*",
+            "--mcp-command",
+            "AI_PRIVACY_KIT_MCP_COMMAND",
         ):
             self.assertIn(required, readme, f"README.md missing required quickstart item: {required!r}")
-        for premature in ("AI_PRIVACY_KIT_MCP_COMMAND", "sandbox-airlock-*"):
-            self.assertNotIn(premature, readme)
         for term in banned_terms:
             self.assertNotIn(term, readme)
         self.assertTrue((REPO_ROOT / "docs" / "custom-tools.md").is_file())

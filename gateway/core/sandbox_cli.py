@@ -69,9 +69,11 @@ from .telemetry import (
     open_dir_nofollow,
     read_regular_file_stat_nofollow,
     reject_symlinks,
+    validate_executable_path_nofollow,
 )
 
 SANDBOX_CLI_SCHEMA_VERSION = "sandbox_cli.v1"
+AI_PRIVACY_KIT_MCP_COMMAND_ENV = "AI_PRIVACY_KIT_MCP_COMMAND"
 SandboxCliName = Literal["claude", "codex"]
 VALID_SANDBOX_CLIS: tuple[str, ...] = ("claude", "codex")
 
@@ -840,6 +842,21 @@ def _build_boundary_prompt(
     )
 
 
+def _build_mcp_env(
+    *,
+    settings_path: Path | None,
+    mirrors_root: Path,
+    proposals_dir: Path,
+    audit_log_path: Path,
+) -> dict[str, str]:
+    return {
+        "AI_PRIVACY_KIT_SETTINGS_PATH": str(settings_path) if settings_path is not None else ":memory:",
+        "AI_PRIVACY_KIT_MIRRORS_ROOT": str(mirrors_root),
+        "AI_PRIVACY_KIT_PROPOSALS_DIR": str(proposals_dir),
+        "AI_PRIVACY_KIT_AUDIT_LOG_PATH": str(audit_log_path),
+    }
+
+
 def _build_mcp_command(
     *,
     settings_path: Path | None,
@@ -849,7 +866,22 @@ def _build_mcp_command(
     project_ids: Sequence[str],
     allow_edits: bool,
     python_executable: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[str, ...]:
+    source_env = os.environ if env is None else env
+    raw_custom = source_env.get(AI_PRIVACY_KIT_MCP_COMMAND_ENV)
+    if raw_custom is not None and raw_custom != "":
+        validated = validate_executable_path_nofollow(
+            raw_custom,
+            error_cls=SandboxCliSecurityError,
+            label=AI_PRIVACY_KIT_MCP_COMMAND_ENV,
+            allow_root=True,
+        )
+        custom_cmd: list[str] = [str(validated)]
+        if allow_edits:
+            custom_cmd.append("--allow-edits")
+        return tuple(custom_cmd)
+
     py = python_executable or sys.executable
     cmd: list[str] = [
         py,
@@ -2053,6 +2085,7 @@ def _build_plan_for_mounts(
     home_dir: Path,
     which_fn: Callable[[str], str | None],
     python_executable: str,
+    env: Mapping[str, str] | None = None,
 ) -> SandboxCliPlan:
     resolved_bin = which_fn(config.cli)
     cli_available = bool(resolved_bin)
@@ -2076,6 +2109,13 @@ def _build_plan_for_mounts(
         project_ids=project_ids,
         allow_edits=config.allow_edits,
         python_executable=python_executable,
+        env=env,
+    )
+    mcp_env = _build_mcp_env(
+        settings_path=config.settings_path,
+        mirrors_root=config.mirrors_root,
+        proposals_dir=config.proposals_dir,
+        audit_log_path=config.audit_log_path,
     )
 
     if config.cli == "claude":
@@ -2096,6 +2136,7 @@ def _build_plan_for_mounts(
             session_dir=session_dir,
             home_dir=home_dir,
             python_executable=python_executable,
+            mcp_env=mcp_env,
         )
         argv = _build_claude_argv(
             cli_binary=cli_binary,
@@ -2136,6 +2177,7 @@ def _build_plan_for_mounts(
         mcp_command=mcp_cmd,
         boundary_prompt=boundary_prompt,
         effort=config.effort,
+        mcp_env=mcp_env,
     )
     argv = _build_codex_argv(
         cli_binary=cli_binary,
@@ -2169,6 +2211,7 @@ def build_sandbox_cli_plan(
     platform_name: str | None = None,
     sandbox_exec_path: str = DEFAULT_SANDBOX_EXEC_PATH,
     home_dir: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     python_executable: str | None = None,
 ) -> SandboxCliPlan:
@@ -2200,6 +2243,7 @@ def build_sandbox_cli_plan(
         home_dir=eff_home,
         which_fn=eff_which,
         python_executable=eff_py,
+        env=env,
     )
 
 
@@ -2392,6 +2436,7 @@ def launch_sandbox_cli(
             platform_name=platform_name,
             sandbox_exec_path=sandbox_exec_path,
             home_dir=home_dir,
+            env=env,
             which_fn=which_fn,
             python_executable=python_executable,
         )
@@ -2474,6 +2519,7 @@ def launch_sandbox_cli(
                 home_dir=eff_home,
                 which_fn=eff_which,
                 python_executable=eff_py,
+                env=eff_env,
             )
 
             if config.cli == "claude":

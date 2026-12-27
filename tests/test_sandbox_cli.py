@@ -1290,5 +1290,154 @@ class CowEditStagingAndCleanupTests(unittest.TestCase):
             )
 
 
+class SandboxCliCustomMcpCommandTests(unittest.TestCase):
+    def _write_exec(self, path: Path, mode: int) -> Path:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        try:
+            os.write(fd, b"#!/bin/sh\necho ok\n")
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+        return path
+
+    def test_sandbox_cli_honors_valid_custom_mcp_command_and_sets_path_env(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            fx = _create_onboarded_fixture(tmp)
+            fake_sb = _make_fake_seatbelt(tmp)
+            fake_home = tmp / "fake_home"
+            fake_home.mkdir()
+            custom_mcp = self._write_exec(tmp / "custom_mcp.sh", 0o700)
+            resolved_mcp = str(custom_mcp.resolve())
+
+            expected_env = {
+                "AI_PRIVACY_KIT_SETTINGS_PATH": str(fx["settings_path"]),
+                "AI_PRIVACY_KIT_MIRRORS_ROOT": str(fx["mirrors_root"]),
+                "AI_PRIVACY_KIT_PROPOSALS_DIR": str(fx["proposals_dir"]),
+                "AI_PRIVACY_KIT_AUDIT_LOG_PATH": str(fx["audit_log"]),
+            }
+
+            # 1. Claude read-only + --allow-edits via os.environ
+            with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_MCP_COMMAND": resolved_mcp}):
+                cfg_ro = SandboxCliConfig(
+                    cli="claude",
+                    dry_run=True,
+                    settings_path=fx["settings_path"],
+                    mirrors_root=fx["mirrors_root"],
+                    proposals_dir=fx["proposals_dir"],
+                    audit_log_path=fx["audit_log"],
+                )
+                plan_ro = build_sandbox_cli_plan(
+                    cfg_ro,
+                    platform_name="darwin",
+                    sandbox_exec_path=str(fake_sb),
+                    home_dir=fake_home,
+                    which_fn=lambda name: f"/opt/homebrew/bin/{name}",
+                )
+                self.assertEqual(plan_ro.mcp_command, (resolved_mcp,))
+                assert plan_ro.claude_mcp_config is not None
+                srv_ro = plan_ro.claude_mcp_config["mcpServers"]["privacy_shield"]
+                self.assertEqual(srv_ro["command"], resolved_mcp)
+                self.assertEqual(srv_ro["args"], [])
+                self.assertEqual(srv_ro["env"], expected_env)
+
+                cfg_rw = SandboxCliConfig(
+                    cli="claude",
+                    allow_edits=True,
+                    dry_run=True,
+                    settings_path=fx["settings_path"],
+                    mirrors_root=fx["mirrors_root"],
+                    proposals_dir=fx["proposals_dir"],
+                    audit_log_path=fx["audit_log"],
+                )
+                plan_rw = build_sandbox_cli_plan(
+                    cfg_rw,
+                    platform_name="darwin",
+                    sandbox_exec_path=str(fake_sb),
+                    home_dir=fake_home,
+                    which_fn=lambda name: f"/opt/homebrew/bin/{name}",
+                )
+                self.assertEqual(plan_rw.mcp_command, (resolved_mcp, "--allow-edits"))
+                assert plan_rw.claude_mcp_config is not None
+                srv_rw = plan_rw.claude_mcp_config["mcpServers"]["privacy_shield"]
+                self.assertEqual(srv_rw["command"], resolved_mcp)
+                self.assertEqual(srv_rw["args"], ["--allow-edits"])
+                self.assertEqual(srv_rw["env"], expected_env)
+
+            # 2. Codex via explicit env= in launch_sandbox_cli dry_run
+            cfg_codex = SandboxCliConfig(
+                cli="codex",
+                allow_edits=True,
+                dry_run=True,
+                settings_path=fx["settings_path"],
+                mirrors_root=fx["mirrors_root"],
+                proposals_dir=fx["proposals_dir"],
+                audit_log_path=fx["audit_log"],
+            )
+            res_codex = launch_sandbox_cli(
+                cfg_codex,
+                platform_name="darwin",
+                sandbox_exec_path=str(fake_sb),
+                home_dir=fake_home,
+                env={"AI_PRIVACY_KIT_MCP_COMMAND": resolved_mcp},
+                which_fn=lambda name: f"/opt/homebrew/bin/{name}",
+            )
+            self.assertEqual(res_codex.plan.mcp_command, (resolved_mcp, "--allow-edits"))
+            assert res_codex.plan.codex_config_toml is not None
+            parsed = tomllib.loads(res_codex.plan.codex_config_toml)
+            codex_srv = parsed["mcp_servers"]["privacy_shield"]
+            self.assertEqual(codex_srv["command"], resolved_mcp)
+            self.assertEqual(codex_srv["args"], ["--allow-edits"])
+            self.assertEqual(codex_srv["env"], expected_env)
+
+    def test_sandbox_cli_fails_closed_on_invalid_custom_mcp_command(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            fx = _create_onboarded_fixture(tmp)
+            fake_sb = _make_fake_seatbelt(tmp)
+            fake_home = tmp / "fake_home"
+            fake_home.mkdir()
+            good = self._write_exec(tmp / "good.sh", 0o700)
+            sym = tmp / "sym.sh"
+            sym.symlink_to(good)
+            ww = self._write_exec(tmp / "ww.sh", 0o777)
+            gw = self._write_exec(tmp / "gw.sh", 0o770)
+            noexec = self._write_exec(tmp / "noexec.sh", 0o600)
+
+            cfg = SandboxCliConfig(
+                cli="claude",
+                dry_run=True,
+                settings_path=fx["settings_path"],
+                mirrors_root=fx["mirrors_root"],
+                proposals_dir=fx["proposals_dir"],
+                audit_log_path=fx["audit_log"],
+            )
+
+            for bad_cmd in (
+                "relative/mcp.sh",
+                str(tmp / "missing.sh"),
+                str(sym),
+                str(ww),
+                str(gw),
+                str(noexec),
+                f" {good}",
+                f"{good} --extra",
+                f"{good};id",
+                f"{good}|cat",
+                f"{good}$(id)",
+                "   ",
+            ):
+                with self.subTest(bad_cmd=bad_cmd):
+                    with self.assertRaises(SandboxCliSecurityError):
+                        build_sandbox_cli_plan(
+                            cfg,
+                            platform_name="darwin",
+                            sandbox_exec_path=str(fake_sb),
+                            home_dir=fake_home,
+                            env={"AI_PRIVACY_KIT_MCP_COMMAND": bad_cmd},
+                            which_fn=lambda name: f"/opt/homebrew/bin/{name}",
+                        )
+
+
 if __name__ == "__main__":
     unittest.main()

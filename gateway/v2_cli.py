@@ -2166,6 +2166,15 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         ),
     )
     svc_install.add_argument(
+        "--mcp-command",
+        default=None,
+        dest="mcp_command",
+        help=(
+            "Optional absolute path to a custom local Safe Tools MCP wrapper executable "
+            "(explicit flag only; validated fail-closed and stored as AI_PRIVACY_KIT_MCP_COMMAND)."
+        ),
+    )
+    svc_install.add_argument(
         "--dry-run",
         action="store_true",
         help="Print generated service definition and commands without writing files or invoking launchctl/systemctl.",
@@ -5886,6 +5895,7 @@ def _run_service(args: argparse.Namespace) -> int:
             allowed_host_headers=allowed_host_headers,
             control_cors_allowed_origins=control_cors_origins,
             control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
+            mcp_command=getattr(args, "mcp_command", None),
         )
         if as_json:
             print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
