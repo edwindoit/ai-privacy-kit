@@ -1165,6 +1165,13 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             self.assertLessEqual(len(re.findall(r"\?(?=\s|\*|$)", spoken)), 1, f"more than one question: {turn}")
         self.assertGreaterEqual(sum("(Recommended" in t for t in turns), 8)
 
+        # Cloud privacy is quiet: a check that passed is not a topic, and without open points the step does not exist.
+        cloud = steps[steps.index("### Step 4 "):steps.index("### Step 5 ")]
+        for rule in ("**Check this silently.**", "skip this whole step without a word", "Say nothing about it: no settings, no file paths", "`summary.cli_needs_fix_count` is more than 0", "privacy-kit retention --apply-cli", "Extra tips are optional."):
+            self.assertIn(rule, cloud)
+        for turn in re.findall(r"(?:^>.*\n?)+", cloud, re.M):
+            self.assertNotRegex(turn, r"~/|telemetry|settings\.json|config\.toml|privacy-kit")
+
         # Real names never go into the chat, and the safe copy is usable after connecting.
         self.assertIn("Never run `privacy-kit mirror diff`, `privacy-kit mirror apply`, or `privacy-kit proposals show` yourself.", steps)
         self.assertEqual(reference.count("privacy-kit mcp --allow-edits\n"), 2)

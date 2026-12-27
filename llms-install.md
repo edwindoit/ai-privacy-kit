@@ -126,25 +126,30 @@ If they want one, tell them the download size before you ask for approval, then 
 
 **If the user picks Private Cloud AI:** follow [Private Cloud AI](#private-cloud-ai-tee-providers). Ask for approval before you install `tinfoil-proxy`.
 
-### Step 4 — Lock Down Your Cloud AI Accounts
+### Step 4 — Stop Training on Your Chats
 
-**Do this quietly.** It only looks for signs of cloud AI on this computer. It changes nothing.
+**Check this silently.** It only looks for signs of cloud AI on this computer. It changes nothing.
 
 ```bash
 privacy-kit retention --check --json
 ```
 
-Use only the providers with `"connected": true`. If there are none, say so in one sentence and go to Step 5.
+Use only the providers with `"connected": true`. **Report only what still needs the user:**
 
-**First turn, only if `summary.cli_needs_fix_count` is more than 0:**
+- **Nothing to do:** no provider is connected, or each connected provider has `"checked": true` and a passing local check. Then skip this whole step without a word, and go straight to Step 5.
+- **A passing local check:** `cli_check.status` is `verified`, `not_installed`, or `manual_only`. Say nothing about it: no settings, no file paths, and not that it passed.
+- **`summary.cli_needs_fix_count` is more than 0:** take the "Local fix" turn first. If it is 0, go straight to the "Account settings" turn.
+- **`cli_check.status` is `needs_review` or `invalid_config`:** only the user can change that file (Safety Rule 2). Add one plain line from `cli_check.summary` to the "Account settings" turn.
 
-> Masking hides your details before they leave. But AI companies also keep what you send them, so let's make them keep less. I found one AI tool here that still sends usage data to its maker.
+**Local fix turn, only if something needs a fix:**
+
+> One AI tool on this computer still sends usage data to its maker.
 >
 > **Want me to turn that off? (Recommended: Yes)**
 
 After "yes", run `privacy-kit retention --apply-cli`. This command makes the change safely and is the only allowed way to do it (Safety Rule 2). Tell the user to restart open sessions of that tool later.
 
-**Next turn: the account settings.** Only the user can change these. Show a row only for a provider that you found:
+**Account settings turn.** Only the user can change these. Show one line for each connected provider that is not `"checked": true` yet, and nothing for the others:
 
 | `id` | Direct link | What to switch |
 |---|---|---|
@@ -155,18 +160,16 @@ After "yes", run `privacy-kit retention --apply-cli`. This command makes the cha
 | `cursor` | https://cursor.com/dashboard?tab=settings | Turn on "Privacy Mode" |
 | `grok` | https://grok.com (Profile, Settings, Data Controls) | Turn off "Improve the model", personalization, and link sharing |
 
-If the user pays for an API account, the `steps` in the output have an extra link for that.
-
 **Say:**
 
-> You use Claude and ChatGPT here. Two clicks each will stop them from training on your chats:
+> Two quick switches stop AI companies from training on your chats:
 >
-> - **Claude:** open https://claude.ai/settings/data-privacy-controls and turn off "Help improve Claude".
-> - **ChatGPT:** open https://chatgpt.com/#settings/DataControls and turn off "Improve the model for everyone".
->
-> They still keep short safety logs, so masking stays important.
+> - **Claude:** turn off "Help improve Claude" at https://claude.ai/settings/data-privacy-controls
+> - **ChatGPT:** turn off "Improve the model for everyone" at https://chatgpt.com/#settings/DataControls
 >
 > **Tell me when you are done, and I will tick them off. Or skip this for now. (Recommended: do it now, it takes a minute)**
+
+Extra tips are optional. Give them only when the user asks, for example about a paid API account: the `steps` in the output have the extra links.
 
 **Tick off only what the user says is done.** This command replaces the whole list, so also include each provider that already has `"checked": true`:
 
@@ -174,7 +177,7 @@ If the user pays for an API account, the `steps` in the output have an extra lin
 privacy-kit config set cloud_retention_checked_providers=claude,openai
 ```
 
-Then [reload the service](#reload-after-a-settings-change). The user can also select **Mark done** at http://127.0.0.1:8787/#retention.
+Then [reload the service](#reload-after-a-settings-change). The user can also tick the boxes at http://127.0.0.1:8787/#retention.
 
 ### Step 5 — Connect Your AI App
 
@@ -205,7 +208,7 @@ End with this short summary. Use the user's real folder name. Leave out what the
 >
 > - **Start a protected chat:** open a **new** chat in your AI app and begin with *"Use Privacy Shield to work on my Notes folder."* Chats without Privacy Shield can still open your real files, as before.
 > - **Approve edits:** your real files change only when you say so. To see the edits that wait for you, paste this into Terminal: `privacy-kit mirror diff --project notes`. To accept them: `privacy-kit mirror apply --project notes`.
-> - **Settings:** http://127.0.0.1:8787/ is your control page. **Cloud privacy** at the top shows which AI accounts still need a click.
+> - **Settings:** http://127.0.0.1:8787/ is your control page. **Agents & Guard** shows which AI accounts still need a click.
 >
 > Optional: for extra protection on a Mac, the free app LuLu (or Little Snitch) shows you which apps go online.
 
