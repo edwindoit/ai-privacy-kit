@@ -13697,6 +13697,158 @@ class CloudRetentionProxyTests(unittest.TestCase):
             self.assertNotIn(str(fake_home), err_409_text)
             self.assertEqual(json.loads(err_409_text)["error"]["code"], "corrupt_config")
 
+            # 9. Oversized (> 1 MiB) config file returns HTTP 409 file_too_large without leaking local path
+            (fake_home / ".claude" / "settings.json").write_bytes(b"{" + b" " * (1024 * 1024 + 64) + b"}")
+            st_big, _, raw_big = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/retention/apply-cli",
+                headers=auth_hdrs,
+                body=json.dumps({"provider_id": "claude"}).encode("utf-8"),
+            )
+            self.assertEqual(st_big, 409)
+            err_big_text = raw_big.decode("utf-8")
+            self.assertNotIn(str(fake_home), err_big_text)
+            self.assertEqual(json.loads(err_big_text)["error"]["code"], "file_too_large")
+
+    def test_retention_openrouter_zdr_gated_on_tee_provider_and_post_apply_detector_500(self) -> None:
+        from gateway.core.diagnostics import (
+            apply_local_cli_telemetry_lockdown,
+            detect_cloud_retention_status,
+        )
+
+        fake_home = self.root / "zdr_gate_home"
+        (fake_home / ".claude").mkdir(parents=True, mode=0o700)
+
+        def _fake_detector(*, checked_providers: Sequence[str] = (), zdr_enabled: bool = False) -> dict[str, Any]:
+            return detect_cloud_retention_status(
+                home_dir=fake_home,
+                env={},
+                checked_providers=checked_providers,
+                zdr_enabled=zdr_enabled,
+            )
+
+        def _fake_applier(provider_id: str) -> dict[str, Any]:
+            return apply_local_cli_telemetry_lockdown(provider_id, home_dir=fake_home)
+
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "zdr_gate_audit.jsonl",
+            control_settings_path=self.root / "zdr_gate_ctrl.json",
+        )
+        with PrivacyProxyServer(
+            cfg,
+            cloud_retention_detector=_fake_detector,
+            cloud_retention_applier=_fake_applier,
+        ) as srv:
+            auth_hdrs = {
+                "X-Privacy-Control-Token": srv.control_token,
+                "Content-Type": "application/json",
+            }
+
+            # 1. tee_provider="tinfoil" with openweight_zdr_enabled=True (default_engine="tee_or_zdr")
+            #    MUST NOT mark openrouter connected
+            st_set_tf, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers=auth_hdrs,
+                body=json.dumps({"default_engine": "tee_or_zdr", "tee_provider": "tinfoil"}).encode("utf-8"),
+            )
+            self.assertEqual(st_set_tf, 200)
+            st_ret_tf, _, raw_ret_tf = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/retention",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st_ret_tf, 200)
+            self.assertNotIn("openrouter", json.loads(raw_ret_tf.decode("utf-8"))["connected_provider_ids"])
+
+            st_state_tf, _, raw_state_tf = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+            self.assertEqual(st_state_tf, 200)
+            self.assertNotIn(
+                "openrouter",
+                json.loads(raw_state_tf.decode("utf-8"))["cloud_retention"]["connected_provider_ids"],
+            )
+
+            # 2. tee_provider="openrouter_tee" with openweight_zdr_enabled=True DOES mark openrouter connected
+            st_set_or, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers=auth_hdrs,
+                body=json.dumps({"default_engine": "tee_or_zdr", "tee_provider": "openrouter_tee"}).encode("utf-8"),
+            )
+            self.assertEqual(st_set_or, 200)
+            st_ret_or, _, raw_ret_or = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/retention",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st_ret_or, 200)
+            self.assertIn("openrouter", json.loads(raw_ret_or.decode("utf-8"))["connected_provider_ids"])
+
+            st_state_or, _, raw_state_or = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+            self.assertEqual(st_state_or, 200)
+            self.assertIn(
+                "openrouter",
+                json.loads(raw_state_or.decode("utf-8"))["cloud_retention"]["connected_provider_ids"],
+            )
+
+        # 3. Failing post-apply detector returns scrubbed HTTP 500 JSON (never drops connection / leaks paths)
+        secret_path = f"{self.root}/secret_user_dir/should_not_leak"
+        detect_calls = {"count": 0}
+
+        def _flaky_detector(*, checked_providers: Sequence[str] = (), zdr_enabled: bool = False) -> dict[str, Any]:
+            detect_calls["count"] += 1
+            if detect_calls["count"] >= 2:
+                raise RuntimeError(f"boom while reading {secret_path}")
+            return detect_cloud_retention_status(
+                home_dir=fake_home,
+                env={},
+                checked_providers=checked_providers,
+                zdr_enabled=zdr_enabled,
+            )
+
+        cfg_fail = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "post_apply_500_audit.jsonl",
+            control_settings_path=self.root / "post_apply_500_ctrl.json",
+        )
+        with PrivacyProxyServer(
+            cfg_fail,
+            cloud_retention_detector=_flaky_detector,
+            cloud_retention_applier=_fake_applier,
+        ) as srv_fail:
+            st_500, _, raw_500 = _http_raw_request(
+                "127.0.0.1",
+                srv_fail.port,
+                "POST",
+                "/v1/control/retention/apply-cli",
+                headers={
+                    "X-Privacy-Control-Token": srv_fail.control_token,
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({"provider_id": "all_connected"}).encode("utf-8"),
+            )
+            self.assertEqual(st_500, 500)
+            body_500 = raw_500.decode("utf-8")
+            self.assertNotIn(secret_path, body_500)
+            self.assertNotIn("Traceback", body_500)
+            parsed_500 = json.loads(body_500)
+            self.assertEqual(parsed_500["error"]["code"], "cloud_retention_failed")
+            self.assertEqual(parsed_500["error"]["type"], "server_error")
+            self.assertIn("RuntimeError", parsed_500["error"]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

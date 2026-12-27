@@ -4879,7 +4879,7 @@ def _run_setup_interactive(
             )
             retention = eff_ret_detect(
                 checked_providers=effective_settings.cloud_retention_checked_providers,
-                zdr_enabled=effective_settings.openweight_zdr_enabled,
+                zdr_enabled=effective_settings.openrouter_zdr_enabled,
             )
             connected_providers = [
                 p for p in (retention.get("providers") or ()) if isinstance(p, Mapping) and p.get("connected")
@@ -5209,7 +5209,7 @@ def _run_retention(
     settings_path = resolve_control_settings_path(getattr(args, "settings_path", None))
     persisted = _load_persisted_control_settings(settings_path)
     checked = persisted.cloud_retention_checked_providers if persisted is not None else ()
-    zdr_enabled = persisted.openweight_zdr_enabled if persisted is not None else False
+    zdr_enabled = persisted.openrouter_zdr_enabled if persisted is not None else False
     as_json = bool(getattr(args, "json", False))
     apply_cli = bool(getattr(args, "apply_cli", False))
     provider_target = str(getattr(args, "provider", "all_connected") or "all_connected").strip().lower()

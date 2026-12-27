@@ -1455,37 +1455,6 @@ def _validate_desktop_blocked_apps(raw: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _validate_cloud_retention_checked_providers(raw: Any) -> tuple[str, ...]:
-    """Validate `cloud_retention_checked_providers` fail-closed against the provider allowlist."""
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
-        raise ControlCenterValidationError(
-            "cloud_retention_checked_providers must be a sequence of provider IDs."
-        )
-    if len(raw) > MAX_CLOUD_RETENTION_CHECKED_PROVIDERS:
-        raise ControlCenterValidationError(
-            "cloud_retention_checked_providers exceeds maximum of "
-            f"{MAX_CLOUD_RETENTION_CHECKED_PROVIDERS} entries."
-        )
-    seen: set[str] = set()
-    for item in raw:
-        if not isinstance(item, str):
-            raise ControlCenterValidationError(
-                "cloud_retention_checked_providers entries must be strings."
-            )
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
-            raise ControlCenterValidationError(
-                "cloud_retention_checked_providers entries must not contain control characters."
-            )
-        cleaned = item.strip().lower()
-        if cleaned not in _VALID_CLOUD_RETENTION_PROVIDER_ID_SET:
-            raise ControlCenterValidationError(
-                f"Unknown cloud_retention_checked_providers entry {item!r}; "
-                f"expected one of: {', '.join(VALID_CLOUD_RETENTION_PROVIDER_IDS)}."
-            )
-        seen.add(cleaned)
-    return tuple(sorted(seen))
-
-
 def _validate_desktop_allowed_apps(raw: Any, *, strict: bool = False) -> tuple[str, ...]:
     if raw is None:
         return ()
@@ -1675,6 +1644,11 @@ class ControlCenterSettings:
     def openweight_zdr_enabled(self) -> bool:
         """Derived legacy shim: True whenever `default_engine` or `private_files_mode` targets `'tee_or_zdr'`."""
         return self.default_engine == "tee_or_zdr" or self.private_files_mode == "tee_or_zdr"
+
+    @property
+    def openrouter_zdr_enabled(self) -> bool:
+        """True ONLY when ZDR/TEE is enabled and `tee_provider == 'openrouter_tee'`."""
+        return bool(self.openweight_zdr_enabled and self.tee_provider == "openrouter_tee")
 
     @property
     def tee_trust_level(self) -> TeeTrustLevel:

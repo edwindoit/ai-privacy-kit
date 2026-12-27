@@ -4324,6 +4324,27 @@ def _env_has_nonempty(env_map: Mapping[str, str], *var_names: str) -> bool:
     return False
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r} is not allowed.")
+
+
+def _loads_strict_cli_json(raw_bytes: bytes) -> Any:
+    return json.loads(
+        raw_bytes.decode("utf-8"),
+        parse_constant=_reject_non_finite_json_constant,
+    )
+
+
+def _is_max_bytes_security_error(exc: TelemetrySecurityError, *, config_display: str) -> bool:
+    msg = str(exc)
+    return msg.startswith(
+        (
+            f"{config_display} exceeds max_bytes ({_MAX_CLI_SETTINGS_BYTES})",
+            f"{config_display} exceeded max_bytes ({_MAX_CLI_SETTINGS_BYTES})",
+        )
+    )
+
+
 def _inspect_claude_cli(home: Path, *, installed_signal: bool) -> dict[str, Any]:
     config_display = "~/.claude/settings.json"
     if not installed_signal:
@@ -4352,7 +4373,23 @@ def _inspect_claude_cli(home: Path, *, installed_signal: bool) -> dict[str, Any]
                 f"{config_display} does not set Claude Code telemetry disable flags yet."
             ),
         }
-    except (TelemetrySecurityError, OSError):
+    except TelemetrySecurityError as exc:
+        if _is_max_bytes_security_error(exc, config_display=config_display):
+            return {
+                "supported": True,
+                "config_display": config_display,
+                "status": "invalid_config",
+                "can_auto_fix": False,
+                "summary": f"Refusing config file larger than 1 MiB at {config_display}.",
+            }
+        return {
+            "supported": True,
+            "config_display": config_display,
+            "status": "invalid_config",
+            "can_auto_fix": False,
+            "summary": f"Refusing symlink or unreadable config at {config_display}.",
+        }
+    except OSError:
         return {
             "supported": True,
             "config_display": config_display,
@@ -4362,7 +4399,7 @@ def _inspect_claude_cli(home: Path, *, installed_signal: bool) -> dict[str, Any]
         }
 
     try:
-        parsed = json.loads(raw_bytes.decode("utf-8"))
+        parsed = _loads_strict_cli_json(raw_bytes)
     except (UnicodeDecodeError, ValueError):
         return {
             "supported": True,
@@ -4439,7 +4476,23 @@ def _inspect_openai_codex_cli(home: Path, *, installed_signal: bool) -> dict[str
                 f"{config_display} not present; Codex [otel].log_user_prompt defaults to off."
             ),
         }
-    except (TelemetrySecurityError, OSError):
+    except TelemetrySecurityError as exc:
+        if _is_max_bytes_security_error(exc, config_display=config_display):
+            return {
+                "supported": True,
+                "config_display": config_display,
+                "status": "invalid_config",
+                "can_auto_fix": False,
+                "summary": f"Refusing config file larger than 1 MiB at {config_display}.",
+            }
+        return {
+            "supported": True,
+            "config_display": config_display,
+            "status": "invalid_config",
+            "can_auto_fix": False,
+            "summary": f"Refusing symlink or unreadable config at {config_display}.",
+        }
+    except OSError:
         return {
             "supported": True,
             "config_display": config_display,
@@ -4506,7 +4559,23 @@ def _inspect_google_gemini_cli(home: Path, *, installed_signal: bool) -> dict[st
             "can_auto_fix": True,
             "summary": f"{config_display} does not set telemetry.enabled = false yet.",
         }
-    except (TelemetrySecurityError, OSError):
+    except TelemetrySecurityError as exc:
+        if _is_max_bytes_security_error(exc, config_display=config_display):
+            return {
+                "supported": True,
+                "config_display": config_display,
+                "status": "invalid_config",
+                "can_auto_fix": False,
+                "summary": f"Refusing config file larger than 1 MiB at {config_display}.",
+            }
+        return {
+            "supported": True,
+            "config_display": config_display,
+            "status": "invalid_config",
+            "can_auto_fix": False,
+            "summary": f"Refusing symlink or unreadable config at {config_display}.",
+        }
+    except OSError:
         return {
             "supported": True,
             "config_display": config_display,
@@ -4516,7 +4585,7 @@ def _inspect_google_gemini_cli(home: Path, *, installed_signal: bool) -> dict[st
         }
 
     try:
-        parsed = json.loads(raw_bytes.decode("utf-8"))
+        parsed = _loads_strict_cli_json(raw_bytes)
     except (UnicodeDecodeError, ValueError):
         return {
             "supported": True,
@@ -4790,7 +4859,12 @@ def apply_local_cli_telemetry_lockdown(
         )
     except FileNotFoundError:
         raw_bytes = None
-    except TelemetrySecurityError:
+    except TelemetrySecurityError as exc:
+        if _is_max_bytes_security_error(exc, config_display=config_display):
+            raise CloudRetentionError(
+                f"Refusing config file larger than 1 MiB at {config_display}.",
+                code="file_too_large",
+            ) from None
         raise CloudRetentionError(
             f"Refusing symlink or non-regular config file at {config_display}.",
             code="symlink_refused",
@@ -4803,7 +4877,7 @@ def apply_local_cli_telemetry_lockdown(
 
     if raw_bytes is not None:
         try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
+            parsed = _loads_strict_cli_json(raw_bytes)
         except (UnicodeDecodeError, ValueError):
             raise CloudRetentionError(
                 f"Refusing to overwrite corrupt JSON in {config_display}.",
@@ -4852,7 +4926,7 @@ def apply_local_cli_telemetry_lockdown(
         applied_keys.append("telemetry.enabled")
         updated["telemetry"] = tel_obj
 
-    blob = (json.dumps(updated, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    blob = (json.dumps(updated, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
     try:
         atomic_write_nofollow(
             target,

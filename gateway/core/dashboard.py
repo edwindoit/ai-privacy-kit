@@ -1586,6 +1586,7 @@ def _sanitize_exported_value(value: Any, *, key_name: str = "") -> Any:
             if k_low == "cloud_retention":
                 # Which AI tools and accounts you have is private, so a shared copy keeps only the empty shape.
                 out[k] = {
+                    "schema_version": "cloud_retention.v1",
                     "connected_provider_ids": [],
                     "providers": [],
                     "summary": {"connected_total": 0, "connected_done": 0, "cli_needs_fix_count": 0},

@@ -2100,7 +2100,44 @@ class CloudDataRetentionTests(unittest.TestCase):
             self.assertEqual(ctx_bf.exception.code, "corrupt_config")
             self.assertEqual(bad_tel_path.read_text(encoding="utf-8"), '{"telemetry": "disabled"}\n')
 
-            # 5. Unsupported provider_id fails closed
+            # 5. Oversized (> 1 MiB) config file fails closed with distinct code="file_too_large"
+            home_large = root / "home_large"
+            (home_large / ".claude").mkdir(parents=True, mode=0o700)
+            large_path = home_large / ".claude" / "settings.json"
+            large_body = b"{" + b" " * (1024 * 1024 + 64) + b"}"
+            large_path.write_bytes(large_body)
+
+            st_large = detect_cloud_retention_status(home_dir=home_large, env={})
+            claude_large = next(p for p in st_large["providers"] if p["id"] == "claude")
+            self.assertEqual(claude_large["cli_check"]["status"], "invalid_config")
+            self.assertFalse(claude_large["cli_check"]["can_auto_fix"])
+            self.assertIn("larger than 1 MiB", claude_large["cli_check"]["summary"])
+            self.assertNotIn(str(root), claude_large["cli_check"]["summary"])
+
+            with self.assertRaises(CloudRetentionError) as ctx_large:
+                apply_local_cli_telemetry_lockdown("claude", home_dir=home_large)
+            self.assertEqual(ctx_large.exception.code, "file_too_large")
+            self.assertIn("larger than 1 MiB", str(ctx_large.exception))
+            self.assertNotIn(str(root), str(ctx_large.exception))
+            self.assertEqual(large_path.stat().st_size, len(large_body))
+
+            # 6. Non-standard JSON constants (NaN/Infinity) are rejected without overwriting
+            home_nan = root / "home_nan"
+            (home_nan / ".gemini").mkdir(parents=True, mode=0o700)
+            nan_path = home_nan / ".gemini" / "settings.json"
+            nan_body = '{"score": NaN}\n'
+            nan_path.write_text(nan_body, encoding="utf-8")
+
+            st_nan = detect_cloud_retention_status(home_dir=home_nan, env={})
+            google_nan = next(p for p in st_nan["providers"] if p["id"] == "google")
+            self.assertEqual(google_nan["cli_check"]["status"], "invalid_config")
+            self.assertFalse(google_nan["cli_check"]["can_auto_fix"])
+            with self.assertRaises(CloudRetentionError) as ctx_nan:
+                apply_local_cli_telemetry_lockdown("google", home_dir=home_nan)
+            self.assertEqual(ctx_nan.exception.code, "corrupt_config")
+            self.assertEqual(nan_path.read_text(encoding="utf-8"), nan_body)
+
+            # 7. Unsupported provider_id fails closed
             for bad_pid in ("openai", "openrouter", "unknown", "", 123):
                 with self.assertRaises(CloudRetentionError) as ctx_bad:
                     apply_local_cli_telemetry_lockdown(bad_pid, home_dir=home_corrupt)  # type: ignore[arg-type]

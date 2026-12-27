@@ -967,6 +967,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
                 shown = _page_payload(page)["control_state"]
                 self.assertEqual(shown["settings"]["cloud_retention_checked_providers"], [])
                 for status in (shown["cloud_retention"], shown["nested"]["Cloud_Retention"]):
+                    self.assertEqual(status["schema_version"], "cloud_retention.v1")
                     self.assertEqual((status["connected_provider_ids"], status["providers"], set(status["summary"].values())), ([], [], {0}))
                 self.assertNotIn("local_cli_dir", page)
                 self._views(page, "for (const html of [setupRows(), retentionCard()]) assert.ok(html.includes('A shared copy does not show which AI providers you use.') && !/data-act=\"ret|Nothing to set up| done</.test(html));")

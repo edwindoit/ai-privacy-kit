@@ -9032,7 +9032,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         try:
             raw = detector(
                 checked_providers=settings.cloud_retention_checked_providers,
-                zdr_enabled=settings.openweight_zdr_enabled,
+                zdr_enabled=settings.openrouter_zdr_enabled,
             )
             if isinstance(raw, Mapping):
                 return dict(raw)
@@ -9040,17 +9040,15 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             pass
         return self._empty_cloud_retention_payload()
 
-    def _handle_get_control_retention(self) -> None:
-        self._enforce_control_write_guard()
-        detector = self._resolve_diagnostics_runner("cloud_retention_detector")
-        if detector is None:
-            self._send_json(503, {"ok": False, "error": "cloud_retention_unavailable"})
-            return
-        settings = self._state.control_store.get()
+    def _invoke_cloud_retention_detector(
+        self,
+        detector: Callable[..., Any],
+        settings: ControlCenterSettings,
+    ) -> dict[str, Any]:
         try:
             status = detector(
                 checked_providers=settings.cloud_retention_checked_providers,
-                zdr_enabled=settings.openweight_zdr_enabled,
+                zdr_enabled=settings.openrouter_zdr_enabled,
             )
         except Exception as exc:
             raise _HttpRequestError(
@@ -9066,7 +9064,17 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "cloud_retention_failed",
                 "Invalid cloud retention status payload.",
             )
-        self._send_json(200, {"ok": True, **dict(status)})
+        return dict(status)
+
+    def _handle_get_control_retention(self) -> None:
+        self._enforce_control_write_guard()
+        detector = self._resolve_diagnostics_runner("cloud_retention_detector")
+        if detector is None:
+            self._send_json(503, {"ok": False, "error": "cloud_retention_unavailable"})
+            return
+        settings = self._state.control_store.get()
+        status = self._invoke_cloud_retention_detector(detector, settings)
+        self._send_json(200, {"ok": True, **status})
 
     def _handle_post_control_retention_apply_cli(self, payload: Mapping[str, Any]) -> None:
         allowed_keys = {"provider_id"}
@@ -9104,18 +9112,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         settings = self._state.control_store.get()
         targets: list[str]
         if pid == "all_connected":
-            try:
-                cur_status = detector(
-                    checked_providers=settings.cloud_retention_checked_providers,
-                    zdr_enabled=settings.openweight_zdr_enabled,
-                )
-            except Exception as exc:
-                raise _HttpRequestError(
-                    500,
-                    "server_error",
-                    "cloud_retention_failed",
-                    self._scrub_warning(f"Cloud retention check failed ({type(exc).__name__})."),
-                ) from exc
+            cur_status = self._invoke_cloud_retention_detector(detector, settings)
             targets = [
                 str(p["id"])
                 for p in (cur_status.get("providers") or ())
@@ -9143,7 +9140,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         "invalid_provider_id",
                         scrubbed or "Invalid provider_id.",
                     ) from exc
-                if err_code in ("symlink_refused", "corrupt_config") or isinstance(
+                if err_code in ("symlink_refused", "corrupt_config", "file_too_large") or isinstance(
                     exc, TelemetrySecurityError
                 ):
                     raise _HttpRequestError(
@@ -9161,16 +9158,13 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if isinstance(res, Mapping):
                 applied.append(dict(res))
 
-        updated_status = detector(
-            checked_providers=settings.cloud_retention_checked_providers,
-            zdr_enabled=settings.openweight_zdr_enabled,
-        )
+        updated_status = self._invoke_cloud_retention_detector(detector, settings)
         self._send_json(
             200,
             {
                 "ok": True,
                 "applied": applied,
-                "updated_status": dict(updated_status) if isinstance(updated_status, Mapping) else {},
+                "updated_status": updated_status,
             },
         )
 
