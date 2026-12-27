@@ -3600,6 +3600,138 @@ class RehydrationOracleAndDefaultHardRedactTests(unittest.TestCase):
                     self.assertEqual(mir_b64_hex_out, b64_hex_text)
                     self.assertEqual(mir_b64_hex_counts, {})
 
+    def test_encoded_known_pii_cache_zero_staleness_mid_session_and_thread_safety(self) -> None:
+        import base64
+        import concurrent.futures
+        import urllib.parse
+
+        session = AirlockSession(
+            "sess-cache-zero-staleness",
+            config=AirlockConfig(mode="typed_token", strict_outbound_leak_check=True),
+        )
+        # Turn 1 populates vault and warms the cached base KnownPiiIndex.
+        t1 = session.mask("Patient: Clara Vance arrived on time.")
+        self.assertNotIn("Clara Vance", t1.masked_text)
+        session.mask("Routine follow-up without any new entities.")
+
+        # Mid-session: add new mixed-case & non-ASCII entities via mask() AND direct vault insertion.
+        t2 = session.mask("Contact: Renée Müller approved the memo.")
+        self.assertNotIn("Renée Müller", t2.masked_text)
+        self.assertIn("Renée Müller", session.vault.real_to_mask)
+        session.vault.get_or_create("Zürich Analytics", "ORG")
+        session.vault.get_or_create("AcmeCorp", "ORG")
+
+        # Next mask() and verify_no_outbound_leaks() MUST immediately catch Base64, hex, and percent-encoded URLs.
+        b64_renee = base64.b64encode("note for RENÉE MÜLLER".encode("utf-8")).decode("ascii")
+        hex_zurich = "vendor zürich analytics".encode("utf-8").hex()
+        b64_zurich = base64.b64encode("ZÜRICH ANALYTICS".encode("utf-8")).decode("ascii")
+        pct_url_zurich = f"https://example.com/export?q={urllib.parse.quote(b64_zurich, safe='')}"
+
+        for label, payload in (
+            ("b64_unicode_mixed_case", f"Ref: {b64_renee}"),
+            ("hex_unicode", f"Dump: {hex_zurich}"),
+            ("pct_url_unicode", f"Link: {pct_url_zurich}"),
+        ):
+            with self.subTest(mid_session_catch=label):
+                res = session.mask(payload)
+                self.assertNotIn(b64_renee, res.masked_text)
+                self.assertNotIn(hex_zurich, res.masked_text)
+                self.assertNotIn(urllib.parse.quote(b64_zurich, safe=""), res.masked_text)
+                with self.assertRaises(AirlockSecurityError):
+                    session.verify_no_outbound_leaks(payload)
+
+        # Word-boundary non-match: 6+ char vaulted entity inside a larger identifier must NOT false-positive.
+        b64_nonmatch = base64.b64encode(b"prefixAcmeCorpsuffix").decode("ascii")
+        res_nonmatch = session.mask(f"Token: {b64_nonmatch}")
+        self.assertEqual(res_nonmatch.masked_text, f"Token: {b64_nonmatch}")
+
+        # Removing a vaulted mask invalidates the cached base index immediately.
+        acme_mask = session.vault.lookup_mask("AcmeCorp")
+        self.assertIsNotNone(acme_mask)
+        hex_acme = b"AcmeCorp".hex()
+        with self.assertRaises(AirlockSecurityError):
+            session.verify_no_outbound_leaks(f"Ref: {hex_acme}")
+        session.vault.remove_masks([acme_mask or ""])
+        self.assertEqual(session.mask(f"Ref: {hex_acme}").masked_text, f"Ref: {hex_acme}")
+
+        # Parallel thread-safety under concurrent mask(), verify_no_outbound_leaks(), and vault additions.
+        def _worker(idx: int) -> None:
+            ent = f"ParallelOrg{idx:03d} GmbH"
+            session.vault.get_or_create(ent, "ORG")
+            b64_ent = base64.b64encode(ent.encode("utf-8")).decode("ascii")
+            out = session.mask(f"Worker {idx} blob: {b64_ent} https://example.com/item/{idx}?a=1")
+            self.assertNotIn(b64_ent, out.masked_text)
+            with self.assertRaises(AirlockSecurityError):
+                session.verify_no_outbound_leaks(f"Raw leak {b64_ent}")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(_worker, i) for i in range(24)]
+            for fut in futures:
+                fut.result()
+
+    def test_performance_3000_vaulted_entries_25_urls_no_re_compile_storm(self) -> None:
+        import base64
+        import re
+        import time
+        from unittest import mock
+
+        session = AirlockSession(
+            "sess-perf-3000-vault",
+            config=AirlockConfig(mode="typed_token", strict_outbound_leak_check=True),
+        )
+        for i in range(3000):
+            session.vault.get_or_create(
+                f"EntityName{i:04d} Corp",
+                "ORG" if i % 2 == 0 else "PERSON",
+            )
+
+        urls = "\n".join(
+            f"- Link {i}: https://example.com/docs/page-{i}?tab=overview&ref=note%20{i}"
+            for i in range(25)
+        )
+        note = (
+            "# Weekly Architecture Summary\n\n"
+            "This note documents benign engineering milestones without raw secrets.\n\n"
+            f"{urls}\n\n"
+            "All checks green.\n"
+        )
+
+        # Warm the cached base index once, then verify mask() + verify_no_outbound_leaks()
+        # completes well under 0.5s with zero re.compile storm.
+        session.mask(note)
+
+        with mock.patch("re.compile", wraps=re.compile) as mock_compile:
+            t0 = time.perf_counter()
+            res = session.mask(note)
+            session.verify_no_outbound_leaks(res.masked_text, res.spans)
+            elapsed = time.perf_counter() - t0
+            compile_calls = mock_compile.call_count
+
+        self.assertLess(
+            elapsed,
+            0.5,
+            f"mask() + verify_no_outbound_leaks() with 3,000 vault entries + 25 URLs took {elapsed:.3f}s (>= 0.5s)",
+        )
+        self.assertLess(
+            compile_calls,
+            50,
+            f"Unexpected re.compile storm ({compile_calls} calls) during 3,000-entry mask + leak check",
+        )
+
+        # Verify an actual encoded vaulted PII hit in the same 25-URL note is still caught fast.
+        b64_hit = base64.b64encode(b"EntityName1500 Corp").decode("ascii")
+        note_with_hit = f"{note}\nEncoded ref: {b64_hit}\n"
+        with mock.patch("re.compile", wraps=re.compile) as mock_compile_hit:
+            t1 = time.perf_counter()
+            res_hit = session.mask(note_with_hit)
+            session.verify_no_outbound_leaks(res_hit.masked_text, res_hit.spans)
+            elapsed_hit = time.perf_counter() - t1
+            compile_calls_hit = mock_compile_hit.call_count
+
+        self.assertNotIn(b64_hit, res_hit.masked_text)
+        self.assertLess(elapsed_hit, 0.5)
+        self.assertLess(compile_calls_hit, 50)
+
 
 if __name__ == "__main__":
     unittest.main()

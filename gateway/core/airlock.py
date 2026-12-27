@@ -55,6 +55,7 @@ from ..redactor import (
 )
 from .encoded_scanner import (
     EncodedSecretHit,
+    KnownPiiIndex,
     format_encoded_secret_fingerprint,
     redact_encoded_secrets,
     scan_encoded_secrets,
@@ -1093,7 +1094,13 @@ def _detect_url_secret_spans(
     text: str,
     *,
     enable_encoded_scanner: bool = False,
-    known_pii_values: Mapping[str, str] | Sequence[tuple[str, str]] | Iterable[str] | None = None,
+    known_pii_values: (
+        KnownPiiIndex
+        | Mapping[str, str]
+        | Sequence[tuple[str, str]]
+        | Iterable[str]
+        | None
+    ) = None,
 ) -> list[EntitySpan]:
     """Detect userinfo, query/fragment auth params, and percent-encoded secrets inside URLs."""
     spans: list[EntitySpan] = []
@@ -1419,6 +1426,16 @@ class HeuristicEntityDetector:
             self._person_scorer = MultiLangPersonScorer(extra_known_names=norm_names)
             self._baked_extra_names = norm_names
         self._base_org_buckets, self._base_org_fallback = _build_extra_org_index(norm_orgs)
+        base_enc_pairs: list[tuple[str, str, int]] = []
+        for nm in norm_names:
+            if len(nm) >= 6:
+                base_enc_pairs.append((nm, "PERSON", 1))
+        for og in norm_orgs:
+            if len(og) >= 6:
+                base_enc_pairs.append((og, "ORG", 2))
+        self._base_encoded_known_pii: KnownPiiIndex | None = (
+            KnownPiiIndex._from_ranked(tuple(base_enc_pairs)) if base_enc_pairs else None
+        )
 
     def _detect_extra_known_org_spans(
         self,
@@ -1815,7 +1832,7 @@ class HeuristicEntityDetector:
             else bool(enable_encoded_scanner)
         )
         if run_encoded:
-            enc_known: list[tuple[str, str]] = []
+            overlay_enc: list[tuple[str, str, int]] = []
             if known_entities:
                 k_items = (
                     list(known_entities.items())
@@ -1824,14 +1841,30 @@ class HeuristicEntityDetector:
                 )
                 for raw_val, raw_lbl in k_items:
                     if isinstance(raw_val, str) and len(raw_val.strip()) >= 6:
-                        enc_known.append((raw_val.strip(), str(raw_lbl or "SECRET")))
-            for nm in (*self._extra_known_names, *extra_known_names):
-                if isinstance(nm, str) and len(nm.strip()) >= 6:
-                    enc_known.append((nm.strip(), "PERSON"))
-            for og in (*self._extra_known_orgs, *extra_known_orgs):
-                if isinstance(og, str) and len(og.strip()) >= 6:
-                    enc_known.append((og.strip(), "ORG"))
-            for hit in scan_encoded_secrets(text, known_pii_values=enc_known or None):
+                        overlay_enc.append((raw_val.strip(), str(raw_lbl or "SECRET"), 0))
+            if extra_known_names and not (
+                isinstance(extra_known_names, tuple)
+                and (extra_known_names is self._extra_known_names or extra_known_names == self._extra_known_names)
+            ):
+                for nm in extra_known_names:
+                    if isinstance(nm, str) and len(nm.strip()) >= 6:
+                        overlay_enc.append((nm.strip(), "PERSON", 1))
+            if extra_known_orgs and not (
+                isinstance(extra_known_orgs, tuple)
+                and (extra_known_orgs is self._extra_known_orgs or extra_known_orgs == self._extra_known_orgs)
+            ):
+                for og in extra_known_orgs:
+                    if isinstance(og, str) and len(og.strip()) >= 6:
+                        overlay_enc.append((og.strip(), "ORG", 2))
+            enc_known_index: KnownPiiIndex | None
+            if overlay_enc:
+                enc_known_index = KnownPiiIndex._from_ranked(
+                    tuple(overlay_enc),
+                    base=self._base_encoded_known_pii,
+                )
+            else:
+                enc_known_index = self._base_encoded_known_pii
+            for hit in scan_encoded_secrets(text, known_pii_values=enc_known_index):
                 spans.append(
                     EntitySpan(
                         start=hit.start,
@@ -2427,8 +2460,9 @@ class SessionVault:
         self._counters: dict[str, int] = {}
         # Tracks CSPRNG random numeric IDs (1000..99999) drawn without replacement per label.
         self._used_ids: dict[str, set[int]] = {}
-        # Monotonic counter bumped whenever entries are evicted/removed (keeps AirlockSession index synced).
+        # Monotonic counters bumped whenever entries are mutated or evicted (keeps AirlockSession indices synced).
         self._eviction_epoch: int = 0
+        self._mutation_epoch: int = 0
         # Active-turn LRU pinning: reference-counted per real_val + thread-local active pin stack.
         self._pinned_refcounts: dict[str, int] = {}
         self._thread_pins = threading.local()
@@ -2532,6 +2566,7 @@ class SessionVault:
                 removed += 1
         if removed:
             self._eviction_epoch += 1
+            self._mutation_epoch += 1
         return removed
 
     def _trim_to_max_entries_locked(self) -> int:
@@ -2551,6 +2586,7 @@ class SessionVault:
                 removed += 1
         if removed:
             self._eviction_epoch += 1
+            self._mutation_epoch += 1
         return removed
 
     @contextlib.contextmanager
@@ -2693,6 +2729,7 @@ class SessionVault:
             self._real_to_mask[val] = mask
             self._mask_to_real[mask] = val
             self._real_to_label[val] = label
+            self._mutation_epoch += 1
             if self.max_entries is not None:
                 self._pin_key_locked(val)
             return mask
@@ -2716,6 +2753,7 @@ class SessionVault:
                 removed += 1
             if removed:
                 self._eviction_epoch += 1
+                self._mutation_epoch += 1
         return removed
 
     def lookup_real(self, mask: str) -> str | None:
@@ -2771,6 +2809,7 @@ class SessionVault:
         vault._real_to_mask = OrderedDict(r2m)
         vault._mask_to_real = m2r
         vault._real_to_label = dict(data.get("real_to_label", {}))
+        vault._mutation_epoch = len(vault._real_to_label)
         vault._counters = {str(k): int(v) for k, v in dict(data.get("counters", {})).items()}
         vault._used_ids = {}
         for mask_val in m2r:
@@ -4190,6 +4229,14 @@ class AirlockSession:
         self._vault_word_index: dict[str, list[str]] = {}
         self._vault_fallback_entries: list[str] = []
         self._vault_pat_cache: dict[str, re.Pattern[str]] = {}
+        # Cached lazy `KnownPiiIndex` over `self.vault` + config seeded entities (zero staleness).
+        self._enc_base_index: KnownPiiIndex | None = None
+        self._enc_base_vault_ref: SessionVault | None = None
+        self._enc_base_eviction_epoch: int = -1
+        self._enc_base_mutation_epoch: int = -1
+        self._enc_base_vault_len: int = -1
+        self._enc_base_config_key: tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None = None
+        self._enc_base_vault_labels: dict[str, str] = {}
         self._rehydration_oracle_blocked_count: int = 0
         self._rehydration_warnings: list[dict[str, Any]] = []
 
@@ -4334,6 +4381,98 @@ class AirlockSession:
                         pairs.append((raw_val.strip(), lbl))
         return pairs
 
+    def _get_base_encoded_known_pii_index(self) -> tuple[KnownPiiIndex | None, dict[str, str]]:
+        """Return cached `(base_index, vault_real_to_label_snapshot)` synced with `self.vault` + `self.config`."""
+        cfg = self.config
+        config_key = (
+            cfg.disabled_mask_labels,
+            cfg.extra_known_names,
+            cfg.extra_known_orgs,
+        )
+        with self._lock:
+            vault = self.vault
+            with vault._lock:
+                eviction_epoch = vault._eviction_epoch
+                mutation_epoch = vault._mutation_epoch
+                vault_len = len(vault._real_to_label)
+                if (
+                    self._enc_base_vault_ref is vault
+                    and self._enc_base_eviction_epoch == eviction_epoch
+                    and self._enc_base_mutation_epoch == mutation_epoch
+                    and self._enc_base_vault_len == vault_len
+                    and self._enc_base_config_key == config_key
+                ):
+                    return self._enc_base_index, self._enc_base_vault_labels
+                r2l_snapshot = dict(vault._real_to_label)
+
+            disabled_labels = set(cfg.disabled_mask_labels)
+            ranked: list[tuple[str, str, int]] = []
+            for real_val, lbl in r2l_snapshot.items():
+                if len(real_val) >= 6 and lbl not in {"DATE", "AMOUNT"}:
+                    ranked.append((real_val, lbl, 0))
+            if "PERSON" not in disabled_labels:
+                for name in cfg.extra_known_names:
+                    if len(name) >= 6:
+                        ranked.append((name, "PERSON", 2))
+            if "ORG" not in disabled_labels:
+                for org in cfg.extra_known_orgs:
+                    if len(org) >= 6:
+                        ranked.append((org, "ORG", 2))
+
+            base_index = KnownPiiIndex._from_ranked(tuple(ranked)) if ranked else None
+            self._enc_base_index = base_index
+            self._enc_base_vault_ref = vault
+            self._enc_base_eviction_epoch = eviction_epoch
+            self._enc_base_mutation_epoch = mutation_epoch
+            self._enc_base_vault_len = vault_len
+            self._enc_base_config_key = config_key
+            self._enc_base_vault_labels = r2l_snapshot
+            return base_index, r2l_snapshot
+
+    def _get_encoded_known_pii_index(
+        self,
+        *,
+        extra_spans: Sequence[EntitySpan] = (),
+        known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+    ) -> KnownPiiIndex | None:
+        """Return a reusable `KnownPiiIndex` combining cached vault/seeded base + per-call extras."""
+        base_index, vault_labels = self._get_base_encoded_known_pii_index()
+        if not extra_spans and not known_entities:
+            return base_index
+        disabled_labels = set(self.config.disabled_mask_labels)
+        overlay: list[tuple[str, str, int]] = []
+        for sp in extra_spans:
+            if (
+                len(sp.text) >= 6
+                and sp.label not in {"DATE", "AMOUNT"}
+                and not sp.source.startswith("encoded_scanner:")
+                and (sp.label not in disabled_labels or sp.label in _HARD_LOCKED_MASK_LABELS)
+            ):
+                existing_lbl = vault_labels.get(sp.text)
+                if existing_lbl is not None and existing_lbl not in {"DATE", "AMOUNT"}:
+                    continue
+                overlay.append((sp.text, sp.label, 1))
+        if known_entities:
+            items = (
+                list(known_entities.items())
+                if isinstance(known_entities, Mapping)
+                else list(known_entities)
+            )
+            for raw_val, raw_lbl in items:
+                if isinstance(raw_val, str) and len(raw_val.strip()) >= 6:
+                    cleaned_val = raw_val.strip()
+                    lbl = str(raw_lbl or "SECRET").strip().upper()
+                    if lbl not in {"DATE", "AMOUNT"} and (
+                        lbl not in disabled_labels or lbl in _HARD_LOCKED_MASK_LABELS
+                    ):
+                        existing_lbl = vault_labels.get(cleaned_val)
+                        if existing_lbl is not None and existing_lbl not in {"DATE", "AMOUNT"}:
+                            continue
+                        overlay.append((cleaned_val, lbl, 3))
+        if not overlay:
+            return base_index
+        return KnownPiiIndex._from_ranked(tuple(overlay), base=base_index)
+
     def mask(
         self,
         text: str,
@@ -4472,11 +4611,11 @@ class AirlockSession:
 
         # Pure-stdlib encoded-secret & encoded vaulted/seeded PII scanner (Base64/Hex/dumps/arrays).
         if self.config.enable_encoded_scanner and text:
-            enc_known = self._collect_encoded_known_pii(
+            enc_known = self._get_encoded_known_pii_index(
                 extra_spans=merged,
                 known_entities=known_entities,
             )
-            encoded_hits = scan_encoded_secrets(text, known_pii_values=enc_known or None)
+            encoded_hits = scan_encoded_secrets(text, known_pii_values=enc_known)
             if encoded_hits:
                 encoded_spans: list[EntitySpan] = []
                 for hit in encoded_hits:
@@ -4737,12 +4876,12 @@ class AirlockSession:
                 "Outbound leak check failed: surviving labeled secret assignment detected in outbound payload."
             )
         enc_known_audit = (
-            self._collect_encoded_known_pii(extra_spans=masked_spans)
+            self._get_encoded_known_pii_index(extra_spans=masked_spans)
             if self.config.enable_encoded_scanner
-            else []
+            else None
         )
         if self.config.enable_encoded_scanner:
-            if scan_encoded_secrets(audit_text, known_pii_values=enc_known_audit or None):
+            if scan_encoded_secrets(audit_text, known_pii_values=enc_known_audit):
                 raise AirlockSecurityError(
                     "Outbound leak check failed: encoded secret or protected entity survived masking."
                 )
@@ -4752,7 +4891,7 @@ class AirlockSession:
             if _detect_url_secret_spans(
                 url_str,
                 enable_encoded_scanner=self.config.enable_encoded_scanner,
-                known_pii_values=enc_known_audit or None,
+                known_pii_values=enc_known_audit,
             ):
                 raise AirlockSecurityError(
                     "Outbound leak check failed: surviving sensitive URL credential or query token detected."
@@ -4779,12 +4918,12 @@ class AirlockSession:
                     "Outbound leak check failed: percent-decoded URL contains surviving secret or PII."
                 )
             if self.config.enable_encoded_scanner and (
-                scan_encoded_secrets(decoded_url, known_pii_values=enc_known_audit or None)
+                scan_encoded_secrets(decoded_url, known_pii_values=enc_known_audit)
                 or (
                     decoded_url_keep_plus != decoded_url
                     and scan_encoded_secrets(
                         decoded_url_keep_plus,
-                        known_pii_values=enc_known_audit or None,
+                        known_pii_values=enc_known_audit,
                     )
                 )
             ):

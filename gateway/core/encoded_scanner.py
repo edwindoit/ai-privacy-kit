@@ -32,9 +32,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import OrderedDict
 from dataclasses import dataclass
 import math
 import re
+import threading
 from typing import Iterable, Iterator, Mapping, Sequence
 import urllib.parse
 
@@ -59,6 +61,7 @@ DEFAULT_MAX_TOTAL_INSPECTED_BYTES = 4 * 1024 * 1024  # 4 MiB cheap pre-filter ce
 DEFAULT_MAX_RECURSION_DEPTH = 2
 DEFAULT_MIN_PRINTABLE_RATIO = 0.75
 MIN_KNOWN_PII_MATCH_LEN = 6
+DEFAULT_KNOWN_PII_PATTERN_CACHE_SIZE = 512
 
 _SAFE_ENCODING_TAG_RE = re.compile(r"[^a-z0-9_+-]+")
 _LINE_SPAN_RE = re.compile(r"[^\r\n]*\r?\n|[^\r\n]+")
@@ -406,51 +409,360 @@ def _has_verified_national_id(text: str, validators: frozenset[str]) -> bool:
     return False
 
 
-def _normalize_known_pii_entries(
-    known_pii_values: Mapping[str, str] | Sequence[tuple[str, str]] | Iterable[str] | None,
-) -> list[tuple[str, str, str, re.Pattern[str]]]:
-    """Compile case-insensitive boundary-safe patterns for vaulted/seeded values (len >= 6)."""
-    if not known_pii_values:
-        return []
-    pairs: list[tuple[str, str]] = []
-    if isinstance(known_pii_values, Mapping):
-        for raw_val, raw_lbl in known_pii_values.items():
-            if isinstance(raw_val, str):
-                pairs.append((raw_val, str(raw_lbl or "SECRET")))
-    else:
-        for item in known_pii_values:
-            if isinstance(item, str):
-                pairs.append((item, "SECRET"))
-            elif isinstance(item, (tuple, list)) and len(item) >= 2 and isinstance(item[0], str):
-                pairs.append((item[0], str(item[1] or "SECRET")))
+def _is_valid_known_pii_raw(raw_val: object) -> bool:
+    if not isinstance(raw_val, str):
+        return False
+    cleaned = raw_val.strip()
+    if len(cleaned) < MIN_KNOWN_PII_MATCH_LEN:
+        return False
+    if _REDACTED_PLACEHOLDER_RE.fullmatch(cleaned):
+        return False
+    return True
 
-    compiled: list[tuple[str, str, str, re.Pattern[str]]] = []
-    seen: set[str] = set()
-    for raw_val, raw_lbl in sorted(pairs, key=lambda pair: len(pair[0]), reverse=True):
-        cleaned = raw_val.strip()
-        if len(cleaned) < MIN_KNOWN_PII_MATCH_LEN:
-            continue
-        if _REDACTED_PLACEHOLDER_RE.fullmatch(cleaned):
-            continue
-        cf = cleaned.casefold()
-        if cf in seen:
-            continue
-        seen.add(cf)
-        norm_lbl = raw_lbl.strip().upper()
-        if norm_lbl not in _SUPPORTED_ENTITY_LABELS:
-            norm_lbl = "SECRET"
-        left_b = r"(?<!\w)" if (cleaned[0].isalnum() or cleaned[0] == "_") else ""
-        right_b = r"(?!\w)" if (cleaned[-1].isalnum() or cleaned[-1] == "_") else ""
-        pat = re.compile(f"{left_b}{re.escape(cleaned)}{right_b}", re.IGNORECASE)
-        compiled.append((cleaned, cf, norm_lbl, pat))
-    return compiled
+
+def _extract_raw_pair(item: object) -> tuple[str, str] | None:
+    if isinstance(item, str):
+        return (item, "SECRET")
+    if isinstance(item, (tuple, list)) and len(item) >= 2 and isinstance(item[0], str):
+        return (item[0], str(item[1] or "SECRET"))
+    return None
+
+
+class KnownPiiIndex:
+    """Lazy, thread-safe index of known vaulted/seeded PII values for encoded scanning.
+
+    Normalizes and deduplicates `(cleaned, cf, norm_lbl, left_b, right_b)` lazily on
+    the first decoded-plaintext inspection (zero normalization and zero `re.compile`
+    calls when scanned text contains no decoded candidates), and compiles boundary
+    regexes ONLY on demand when `cf in decoded_cf` holds (with a bounded LRU cache).
+
+    Wall-2 no-honeypot invariant: `__repr__` never exposes raw PII values.
+    """
+
+    def __init__(
+        self,
+        known_pii_values: (
+            KnownPiiIndex
+            | Mapping[str, str]
+            | Sequence[tuple[str, str]]
+            | Iterable[str]
+            | Iterable[tuple[str, str]]
+            | None
+        ) = None,
+        *,
+        base: KnownPiiIndex | None = None,
+        max_pattern_cache: int = DEFAULT_KNOWN_PII_PATTERN_CACHE_SIZE,
+    ) -> None:
+        if isinstance(max_pattern_cache, bool) or not isinstance(max_pattern_cache, int) or max_pattern_cache < 0:
+            raise ValueError("max_pattern_cache must be a non-negative integer.")
+        self._lock = threading.Lock()
+        self._max_pattern_cache: int = max_pattern_cache
+        self._pattern_cache: OrderedDict[tuple[str, str, str], re.Pattern[str]] = OrderedDict()
+        # Each normalized entry is `(raw_len, priority, cleaned, cf, norm_lbl, left_b, right_b)`.
+        self._entries: tuple[tuple[int, int, str, str, str, str, str], ...] | None = None
+        self._has_any_local: bool | None = None
+        self._raw_source: object = None
+        self._raw_ranked: tuple[tuple[str, str, int], ...] | None = None
+        self._raw_iter: Iterator[object] | None = None
+        self._raw_buf: list[object] | None = None
+        self._base: KnownPiiIndex | None = base
+
+        if isinstance(known_pii_values, KnownPiiIndex):
+            if base is None:
+                self._base = known_pii_values
+                self._entries = ()
+                self._has_any_local = False
+            else:
+                self._raw_source = known_pii_values
+        elif known_pii_values is None or isinstance(known_pii_values, (str, bytes, bytearray)):
+            self._entries = ()
+            self._has_any_local = False
+        elif isinstance(known_pii_values, (Mapping, list, tuple, set, frozenset)):
+            if not known_pii_values:
+                self._entries = ()
+                self._has_any_local = False
+            else:
+                self._raw_source = known_pii_values
+        else:
+            self._raw_iter = iter(known_pii_values)
+            self._raw_buf = []
+
+    @classmethod
+    def _from_ranked(
+        cls,
+        ranked_pairs: Sequence[tuple[str, str, int]],
+        *,
+        base: KnownPiiIndex | None = None,
+        max_pattern_cache: int = DEFAULT_KNOWN_PII_PATTERN_CACHE_SIZE,
+    ) -> KnownPiiIndex:
+        inst = cls(None, base=base, max_pattern_cache=max_pattern_cache)
+        if ranked_pairs:
+            inst._entries = None
+            inst._has_any_local = None
+            inst._raw_ranked = tuple(ranked_pairs)
+        return inst
+
+    @property
+    def is_materialized(self) -> bool:
+        return self._entries is not None
+
+    @property
+    def pattern_cache_size(self) -> int:
+        with self._lock:
+            return len(self._pattern_cache)
+
+    def __repr__(self) -> str:
+        entries = self._entries
+        count_str = str(len(entries)) if entries is not None else "lazy"
+        with self._lock:
+            cache_sz = len(self._pattern_cache)
+        return (
+            f"KnownPiiIndex(entries={count_str}, has_base={self._base is not None}, "
+            f"cached_patterns={cache_sz})"
+        )
+
+    def has_any(self) -> bool:
+        """Return True iff at least one valid known-PII entry exists without full materialization."""
+        if self._base is not None and self._base.has_any():
+            return True
+        entries = self._entries
+        if entries is not None:
+            return bool(entries)
+        cached = self._has_any_local
+        if cached is not None:
+            return cached
+        with self._lock:
+            if self._entries is not None:
+                return bool(self._entries)
+            if self._has_any_local is not None:
+                return self._has_any_local
+            if self._raw_ranked is not None:
+                for raw_val, _lbl, _prio in self._raw_ranked:
+                    if _is_valid_known_pii_raw(raw_val):
+                        self._has_any_local = True
+                        return True
+                self._raw_ranked = None
+                self._entries = ()
+                self._has_any_local = False
+                return False
+            src = self._raw_source
+            if isinstance(src, KnownPiiIndex):
+                found = src.has_any()
+                self._has_any_local = found
+                if not found:
+                    self._raw_source = None
+                    self._entries = ()
+                return found
+            if isinstance(src, Mapping):
+                for raw_val in src.keys():
+                    if _is_valid_known_pii_raw(raw_val):
+                        self._has_any_local = True
+                        return True
+                self._raw_source = None
+                self._entries = ()
+                self._has_any_local = False
+                return False
+            if isinstance(src, (list, tuple, set, frozenset)):
+                for item in src:
+                    pair = _extract_raw_pair(item)
+                    if pair is not None and _is_valid_known_pii_raw(pair[0]):
+                        self._has_any_local = True
+                        return True
+                self._raw_source = None
+                self._entries = ()
+                self._has_any_local = False
+                return False
+            if self._raw_iter is not None:
+                assert self._raw_buf is not None
+                for item in self._raw_iter:
+                    self._raw_buf.append(item)
+                    pair = _extract_raw_pair(item)
+                    if pair is not None and _is_valid_known_pii_raw(pair[0]):
+                        self._has_any_local = True
+                        return True
+                self._raw_iter = None
+                self._raw_buf = None
+                self._entries = ()
+                self._has_any_local = False
+                return False
+            self._entries = ()
+            self._has_any_local = False
+            return False
+
+    def __bool__(self) -> bool:
+        return self.has_any()
+
+    def _ensure_entries(self) -> tuple[tuple[int, int, str, str, str, str, str], ...]:
+        entries = self._entries
+        if entries is not None:
+            return entries
+        with self._lock:
+            if self._entries is not None:
+                return self._entries
+            pairs: list[tuple[str, str, int]] = []
+            if self._raw_ranked is not None:
+                for raw_val, raw_lbl, prio in self._raw_ranked:
+                    if isinstance(raw_val, str):
+                        pairs.append((raw_val, str(raw_lbl or "SECRET"), int(prio)))
+            elif isinstance(self._raw_source, KnownPiiIndex):
+                cur: KnownPiiIndex | None = self._raw_source
+                while cur is not None:
+                    for _rlen, prio, cleaned, _cf, norm_lbl, _lb, _rb in cur._ensure_entries():
+                        pairs.append((cleaned, norm_lbl, prio))
+                    cur = cur._base
+            elif isinstance(self._raw_source, Mapping):
+                for raw_val, raw_lbl in self._raw_source.items():
+                    if isinstance(raw_val, str):
+                        pairs.append((raw_val, str(raw_lbl or "SECRET"), 0))
+            elif isinstance(self._raw_source, (list, tuple, set, frozenset)):
+                for item in self._raw_source:
+                    pair = _extract_raw_pair(item)
+                    if pair is not None:
+                        pairs.append((pair[0], pair[1], 0))
+            elif self._raw_iter is not None or self._raw_buf is not None:
+                if self._raw_buf:
+                    for item in self._raw_buf:
+                        pair = _extract_raw_pair(item)
+                        if pair is not None:
+                            pairs.append((pair[0], pair[1], 0))
+                if self._raw_iter is not None:
+                    for item in self._raw_iter:
+                        pair = _extract_raw_pair(item)
+                        if pair is not None:
+                            pairs.append((pair[0], pair[1], 0))
+
+            pairs.sort(key=lambda item: (-len(item[0]), item[2]))
+            normalized: list[tuple[int, int, str, str, str, str, str]] = []
+            seen: set[str] = set()
+            for raw_val, raw_lbl, prio in pairs:
+                cleaned = raw_val.strip()
+                if len(cleaned) < MIN_KNOWN_PII_MATCH_LEN:
+                    continue
+                if _REDACTED_PLACEHOLDER_RE.fullmatch(cleaned):
+                    continue
+                cf = cleaned.casefold()
+                if cf in seen:
+                    continue
+                seen.add(cf)
+                norm_lbl = raw_lbl.strip().upper()
+                if norm_lbl not in _SUPPORTED_ENTITY_LABELS:
+                    norm_lbl = "SECRET"
+                left_b = r"(?<!\w)" if (cleaned[0].isalnum() or cleaned[0] == "_") else ""
+                right_b = r"(?!\w)" if (cleaned[-1].isalnum() or cleaned[-1] == "_") else ""
+                normalized.append((len(raw_val), prio, cleaned, cf, norm_lbl, left_b, right_b))
+
+            result = tuple(normalized)
+            self._has_any_local = bool(result)
+            self._raw_source = None
+            self._raw_ranked = None
+            self._raw_iter = None
+            self._raw_buf = None
+            self._entries = result
+            return result
+
+    def __len__(self) -> int:
+        if self._base is None:
+            return len(self._ensure_entries())
+        seen_cf: set[str] = set()
+        cur: KnownPiiIndex | None = self
+        while cur is not None:
+            for entry in cur._ensure_entries():
+                seen_cf.add(entry[3])
+            cur = cur._base
+        return len(seen_cf)
+
+    def _get_pattern(self, cleaned: str, left_b: str, right_b: str) -> re.Pattern[str]:
+        if self._max_pattern_cache <= 0:
+            return re.compile(f"{left_b}{re.escape(cleaned)}{right_b}", re.IGNORECASE)
+        key = (cleaned, left_b, right_b)
+        with self._lock:
+            pat = self._pattern_cache.get(key)
+            if pat is not None:
+                self._pattern_cache.move_to_end(key)
+                return pat
+        compiled = re.compile(f"{left_b}{re.escape(cleaned)}{right_b}", re.IGNORECASE)
+        with self._lock:
+            existing = self._pattern_cache.get(key)
+            if existing is not None:
+                self._pattern_cache.move_to_end(key)
+                return existing
+            self._pattern_cache[key] = compiled
+            while len(self._pattern_cache) > self._max_pattern_cache:
+                self._pattern_cache.popitem(last=False)
+        return compiled
+
+    def _best_match(
+        self,
+        decoded_text: str,
+        decoded_cf: str,
+    ) -> tuple[int, int, str] | None:
+        best: tuple[int, int, str] | None = None
+        if self._base is not None:
+            best = self._base._best_match(decoded_text, decoded_cf)
+        entries = self._ensure_entries()
+        for raw_len, prio, cleaned, cf, norm_lbl, left_b, right_b in entries:
+            if best is not None and (raw_len < best[0] or (raw_len == best[0] and prio >= best[1])):
+                break
+            if cf in decoded_cf:
+                pat = self._get_pattern(cleaned, left_b, right_b)
+                if pat.search(decoded_text):
+                    best = (raw_len, prio, norm_lbl)
+                    break
+        return best
+
+    def match(
+        self,
+        decoded_text: str,
+        *,
+        decoded_cf: str | None = None,
+    ) -> tuple[str, str, bool] | None:
+        """Return `('vaulted_pii', label, False)` if any indexed value matches `decoded_text`."""
+        if not decoded_text or len(decoded_text) < MIN_KNOWN_PII_MATCH_LEN:
+            return None
+        cf_text = decoded_text.casefold() if decoded_cf is None else decoded_cf
+        best = self._best_match(decoded_text, cf_text)
+        if best is None:
+            return None
+        return ("vaulted_pii", best[2], False)
+
+
+def compile_known_pii_index(
+    known_pii_values: (
+        KnownPiiIndex
+        | Mapping[str, str]
+        | Sequence[tuple[str, str]]
+        | Iterable[str]
+        | Iterable[tuple[str, str]]
+        | None
+    ),
+    *,
+    max_pattern_cache: int = DEFAULT_KNOWN_PII_PATTERN_CACHE_SIZE,
+) -> KnownPiiIndex:
+    """Return a reusable lazy `KnownPiiIndex` (pass-through if already a `KnownPiiIndex`)."""
+    if isinstance(known_pii_values, KnownPiiIndex):
+        return known_pii_values
+    return KnownPiiIndex(known_pii_values, max_pattern_cache=max_pattern_cache)
+
+
+def _normalize_known_pii_entries(
+    known_pii_values: (
+        KnownPiiIndex
+        | Mapping[str, str]
+        | Sequence[tuple[str, str]]
+        | Iterable[str]
+        | Iterable[tuple[str, str]]
+        | None
+    ),
+) -> KnownPiiIndex:
+    """Wrap or return a lazy `KnownPiiIndex` without eager per-entry `re.compile()`."""
+    return compile_known_pii_index(known_pii_values)
 
 
 def _inspect_decoded_plaintext(
     decoded_text: str,
     *,
     validators: frozenset[str],
-    compiled_known_pii: Sequence[tuple[str, str, str, re.Pattern[str]]],
+    compiled_known_pii: KnownPiiIndex | Sequence[tuple[str, str, str, re.Pattern[str]]] | None,
 ) -> tuple[str, str, bool] | None:
     """Inspect decoded text for verified Hard-Floor secrets or known vaulted/seeded PII.
 
@@ -482,9 +794,14 @@ def _inspect_decoded_plaintext(
     # 2. Vaulted or seeded known PII values (len >= 6, case-insensitive word-bounded).
     if compiled_known_pii:
         decoded_cf = decoded_text.casefold()
-        for _orig, cf, lbl, pat in compiled_known_pii:
-            if cf in decoded_cf and pat.search(decoded_text):
-                return ("vaulted_pii", lbl, False)
+        if isinstance(compiled_known_pii, KnownPiiIndex):
+            matched = compiled_known_pii.match(decoded_text, decoded_cf=decoded_cf)
+            if matched is not None:
+                return matched
+        else:
+            for _orig, cf, lbl, pat in compiled_known_pii:
+                if cf in decoded_cf and pat.search(decoded_text):
+                    return ("vaulted_pii", lbl, False)
 
     return None
 
@@ -1437,7 +1754,7 @@ def _scan_percent_encoded_urls(
     depth: int,
     budget: _ScanBudget,
     validators: frozenset[str],
-    compiled_known_pii: Sequence[tuple[str, str, str, re.Pattern[str]]],
+    compiled_known_pii: KnownPiiIndex | Sequence[tuple[str, str, str, re.Pattern[str]]] | None,
 ) -> list[EncodedSecretHit]:
     """Inspect percent-decoded URL query, fragment, and path segments for encoded secrets."""
     hits: list[EncodedSecretHit] = []
@@ -1566,7 +1883,7 @@ def _evaluate_candidate_payload(
     depth: int,
     budget: _ScanBudget,
     validators: frozenset[str],
-    compiled_known_pii: Sequence[tuple[str, str, str, re.Pattern[str]]],
+    compiled_known_pii: KnownPiiIndex | Sequence[tuple[str, str, str, re.Pattern[str]]] | None,
 ) -> tuple[str, str, bool, int] | None:
     """Inspect decoded bytes (and recurse up to `budget.max_depth`) without leaking plaintext.
 
@@ -1646,7 +1963,7 @@ def _scan_recursive(
     depth: int,
     budget: _ScanBudget,
     validators: frozenset[str],
-    compiled_known_pii: Sequence[tuple[str, str, str, re.Pattern[str]]],
+    compiled_known_pii: KnownPiiIndex | Sequence[tuple[str, str, str, re.Pattern[str]]] | None,
     allow_url_unquote: bool = True,
 ) -> list[EncodedSecretHit]:
     has_known_pii = bool(compiled_known_pii)
@@ -1871,7 +2188,14 @@ def _scan_recursive(
 def scan_encoded_secrets(
     text: str,
     *,
-    known_pii_values: Mapping[str, str] | Sequence[tuple[str, str]] | Iterable[str] | None = None,
+    known_pii_values: (
+        KnownPiiIndex
+        | Mapping[str, str]
+        | Sequence[tuple[str, str]]
+        | Iterable[str]
+        | Iterable[tuple[str, str]]
+        | None
+    ) = None,
     national_id_validators: Sequence[str] = ("nl_bsn", "us_ssn"),
     max_depth: int = DEFAULT_MAX_RECURSION_DEPTH,
     max_block_decoded_bytes: int = DEFAULT_MAX_BLOCK_DECODED_BYTES,
@@ -1903,7 +2227,15 @@ def scan_encoded_secrets(
         raise ValueError("min_printable_ratio must be a finite float in [0.0, 1.0].")
 
     validators = frozenset(v.strip().lower() for v in national_id_validators if isinstance(v, str) and v.strip())
-    compiled_known = _normalize_known_pii_entries(known_pii_values)
+    compiled_known: KnownPiiIndex | None
+    if known_pii_values is None:
+        compiled_known = None
+    elif isinstance(known_pii_values, KnownPiiIndex):
+        compiled_known = known_pii_values if known_pii_values.has_any() else None
+    elif isinstance(known_pii_values, (dict, list, tuple, set, frozenset)) and not known_pii_values:
+        compiled_known = None
+    else:
+        compiled_known = KnownPiiIndex(known_pii_values)
     budget = _ScanBudget(
         max_block_decoded_bytes=max_block_decoded_bytes,
         max_total_decoded_bytes=max_total_decoded_bytes,
@@ -1926,7 +2258,14 @@ def redact_encoded_secrets(
     text: str,
     *,
     replacement: str = "[SECRET_REDACTED]",
-    known_pii_values: Mapping[str, str] | Sequence[tuple[str, str]] | Iterable[str] | None = None,
+    known_pii_values: (
+        KnownPiiIndex
+        | Mapping[str, str]
+        | Sequence[tuple[str, str]]
+        | Iterable[str]
+        | Iterable[tuple[str, str]]
+        | None
+    ) = None,
     national_id_validators: Sequence[str] = ("nl_bsn", "us_ssn"),
     max_depth: int = DEFAULT_MAX_RECURSION_DEPTH,
 ) -> str:
@@ -1952,6 +2291,7 @@ def redact_encoded_secrets(
 
 
 __all__ = [
+    "DEFAULT_KNOWN_PII_PATTERN_CACHE_SIZE",
     "DEFAULT_MAX_BLOCK_DECODED_BYTES",
     "DEFAULT_MAX_CANDIDATE_BLOCKS",
     "DEFAULT_MAX_RECURSION_DEPTH",
@@ -1959,7 +2299,9 @@ __all__ = [
     "DEFAULT_MAX_TOTAL_DECODED_BYTES",
     "DEFAULT_MIN_PRINTABLE_RATIO",
     "EncodedSecretHit",
+    "KnownPiiIndex",
     "MIN_KNOWN_PII_MATCH_LEN",
+    "compile_known_pii_index",
     "format_encoded_secret_fingerprint",
     "redact_encoded_secrets",
     "scan_encoded_secrets",

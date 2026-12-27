@@ -19,10 +19,13 @@ if str(REPO_ROOT) not in sys.path:
 
 from gateway.core import (  # noqa: E402
     EncodedSecretHit,
+    KnownPiiIndex,
+    compile_known_pii_index,
     format_encoded_secret_fingerprint,
     redact_encoded_secrets,
     scan_encoded_secrets,
 )
+from gateway.core.encoded_scanner import _normalize_known_pii_entries  # noqa: E402
 from gateway.core.airlock import (  # noqa: E402
     AirlockConfig,
     AirlockSecurityError,
@@ -561,6 +564,144 @@ class EncodedSecretScannerTests(unittest.TestCase):
             b64_sample = base64.b64encode(sample_plain).decode("ascii")
             with self.subTest(sample=sample_plain):
                 self.assertEqual(scan_encoded_secrets(b64_sample), [])
+
+    def test_known_pii_index_lazy_materialization_and_on_match_only_regex_compile(self) -> None:
+        import re
+        from unittest import mock
+
+        entries = {f"SyntheticEntity{i:04d} Labs": "ORG" for i in range(2000)}
+        entries["Clara Vance"] = "PERSON"
+
+        with mock.patch("re.compile", wraps=re.compile) as mock_compile:
+            idx = compile_known_pii_index(entries)
+            self.assertIs(compile_known_pii_index(idx), idx)
+            self.assertFalse(idx.is_materialized)
+            self.assertEqual(idx.pattern_cache_size, 0)
+            self.assertTrue(bool(idx))
+            # `bool(idx)` checks only until first valid entry; full normalization stays lazy.
+            self.assertFalse(idx.is_materialized)
+            self.assertEqual(mock_compile.call_count, 0)
+
+            # Scanning plain text with zero encoded candidates does ZERO normalization & ZERO re.compile.
+            plain_note = "Weekly status update: https://example.com/docs/overview?tab=summary&ref=q4"
+            self.assertEqual(scan_encoded_secrets(plain_note, known_pii_values=idx), [])
+            self.assertFalse(idx.is_materialized)
+            self.assertEqual(mock_compile.call_count, 0)
+
+            # Wall-2 invariant: repr(idx) never leaks PII strings.
+            idx_repr = repr(idx)
+            self.assertNotIn("Clara Vance", idx_repr)
+            self.assertNotIn("SyntheticEntity0000", idx_repr)
+
+            # Scanning a benign decoded Base64 blob materializes entries with ZERO re.compile calls.
+            b64_benign = base64.b64encode(b"completely harmless message text").decode("ascii")
+            self.assertEqual(scan_encoded_secrets(f"blob={b64_benign}", known_pii_values=idx), [])
+            self.assertTrue(idx.is_materialized)
+            self.assertEqual(idx.pattern_cache_size, 0)
+            self.assertEqual(mock_compile.call_count, 0)
+
+            # Scanning a matching Base64 blob compiles ONLY the single matching entry's regex.
+            b64_hit = base64.b64encode(b"Meeting with Clara Vance tomorrow").decode("ascii")
+            hits = scan_encoded_secrets(f"blob={b64_hit}", known_pii_values=idx)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0].label, "PERSON")
+            self.assertEqual(mock_compile.call_count, 1)
+            self.assertEqual(idx.pattern_cache_size, 1)
+
+            # Re-scanning the same entity hits the bounded pattern cache (0 new re.compile calls).
+            hits_again = scan_encoded_secrets(f"blob={b64_hit}", known_pii_values=idx)
+            self.assertEqual(len(hits_again), 1)
+            self.assertEqual(mock_compile.call_count, 1)
+
+        # Bounded pattern cache enforces max_pattern_cache cap.
+        small_cache_idx = KnownPiiIndex(
+            {"AlphaEntity": "ORG", "BetaEntity": "ORG", "GammaEntity": "ORG"},
+            max_pattern_cache=2,
+        )
+        for name in ("AlphaEntity", "BetaEntity", "GammaEntity"):
+            b64 = base64.b64encode(name.encode("utf-8")).decode("ascii")
+            self.assertEqual(len(scan_encoded_secrets(b64, known_pii_values=small_cache_idx)), 1)
+        self.assertEqual(small_cache_idx.pattern_cache_size, 2)
+
+        # One-shot generator input and all-invalid input preserve exact semantics.
+        gen_idx = KnownPiiIndex((v for v in ("short", "Clara Vance", "Helios Robotics")))
+        self.assertTrue(bool(gen_idx))
+        b64_helios = base64.b64encode(b"Helios Robotics").decode("ascii")
+        self.assertEqual(len(scan_encoded_secrets(b64_helios, known_pii_values=gen_idx)), 1)
+        self.assertEqual(len(gen_idx), 2)
+
+        invalid_idx = _normalize_known_pii_entries({"tiny": "PERSON", "[SECRET_REDACTED]": "SECRET"})
+        self.assertFalse(bool(invalid_idx))
+        self.assertEqual(len(invalid_idx), 0)
+
+    def test_known_pii_index_semantic_parity_base64_hex_percent_url_unicode_and_boundaries(self) -> None:
+        known_map = {
+            "Clara Vance": "PERSON",
+            "Clara Vance Holdings": "ORG",
+            "Renée Müller": "PERSON",
+            "Zürich Analytics": "ORG",
+            "AcmeCorp": "ORG",
+        }
+        known_index = compile_known_pii_index(known_map)
+        known_seq = list(known_map.items())
+
+        # Positive matches across Base64, hex, and percent-encoded URLs (mixed case + non-ASCII + longest-first).
+        positive_cases = [
+            ("b64_mixed_case", base64.b64encode(b"Note for cLaRa vAnCe today").decode("ascii"), "PERSON"),
+            ("hex_mixed_case", b"Note for cLaRa vAnCe today".hex(), "PERSON"),
+            (
+                "pct_url_mixed_case",
+                "https://example.com/view?q="
+                + urllib.parse.quote(base64.b64encode(b"Note for cLaRa vAnCe today").decode("ascii"), safe=""),
+                "PERSON",
+            ),
+            ("b64_unicode", base64.b64encode("Contact: renée müller".encode("utf-8")).decode("ascii"), "PERSON"),
+            ("hex_unicode", "Contact: RENÉE MÜLLER".encode("utf-8").hex(), "PERSON"),
+            (
+                "pct_url_unicode",
+                "https://example.com/p/"
+                + urllib.parse.quote(
+                    base64.b64encode("Vendor: zürich analytics".encode("utf-8")).decode("ascii"),
+                    safe="",
+                )
+                + "/done",
+                "ORG",
+            ),
+            # Longest-first ordering: "Clara Vance Holdings" (ORG) beats "Clara Vance" (PERSON).
+            (
+                "b64_longest_first",
+                base64.b64encode(b"Invoice for clara vance holdings ltd").decode("ascii"),
+                "ORG",
+            ),
+        ]
+
+        for name, sample, expected_label in positive_cases:
+            with self.subTest(positive=name):
+                hits_map = scan_encoded_secrets(sample, known_pii_values=known_map)
+                hits_idx = scan_encoded_secrets(sample, known_pii_values=known_index)
+                hits_seq = scan_encoded_secrets(sample, known_pii_values=known_seq)
+                self.assertEqual(hits_idx, hits_map)
+                self.assertEqual(hits_seq, hits_map)
+                self.assertEqual(len(hits_idx), 1)
+                self.assertEqual(hits_idx[0].label, expected_label)
+                self.assertEqual(hits_idx[0].matched_category, "vaulted_pii")
+                self.assertFalse(hits_idx[0].is_hard_secret)
+
+        # Word-boundary non-matches: 6+ char vaulted words embedded inside larger identifiers must NOT match.
+        negative_plaintexts = [
+            "prefixAcmeCorpsuffix",
+            "xClaraVancey",
+            "preRenéeMüllerpost",
+            "myZürichAnalyticsToken",
+        ]
+        for plain in negative_plaintexts:
+            b64_neg = base64.b64encode(plain.encode("utf-8")).decode("ascii")
+            hex_neg = plain.encode("utf-8").hex()
+            url_neg = "https://example.com/?q=" + urllib.parse.quote(b64_neg, safe="")
+            for kind, sample in (("b64", b64_neg), ("hex", hex_neg), ("pct_url", url_neg)):
+                with self.subTest(negative=f"{kind}:{plain}"):
+                    self.assertEqual(scan_encoded_secrets(sample, known_pii_values=known_map), [])
+                    self.assertEqual(scan_encoded_secrets(sample, known_pii_values=known_index), [])
 
 
 if __name__ == "__main__":
