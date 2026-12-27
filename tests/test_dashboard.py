@@ -1926,7 +1926,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 st_pr, _, body_pr = _http_call(srv, "GET", "/v1/control/models/probe", headers=good_hdrs)
                 self.assertEqual(st_pr, 200)
                 probe_data = json.loads(body_pr.decode("utf-8"))
-                self.assertEqual(set(probe_data.keys()), {"checked_at", "local_chat", "local_vision"})
+                self.assertEqual(set(probe_data.keys()), {"checked_at", "local_chat", "local_vision", "tee"})
                 st_dash_live, _, body_dash_live = _http_call(srv, "GET", "/")
                 self.assertEqual(st_dash_live, 200)
                 dash_html = body_dash_live.decode("utf-8")

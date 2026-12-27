@@ -3152,6 +3152,342 @@ def default_tee_api_key_path(
     return None
 
 
+_TEE_PROBE_KEY_ENV_VARS: dict[str, str] = {
+    **TEE_PROVIDER_KEY_ENV_VARS,
+    "openrouter_tee": "OPENROUTER_API_KEY",
+}
+_TEE_PROBE_MAX_TIMEOUT_S = 1.0
+_TEE_PROBE_MAX_RESPONSE_BYTES = 4096
+_INLINE_HTTP_URL_RE = re.compile(r"https?://[^\s'\"<>()]+", re.IGNORECASE)
+
+
+def _tee_probe_api_key_path(
+    tee_provider: str,
+    *,
+    home_dir: Path | str | None = None,
+) -> Path | None:
+    """Return the canonical `0600` API-key file path for TEE health presence checks."""
+    prov = str(tee_provider or "").strip().lower()
+    if prov == "openrouter_tee":
+        base_home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+        return base_home / ".config" / "openrouter" / "api-key"
+    return default_tee_api_key_path(prov, home_dir=home_dir)
+
+
+def _check_tee_api_key_presence(
+    tee_provider: str,
+    *,
+    home_dir: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Check whether a valid TEE API key file or env var is present without ever reading the file.
+
+    Returns ``(is_configured, reason)`` where ``reason`` is one of
+    ``"file"``, ``"env"``, ``"missing"``, ``"empty"``, or ``"insecure"``.
+    Never opens or reads key bytes, never follows symlinks, and never leaks local paths.
+    """
+    prov = str(tee_provider or "").strip().lower()
+    key_path = _tee_probe_api_key_path(prov, home_dir=home_dir)
+    if key_path is not None:
+        try:
+            parent_fd, leaf_name = open_parent_dir_nofollow(
+                key_path,
+                create_missing=False,
+                error_cls=OSError,
+                label="TEE API key file",
+            )
+        except FileNotFoundError:
+            parent_fd = None
+            leaf_name = ""
+        except OSError:
+            return (False, "insecure")
+
+        if parent_fd is not None:
+            try:
+                st = os.lstat(leaf_name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                st = None
+            except OSError:
+                return (False, "insecure")
+            finally:
+                os.close(parent_fd)
+
+            if st is not None:
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    return (False, "insecure")
+                if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                    return (False, "insecure")
+                if (st.st_mode & 0o077) != 0:
+                    return (False, "insecure")
+                if st.st_size <= 0:
+                    return (False, "empty")
+                return (True, "file")
+
+    env_map: Mapping[str, str] = os.environ if env is None else env
+    env_name = _TEE_PROBE_KEY_ENV_VARS.get(prov, "")
+    raw_env = env_map.get(env_name) if env_name else None
+    if isinstance(raw_env, str) and bool(raw_env.strip()):
+        return (True, "env")
+    return (False, "missing")
+
+
+def _probe_tee_endpoint(
+    settings: ControlCenterSettings,
+    *,
+    timeout_s: float = _TEE_PROBE_MAX_TIMEOUT_S,
+    opener: urllib.request.OpenerDirector | None = None,
+    home_dir: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Probe the configured TEE proxy and key presence (metadata-only, SSRF-proof, zero key reads)."""
+    tee_provider = str(getattr(settings, "tee_provider", "") or "tinfoil").strip().lower()
+    raw_url = str(getattr(settings, "tee_proxy_url", "") or "").strip()
+    active_model = sanitize_audit_text(
+        str(getattr(settings, "openweight_zdr_model", "") or "").strip(),
+        max_length=128,
+    )
+    try:
+        trust_level = classify_tee_trust_level(tee_provider, active_model)
+    except Exception:
+        trust_level = "policy_zdr"
+    tee_verified = trust_level == "verified_e2ee_proxy"
+
+    key_ok, key_reason = _check_tee_api_key_presence(
+        tee_provider,
+        home_dir=home_dir,
+        env=env,
+    )
+
+    if tee_provider == "openrouter_tee":
+        status = "online" if key_ok else "unconfigured"
+        if key_ok:
+            detail = "API key configured (provider-declared TEE)."
+        elif key_reason == "insecure":
+            detail = "API key file permissions must be owner-only 0600 (non-symlink)."
+        elif key_reason == "empty":
+            detail = "API key file is empty."
+        else:
+            detail = "API key not configured."
+        return {
+            "provider": tee_provider,
+            "url": "",
+            "model": active_model,
+            "status": status,
+            "key_configured": bool(key_ok),
+            "verified": False,
+            "latency_ms": None,
+            "detail": detail,
+        }
+
+    if not raw_url:
+        return {
+            "provider": tee_provider,
+            "url": "",
+            "model": active_model,
+            "status": "unconfigured",
+            "key_configured": bool(key_ok),
+            "verified": False,
+            "latency_ms": None,
+            "detail": "TEE proxy URL not configured.",
+        }
+
+    try:
+        validated_url = validate_local_endpoint_url(
+            raw_url,
+            allow_tailscale=True,
+            allow_query=False,
+        )
+    except Exception:
+        return {
+            "provider": tee_provider,
+            "url": "",
+            "model": active_model,
+            "status": "unconfigured",
+            "key_configured": bool(key_ok),
+            "verified": False,
+            "latency_ms": None,
+            "detail": "Blocked or invalid TEE proxy URL.",
+        }
+
+    safe_url_display = _scrub_tee_proxy_url(validated_url)
+    root = validated_url.rstrip("/")
+    for suffix in ("/v1/chat/completions", "/v1/models", "/v1", "/health"):
+        if root.endswith(suffix):
+            root = root[: -len(suffix)]
+            break
+
+    eff_timeout = max(0.1, min(float(timeout_s), _TEE_PROBE_MAX_TIMEOUT_S))
+    safe_opener = opener or build_safe_opener()
+    started = time.monotonic()
+
+    online = False
+    auth_required = False
+
+    def _try_get(target_url: str, per_req_timeout: float) -> tuple[bool, bool, bool]:
+        """Return ``(is_online, auth_required, try_fallback_health)``."""
+        checked = validate_local_endpoint_url(
+            target_url,
+            allow_tailscale=True,
+            allow_query=False,
+        )
+        req = urllib.request.Request(
+            checked,
+            method="GET",
+            headers={"Accept": "application/json", "Connection": "close"},
+        )
+        try:
+            with safe_opener.open(req, timeout=per_req_timeout) as resp:
+                code = int(getattr(resp, "status", 200))
+                resp.read(_TEE_PROBE_MAX_RESPONSE_BYTES)
+                if 200 <= code < 300:
+                    return (True, False, False)
+                if code in (401, 403):
+                    return (True, True, False)
+                return (False, False, True)
+        except urllib.error.HTTPError as http_err:
+            code = int(getattr(http_err, "code", 0) or 0)
+            try:
+                http_err.read(1024)
+            except Exception:
+                pass
+            finally:
+                try:
+                    http_err.close()
+                except Exception:
+                    pass
+            if code in (401, 403):
+                return (True, True, False)
+            return (False, False, True)
+        except Exception:
+            return (False, False, False)
+
+    online, auth_required, try_health = _try_get(f"{root}/v1/models", eff_timeout)
+    if not online and try_health:
+        elapsed = time.monotonic() - started
+        remaining = eff_timeout - elapsed
+        if remaining > 0.05:
+            online, auth_required, _ = _try_get(f"{root}/health", remaining)
+
+    latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+    status = "online" if online else "offline"
+    verified = bool(tee_verified and status == "online" and key_ok)
+
+    if status == "online":
+        if key_ok:
+            detail = (
+                "Proxy online (auth required) and API key configured."
+                if auth_required
+                else "Proxy online and API key configured."
+            )
+        elif key_reason == "insecure":
+            detail = "Proxy online, but API key file permissions must be owner-only 0600."
+        elif key_reason == "empty":
+            detail = "Proxy online, but API key file is empty."
+        else:
+            detail = "Proxy online, but API key is not configured."
+    else:
+        if key_ok:
+            detail = "Proxy offline (API key configured)."
+        elif key_reason == "insecure":
+            detail = "Proxy offline; API key file permissions must be owner-only 0600."
+        elif key_reason == "empty":
+            detail = "Proxy offline; API key file is empty."
+        else:
+            detail = "Proxy offline and API key not configured."
+
+    return {
+        "provider": tee_provider,
+        "url": safe_url_display,
+        "model": active_model,
+        "status": status,
+        "key_configured": bool(key_ok),
+        "verified": verified,
+        "latency_ms": latency_ms,
+        "detail": detail,
+    }
+
+
+def _probe_all_model_health(
+    settings: ControlCenterSettings,
+    *,
+    timeout_s: float = 2.0,
+    tee_timeout_s: float = _TEE_PROBE_MAX_TIMEOUT_S,
+    opener: urllib.request.OpenerDirector | None = None,
+    home_dir: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Probe local chat, local vision, and configured TEE proxy health (metadata-only)."""
+    safe_opener = opener or build_safe_opener()
+    health = dict(probe_local_endpoints(settings, timeout_s=timeout_s, opener=safe_opener))
+    health["tee"] = _probe_tee_endpoint(
+        settings,
+        timeout_s=min(float(tee_timeout_s), _TEE_PROBE_MAX_TIMEOUT_S),
+        opener=safe_opener,
+        home_dir=home_dir,
+        env=env,
+    )
+    return health
+
+
+def _is_loopback_url_only(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    cleaned = raw.strip()
+    if not cleaned:
+        return False
+    try:
+        validate_local_endpoint_url(cleaned, allow_tailscale=False, allow_query=False)
+        return True
+    except Exception:
+        return False
+
+
+def _sanitize_model_health_for_untrusted(raw_health: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of `model_health` free of private hosts, non-loopback URLs, paths, or secrets."""
+    out: dict[str, Any] = {}
+    for key, val in raw_health.items():
+        if key == "checked_at" and isinstance(val, str):
+            out[key] = _sanitize_iso8601_timestamp(val)
+            continue
+        if not isinstance(val, Mapping):
+            continue
+        if key == "tee":
+            raw_url = val.get("url")
+            safe_url = _scrub_tee_proxy_url(raw_url) if _is_loopback_url_only(raw_url) else ""
+            raw_detail = str(val.get("detail") or "")
+            scrubbed_detail = _ABS_PATH_SCRUB_RE.sub(_LOCAL_PATH_REDACTED_MARKER, raw_detail)
+            scrubbed_detail = _INLINE_HTTP_URL_RE.sub(
+                lambda m: m.group(0) if _is_loopback_url_only(m.group(0)) else "hidden address",
+                scrubbed_detail,
+            )
+            out["tee"] = {
+                "provider": sanitize_audit_text(str(val.get("provider") or ""), max_length=32),
+                "url": safe_url,
+                "model": sanitize_audit_text(str(val.get("model") or ""), max_length=128),
+                "status": sanitize_audit_text(str(val.get("status") or ""), max_length=24),
+                "key_configured": bool(val.get("key_configured", False)),
+                "verified": bool(val.get("verified", False)),
+                "latency_ms": (
+                    float(val["latency_ms"])
+                    if isinstance(val.get("latency_ms"), (int, float))
+                    and not isinstance(val.get("latency_ms"), bool)
+                    and math.isfinite(float(val["latency_ms"]))
+                    else None
+                ),
+                "detail": sanitize_audit_text(scrubbed_detail, max_length=160),
+            }
+            continue
+        entry = dict(val)
+        if "url" in entry:
+            entry["url"] = (
+                _scrub_local_model_url(entry["url"])
+                if _is_loopback_url_only(entry["url"])
+                else ""
+            )
+        out[str(key)] = entry
+    return out
+
+
 def _scrub_secret_from_message(message: str, secret: str | None) -> str:
     cleaned = str(message or "")
     if secret and secret in cleaned:
@@ -5334,6 +5670,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
     @staticmethod
     def _allowed_methods_for_path(route_path: str) -> str:
+        if route_path == "/v1/control/models/probe":
+            return "GET, POST"
         if route_path in (
             "/",
             "/health",
@@ -5347,7 +5685,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/control/state",
             "/v1/control/activity",
             "/v1/control/capabilities",
-            "/v1/control/models/probe",
             "/v1/control/mirrors",
             "/v1/control/mirrors/preview",
             "/v1/control/mirrors/files",
@@ -6985,6 +7322,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             has_mounted_mirror=has_live_mirrors,
         ).to_dict()
         tee_info = self._build_tee_provider_payload(settings)
+        model_health_payload = (
+            dict(self._state.last_model_health)
+            if trusted_control
+            else _sanitize_model_health_for_untrusted(self._state.last_model_health)
+        )
         payload: dict[str, Any] = {
             "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
             "settings": settings.to_dict(),
@@ -7002,7 +7344,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "advisor": build_privacy_advisor_payload(settings),
             "recommendations": recs,
             "models_catalog": dict(self._state.models_catalog),
-            "model_health": dict(self._state.last_model_health),
+            "model_health": model_health_payload,
             "history_count": self._state.control_store.history_count(),
             "shadow_ab_summary": shadow_summary,
             "strict_excluded_files": strict_excluded_files,
@@ -10560,7 +10902,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 if route_path == "/v1/control/models/probe":
                     self._enforce_loopback_only()
                     settings = self._state.control_store.get()
-                    health = probe_local_endpoints(settings, timeout_s=2.0)
+                    health = _probe_all_model_health(settings, timeout_s=2.0)
                     self._state.last_model_health = health
                     self._send_json(200, health)
                     return
@@ -10724,6 +11066,17 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             400, "invalid_request_error", "invalid_control_preset", str(exc)
                         ) from exc
                     self._send_json(200, self._build_control_state_payload())
+                    return
+
+                if route_path == "/v1/control/models/probe":
+                    self._enforce_control_write_guard()
+                    if self._has_request_body_headers():
+                        _ = self._read_bounded_json_body()
+                    body_consumed = True
+                    settings = self._state.control_store.get()
+                    health = _probe_all_model_health(settings, timeout_s=2.0)
+                    self._state.last_model_health = health
+                    self._send_json(200, health)
                     return
 
                 if route_path in ("/v1/control/shield-events/clear", "/api/shield-events/clear"):
@@ -10957,7 +11310,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/v1/control/state",
                     "/v1/control/activity",
                     "/v1/control/capabilities",
-                    "/v1/control/models/probe",
                     "/v1/control/mirrors",
                     "/v1/control/mirrors/preview",
                     "/v1/control/mirrors/files",
