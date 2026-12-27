@@ -5722,6 +5722,155 @@ class UnbornHeadRecoveryAndDeferredPurgeTests(unittest.TestCase):
             )
             self.assertEqual(reset_tight.returncode, 0, reset_tight.stderr)
 
+    def test_preexisting_unborn_head_without_prior_state_purges_unpurged_refs_and_head_lock(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-unborn-no-state-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            state = root / "state"
+            (src / "notes").mkdir(parents=True)
+            (src / "health").mkdir(parents=True)
+
+            (src / "notes" / "alpha.md").write_text("Owner: Clara Vance\nStatus: Active\n", encoding="utf-8")
+            (src / "health" / "lab.md").write_text("HbA1c 6.9% insulin 8 units\n", encoding="utf-8")
+
+            # Initial brand-new mirror should skip the extra `_reset_mirror_git_history` call.
+            cfg_loose = ProjectMirrorConfig(
+                project_id="unborn-no-state",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=state,
+                profile="vault",
+                exclude_strict=False,
+            )
+            with mock.patch.object(
+                masked_mirror,
+                "_reset_mirror_git_history",
+                wraps=masked_mirror._reset_mirror_git_history,
+            ) as reset_spy:
+                res_initial = sync_project_mirror(cfg_loose)
+                reset_spy.assert_not_called()
+
+            old_head = res_initial.commit_sha
+            self.assertTrue(self._is_sha40(old_head))
+            self.assertEqual(old_head, masked_mirror._git_head_sha(mir))
+
+            # Clear `state_dir` so `has_prior_state` is False on the next sync.
+            shutil.rmtree(state)
+
+            # Switch HEAD to an unborn branch while leaving the unpurged `refs/heads/mirror-base`
+            # commit intact, and drop a stale `.git/HEAD.lock`.
+            subprocess.run(
+                ["git", "symbolic-ref", "HEAD", "refs/heads/other"],
+                cwd=str(mir),
+                check=True,
+                capture_output=True,
+            )
+            (mir / ".git" / "HEAD.lock").write_text("", encoding="utf-8")
+            self.assertIsNone(masked_mirror._git_head_sha(mir))
+            self.assertTrue(masked_mirror._git_ref_exists(mir, "refs/heads/mirror-base"))
+
+            # Re-sync with strict exclusions and no prior state: must scrub `.git` completely,
+            # purge the unpurged `refs/heads/mirror-base` commit, clear `.git/HEAD.lock`, and
+            # produce a fresh 1-commit `mirror-base` with zero old history.
+            cfg_strict = ProjectMirrorConfig(
+                project_id="unborn-no-state",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=state,
+                profile="vault",
+                exclude_strict=True,
+                strict_stub_text="",
+            )
+            res_recovered = sync_project_mirror(cfg_strict, force_full=False)
+            self.assertTrue(res_recovered.committed)
+            self.assertTrue(self._is_sha40(res_recovered.commit_sha))
+            self.assertNotEqual(res_recovered.commit_sha, old_head)
+            self.assertEqual(res_recovered.commit_sha, masked_mirror._git_head_sha(mir))
+            self.assertFalse((mir / ".git" / "HEAD.lock").exists())
+            self.assertFalse((mir / "health" / "lab.md").exists())
+
+            branch_after = subprocess.run(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                cwd=str(mir),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(branch_after, "mirror-base")
+
+            rev_count = subprocess.run(
+                ["git", "rev-list", "--all", "--count"],
+                cwd=str(mir),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(rev_count, "1")
+
+            old_obj_check = subprocess.run(
+                ["git", "cat-file", "-e", f"{old_head}^{{commit}}"],
+                cwd=str(mir),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(old_obj_check.returncode, 0)
+
+            git_log_all = subprocess.run(
+                ["git", "log", "--all", "-p"],
+                cwd=str(mir),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertNotIn("HbA1c", git_log_all)
+            self.assertNotIn("insulin", git_log_all)
+
+            status_after = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=str(mir),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(status_after, "")
+
+            reset_after = subprocess.run(
+                ["git", "reset", "--mixed", "HEAD"],
+                cwd=str(mir),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(reset_after.returncode, 0, reset_after.stderr)
+
+            # Force-full sync skips `_git_dirty_mirror_paths` (S1).
+            with mock.patch.object(
+                masked_mirror,
+                "_git_dirty_mirror_paths",
+                wraps=masked_mirror._git_dirty_mirror_paths,
+            ) as dirty_spy:
+                sync_project_mirror(cfg_strict, force_full=True)
+                dirty_spy.assert_not_called()
+
+            # Symlink `.git` fails closed with MirrorSecurityError before repo initialization.
+            mir_sym = root / "mir_sym"
+            state_sym = root / "state_sym"
+            decoy_git = root / "decoy_git"
+            mir_sym.mkdir()
+            decoy_git.mkdir()
+            os.symlink(decoy_git, mir_sym / ".git")
+            cfg_sym = ProjectMirrorConfig(
+                project_id="unborn-symlink-git",
+                source_root=src,
+                mirror_root=mir_sym,
+                state_dir=state_sym,
+                profile="vault",
+            )
+            with self.assertRaisesRegex(MirrorSecurityError, r"Refusing symlink \.git"):
+                sync_project_mirror(cfg_sym)
+
 
 if __name__ == "__main__":
     unittest.main()

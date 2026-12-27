@@ -4249,6 +4249,15 @@ def sync_project_mirror(
     started = time.monotonic()
     _validate_config_roots(config, require_source_exists=True)
     _ensure_dir_nofollow(config.state_dir, mode=0o700, label="state_dir")
+    git_dir = config.mirror_root / ".git"
+    try:
+        st_git = os.lstat(git_dir)
+    except (FileNotFoundError, NotADirectoryError):
+        had_existing_git_dir = False
+    else:
+        if stat.S_ISLNK(st_git.st_mode):
+            raise MirrorSecurityError(f"Refusing symlink .git inside mirror_root: {git_dir}")
+        had_existing_git_dir = True
     _ensure_mirror_git_repo(config.mirror_root)
     existing_head_sha = _git_head_sha(config.mirror_root)
     unborn_head = existing_head_sha is None
@@ -4366,9 +4375,9 @@ def sync_project_mirror(
         store.file_manifest.clear()
 
     # Defer `_reset_mirror_git_history()` until step 6 (right before `git add -A` + `git commit`)
-    # so any mid-sync failure leaves the prior valid `HEAD` intact. When `HEAD` is unborn, there
-    # is no baseline commit to diff user edits against, so do not mark untracked files dirty.
-    if unborn_head:
+    # so any mid-sync failure leaves the prior valid `HEAD` intact. Skip dirty-path git probes
+    # when `HEAD` is unborn or `effective_force` is set (stat-fast reuse is already bypassed).
+    if unborn_head or effective_force:
         dirty_mirror_paths: set[str] = set()
     else:
         dirty_mirror_paths = _git_dirty_mirror_paths(
@@ -4701,24 +4710,17 @@ def sync_project_mirror(
         elif pruned and deleted_files == 0:
             deleted_files += 0  # Rebuild cleanup already accounted for.
 
-    # 6. Purge prior git history (if requested) right before committing so the unborn-HEAD
-    # window is minimized and any mid-sync failure leaves the prior valid HEAD intact.
-    git_dir = config.mirror_root / ".git"
-    has_stale_unborn_index = unborn_head and (
-        os.path.lexists(git_dir / "index") or os.path.lexists(git_dir / "index.lock")
-    )
-    if purge_git_history or has_stale_unborn_index:
+    # 6. Purge prior git history (if requested) or scrub any pre-existing unborn `.git`
+    # right before committing so the unborn-HEAD window is minimized, any mid-sync failure
+    # leaves the prior valid HEAD intact, and stale lockfiles / stray refs / non-standard
+    # unborn branches are completely cleared before creating the fresh `mirror-base` commit.
+    if purge_git_history or (unborn_head and had_existing_git_dir):
         _reset_mirror_git_history(config.mirror_root)
         store.base_commit_sha = None
 
     # Commit cleanly onto `mirror-base` if dirty (or create initial base commit when HEAD is unborn).
     committed = False
     has_head = _git_head_sha(config.mirror_root) is not None
-    if not has_head:
-        sym_res = _run_git(config.mirror_root, ["symbolic-ref", "--quiet", "HEAD"], check=False)
-        if sym_res.returncode != 0 or str(sym_res.stdout).strip() != f"refs/heads/{MIRROR_BRANCH_NAME}":
-            _run_git(config.mirror_root, ["symbolic-ref", "HEAD", f"refs/heads/{MIRROR_BRANCH_NAME}"])
-
     status_res = _run_git(config.mirror_root, ["status", "--porcelain"])
     is_dirty = bool(str(status_res.stdout).strip())
 
