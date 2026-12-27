@@ -49,6 +49,7 @@ from gateway.core.dashboard import (  # noqa: E402
     DASHBOARD_SCHEMA_VERSION,
     SYNTHETIC_DEMO_CAPABILITIES,
     SYNTHETIC_DEMO_CLOUD_RETENTION,
+    _DASHBOARD_CSS,
     _DASHBOARD_JS,
     _is_loopback_url,
     _resolve_repo_url,
@@ -557,7 +558,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             self.demo,
             "const html = clean('config', config());",
             "const nav = html.slice(html.indexOf('id=\"stage-nav\"'), html.indexOf('</nav>'));",
-            "assert.deepStrictEqual([...nav.matchAll(/>(\\d [^<]+)<\\/a>/g)].map(m => m[1]), ['1 Masking', '2 Folders', '3 Safe Tools', '4 Agents &#38; Guard', '5 Review &#38; Apply']);",
+            "assert.strictEqual(nav.split('<span class=\"num\">').length, 6);",
+            "assert.deepStrictEqual([...nav.replace(/<\\/?span[^>]*>/g, '').matchAll(/>(\\d [^<]+)<\\/a>/g)].map(m => m[1]), ['1 Masking', '2 Folders', '3 Safe Tools', '4 Agents &#38; Guard', '5 Review &#38; Apply']);",
             "assert.strictEqual(html.split('<section class=\"stage\"').length, 6);",
             "assert.strictEqual((configRail().match(/<g class=\"node/g) || []).length, 5); assert.ok(!html.includes('<g class=\"node'));",
             "assert.ok(!/data-v=\"models\"|Fold all|Pending edits|Code repo|Notes vault|Read-only link/.test(configRail() + html));",
@@ -565,6 +567,56 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "const four = stage4(); assert.ok(!/role=\"switch\"|class=\"seg/.test(four));",
             "assert.ok(!/Ask before the Sandbox|Allow subagents|Default Engine|Execution Lane/i.test(four));",
         )
+
+    def test_only_the_active_stage_has_a_solid_badge(self) -> None:
+        self._views(
+            self.demo,
+            "for (const n of [1, 3, 5]) {",
+            " U.spy = n; const html = config(), map = configRail();",
+            " assert.deepStrictEqual([...html.matchAll(/<span class=\"num now\" aria-hidden=\"true\">(\\d)</g)].map(m => Number(m[1])), [n]);",
+            " assert.deepStrictEqual([...html.matchAll(/data-v=\"(\\d)\" aria-current=\"true\"><span class=\"num\">/g)].map(m => Number(m[1])), [n]);",
+            " assert.deepStrictEqual([...map.matchAll(/<g class=\"node now\"[^>]*data-v=\"(\\d)\"/g)].map(m => Number(m[1])), [n]);",
+            "}",
+        )
+        self.assertRegex(_DASHBOARD_CSS, r"\.num \{[^}]*background: var\(--accent-soft\); color: var\(--accent\);")
+        self.assertRegex(_DASHBOARD_CSS, r"\.num\.now,[^{]*\{ background: var\(--accent\); color: var\(--accent-ink\); \}")
+
+    def test_palette_is_readable_in_both_themes_and_each_hue_has_one_meaning(self) -> None:
+        def tokens(selector: str) -> dict[str, str]:
+            block = _DASHBOARD_CSS.split(selector + " {", 1)[1].split("\n}", 1)[0]
+            return dict(re.findall(r"(--[a-z0-9-]+): (#[0-9a-f]{6});", block))
+
+        def rgb(color: str) -> list[float]:
+            return [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+
+        def contrast(one: list[float], two: list[float]) -> float:
+            light = [
+                sum(w * (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4) for w, c in zip((0.2126, 0.7152, 0.0722), color))
+                for color in (one, two)
+            ]
+            return (max(light) + 0.05) / (min(light) + 0.05)
+
+        light = tokens(":root")
+        dark = {**light, **tokens(':root[data-theme="dark"]')}
+        self.assertEqual((light["--accent"], light["--good"], light["--info"], light["--ask"]), ("#58489c", "#17996a", "#5e658a", "#8a5b1c"))
+        self.assertEqual((dark["--accent"], dark["--good"], dark["--info"], dark["--ask"]), ("#b8adf2", "#45c08a", "#9fa6c9", "#d9ae74"))
+        for theme in (light, dark):
+            pairs = [(ink, paper) for ink in ("--text", "--muted", "--accent") for paper in ("--bg", "--surface", "--surface-2", "--accent-soft")]
+            pairs += [(ink, paper) for ink in ("--good-ink", "--info", "--ask", "--danger") for paper in ("--bg", "--surface")]
+            pairs += [("--good-ink", "--good-soft"), ("--info", "--info-soft"), ("--info", "--surface-2"), ("--ask", "--ask-soft"), ("--ask", "--surface-2"), ("--accent-ink", "--accent"), ("--surface", "--danger"), ("--tape-ink", "--tape")]
+            for ink, paper in pairs:
+                self.assertGreaterEqual(contrast(rgb(theme[ink]), rgb(theme[paper])), 4.5, f"{theme[ink]} {ink} on {paper}")
+            for mark in ("--good", "--off"):  # Dots, icons and switches are not text.
+                self.assertGreaterEqual(contrast(rgb(theme[mark]), rgb(theme["--surface"])), 3.0, mark)
+            tint = [0.1 * d + 0.9 * s for d, s in zip(rgb(theme["--danger"]), rgb(theme["--surface"]))]  # `.b-bad`
+            self.assertGreaterEqual(contrast(rgb(theme["--danger"]), tint), 4.5)
+        # Red is only for a failed check and a button that you cannot undo. Green text always uses the readable green.
+        rules = re.findall(r"([^{}]+)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", _DASHBOARD_CSS, flags=re.S))
+        self.assertEqual({s.strip() for s, body in rules if "var(--danger)" in body}, {".b-bad", ".checks .bad .i", ".btn-danger, .btn-danger:hover"})
+        self.assertEqual({s.strip() for s, body in rules if "color: var(--good);" in body}, {".status-strip .live .dot", ".st .dot", ".checks .i"})
+        # The kinds of secrets are plain chips in the normal state.
+        self._views(self.demo, "for (const t of ['Passwords', 'API keys', 'Encoded secrets', 'IBANs', 'National IDs', 'Cards']) assert.ok(stage1().includes('<span class=\"etag \">' + t + '</span>'), t);")
+        self.assertRegex(_DASHBOARD_CSS, r"\n\.etag \{[^}]*border-radius: 6px; background: var\(--surface-2\); \}")
 
     def test_name_detectors_are_two_independent_switches(self) -> None:
         self._views(
