@@ -2143,7 +2143,7 @@ _CONTROL_CORS_ALLOWED_METHODS: Mapping[str, str] = {
     "/v1/control/state": "GET, OPTIONS",
     "/v1/control/settings": "POST, OPTIONS",
 }
-_CONTROL_CORS_ALLOW_HEADERS = "Content-Type, X-Privacy-Control-Token"
+_CONTROL_CORS_ALLOW_HEADERS = "Content-Type, X-Privacy-Control-Token, X-Privacy-Client"
 _CONTROL_CORS_MAX_AGE = "600"
 _CORS_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{1,31}$")
 _CORS_CUSTOM_HOST_RE = re.compile(
@@ -2176,7 +2176,7 @@ def validate_cors_origin(raw: str) -> str:
     Allows ONLY exact ``scheme://host[:port]`` origins:
     - Custom desktop app schemes matching ``^[a-z][a-z0-9+.-]{1,31}$`` (excluding
       forbidden script, legacy, and browser-internal schemes in ``_FORBIDDEN_CORS_SCHEMES``)
-      with a valid lowercase host (e.g., ``t3code://app``, ``tauri://localhost``, ``app://desktop``), OR
+      with a valid lowercase host (e.g., ``deskapp://app``, ``tauri://localhost``, ``app://desktop``), OR
     - Loopback ``http(s)://127.0.0.1[:port]``, ``http(s)://localhost[:port]``, or
       ``http(s)://[::1][:port]``.
 
@@ -3572,6 +3572,7 @@ class ProxyConfig:
     airlock_config: AirlockConfig | None = None
     allowed_host_headers: tuple[str, ...] = ()
     control_cors_allowed_origins: tuple[str, ...] = ()
+    control_cors_allow_tokenless_desktop: bool = False
     expose_local_shield_originals: bool = False
     mirrors_cache_ttl_s: float = DEFAULT_MIRRORS_CACHE_TTL_S
     browser_driver_cache_ttl_s: float = DEFAULT_BROWSER_DRIVER_CACHE_TTL_S
@@ -3590,6 +3591,8 @@ class ProxyConfig:
             "control_cors_allowed_origins",
             normalize_control_cors_origins(self.control_cors_allowed_origins),
         )
+        if not isinstance(self.control_cors_allow_tokenless_desktop, bool):
+            raise ContractValidationError("control_cors_allow_tokenless_desktop must be a bool.")
         if not isinstance(self.expose_local_shield_originals, bool):
             raise ContractValidationError("expose_local_shield_originals must be a bool.")
         if self.vision_reader is not None and not callable(getattr(self.vision_reader, "read_image_bytes", None)):
@@ -5255,15 +5258,73 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
         self.end_headers()
 
+    def _is_tokenless_desktop_cors_allowed(
+        self,
+        route_path: str,
+        matched_cors_origin: str | None,
+    ) -> bool:
+        """Return True iff ALL 6 fail-closed invariants hold for tokenless desktop-app CORS.
+
+        1. ``control_cors_allow_tokenless_desktop`` is explicitly enabled (default ``False``).
+        2. ``route_path`` is strictly in ``_CONTROL_CORS_ALLOWED_METHODS``
+           (``/v1/control/state`` or ``/v1/control/settings`` only).
+        3. ``matched_cors_origin`` is non-empty and uses a non-HTTP(S) custom desktop scheme
+           (web pages on ``http://`` / ``https://`` cannot forge custom-scheme ``Origin`` headers).
+        4. ``self._is_trusted_control_request()`` is True (local loopback or trusted private
+           Tailscale tailnet only; never Funnel or untrusted remote IP).
+        5. Request carries exactly one ``X-Privacy-Client`` header whose stripped lowercase value
+           equals the exact custom origin scheme (forces CORS preflight and binds client to origin).
+        6. Request carries no ``X-Privacy-Control-Token`` / ``X-Control-Token`` header (if a token
+           header is supplied, it must be validated fail-closed rather than silently ignored).
+        """
+        if not bool(self._state.config.control_cors_allow_tokenless_desktop):
+            return False
+        if route_path not in _CONTROL_CORS_ALLOWED_METHODS:
+            return False
+        if not isinstance(matched_cors_origin, str) or not matched_cors_origin:
+            return False
+        scheme = urllib.parse.urlsplit(matched_cors_origin).scheme.lower()
+        if (
+            not scheme
+            or scheme in ("http", "https")
+            or scheme in _FORBIDDEN_CORS_SCHEMES
+            or not _CORS_SCHEME_RE.fullmatch(scheme)
+        ):
+            return False
+        if not self._is_trusted_control_request():
+            return False
+        client_headers = self._all_request_headers("X-Privacy-Client")
+        if len(client_headers) != 1:
+            return False
+        client_value = client_headers[0].strip().lower()
+        if not client_value or client_value != scheme:
+            return False
+        if (
+            self._all_request_headers("X-Privacy-Control-Token")
+            or self._all_request_headers("X-Control-Token")
+        ):
+            return False
+        return True
+
     def _enforce_loopback_only(self) -> None:
         if self._is_local_loopback_request():
             route_path = getattr(self, "_current_route_path", "") or urllib.parse.urlsplit(self.path).path
             matched_cors_origin = self._enforce_control_origin_and_fetch_metadata(route_path)
             if matched_cors_origin is not None:
-                # Never allow tokenless cross-origin reads/writes even over loopback.
+                if self._is_tokenless_desktop_cors_allowed(route_path, matched_cors_origin):
+                    self._active_cors_origin = matched_cors_origin
+                    return
+                # Require control token on cross-origin reads/writes even over loopback.
                 self._enforce_control_token_guard()
             return
         if self._is_trusted_tailnet_control_request():
+            route_path = getattr(self, "_current_route_path", "") or urllib.parse.urlsplit(self.path).path
+            matched_cors_origin = self._enforce_control_origin_and_fetch_metadata(route_path)
+            if matched_cors_origin is not None and self._is_tokenless_desktop_cors_allowed(
+                route_path, matched_cors_origin
+            ):
+                self._active_cors_origin = matched_cors_origin
+                return
             self._enforce_control_token_guard()
             return
         raise _HttpRequestError(
@@ -5299,8 +5360,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
         Enforced on all Control Center mutating endpoints, sensitive local-read
         endpoints (such as `/v1/control/mirrors/preview` and `/v1/control/proposals`),
-        and unconditionally on cross-origin CORS requests to `/v1/control/state` and
-        `/v1/control/settings`.
+        and on cross-origin CORS requests to `/v1/control/state` and
+        `/v1/control/settings` (unless strictly opted in for a custom-scheme desktop
+        app carrying a matching ``X-Privacy-Client`` header and no token header).
         """
         route_path = getattr(self, "_current_route_path", "") or urllib.parse.urlsplit(self.path).path
         matched_cors_origin = self._enforce_control_origin_and_fetch_metadata(route_path)
@@ -5308,6 +5370,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             # Host + Funnel + loopback/tailnet + exact allowlisted Origin all passed;
             # emit Access-Control-Allow-Origin + Vary: Origin on both 200 and 403/400 JSON errors.
             self._active_cors_origin = matched_cors_origin
+            if self._is_tokenless_desktop_cors_allowed(route_path, matched_cors_origin):
+                return
 
         primary_hdrs = self.headers.get_all("X-Privacy-Control-Token") or []
         alias_hdrs = self.headers.get_all("X-Control-Token") or []

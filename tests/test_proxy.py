@@ -12477,7 +12477,7 @@ class ControlCenterCorsTests(unittest.TestCase):
                 self.assertEqual(hdrs.get("access-control-allow-methods"), expected_methods)
                 self.assertEqual(
                     hdrs.get("access-control-allow-headers"),
-                    "Content-Type, X-Privacy-Control-Token",
+                    "Content-Type, X-Privacy-Control-Token, X-Privacy-Client",
                 )
                 self.assertEqual(hdrs.get("access-control-max-age"), "600")
                 self.assertNotIn("access-control-allow-credentials", hdrs)
@@ -12929,6 +12929,430 @@ class ControlCenterCorsTests(unittest.TestCase):
                 self.assertTrue(raw_resp.startswith("HTTP/1.1 403 "), raw_resp[:200])
                 self.assertIn("cross_site_blocked", raw_resp)
                 self.assertNotIn("access-control-allow-", raw_resp.lower())
+
+    def test_tokenless_desktop_cors_config_validation_and_default_fail_closed(self) -> None:
+        default_cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            allowed_host_headers=("box.demo.ts.net",),
+            control_cors_allowed_origins=("deskapp://app",),
+            audit_ledger_path=self.root / "tokenless_default_audit.jsonl",
+            control_settings_path=self.root / "tokenless_default_ctrl.json",
+        )
+        self.assertFalse(default_cfg.control_cors_allow_tokenless_desktop)
+
+        # Non-bool control_cors_allow_tokenless_desktop MUST raise ContractValidationError
+        for bad_val in (1, 0, "true", "false", None, [], {}):
+            with self.assertRaises(
+                ContractValidationError,
+                msg=f"Expected ContractValidationError for {bad_val!r}",
+            ):
+                ProxyConfig(control_cors_allow_tokenless_desktop=bad_val)  # type: ignore[arg-type]
+
+        # Default (control_cors_allow_tokenless_desktop=False): custom-scheme Origin + X-Privacy-Client
+        # without token STILL returns 403 invalid_control_token on both loopback and trusted tailnet.
+        with PrivacyProxyServer(default_cfg) as srv:
+            for host_hdr, extra_hdrs, label in (
+                (None, {}, "loopback"),
+                ("box.demo.ts.net", {"X-Forwarded-For": "100.64.10.20"}, "tailnet"),
+            ):
+                st_get, hdrs_get, raw_get = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/state?slim=1",
+                    host_header=host_hdr,
+                    headers={
+                        **extra_hdrs,
+                        "Origin": "deskapp://app",
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Privacy-Client": "deskapp",
+                    },
+                )
+                self.assertEqual(st_get, 403, f"{label} default GET should fail closed")
+                self.assertEqual(
+                    json.loads(raw_get.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+                self.assertEqual(hdrs_get.get("access-control-allow-origin"), "deskapp://app")
+                self.assertEqual(hdrs_get.get("vary"), "Origin")
+
+                st_post, hdrs_post, raw_post = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    host_header=host_hdr,
+                    headers={
+                        **extra_hdrs,
+                        "Origin": "deskapp://app",
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Privacy-Client": "deskapp",
+                        "Content-Type": "application/json",
+                    },
+                    body=json.dumps({"lockdown": False}).encode("utf-8"),
+                )
+                self.assertEqual(st_post, 403, f"{label} default POST should fail closed")
+                self.assertEqual(
+                    json.loads(raw_post.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+                self.assertEqual(hdrs_post.get("access-control-allow-origin"), "deskapp://app")
+                self.assertEqual(hdrs_post.get("vary"), "Origin")
+
+    def test_tokenless_desktop_cors_enabled_enforces_all_six_invariants(self) -> None:
+        ts_host = "box.demo.ts.net"
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            allowed_host_headers=(ts_host,),
+            control_cors_allowed_origins=(
+                "deskapp://app",
+                "http://127.0.0.1:5173",
+                "https://127.0.0.1:5173",
+                "http://localhost:5173",
+            ),
+            control_cors_allow_tokenless_desktop=True,
+            audit_ledger_path=self.root / "tokenless_enabled_audit.jsonl",
+            control_settings_path=self.root / "tokenless_enabled_ctrl.json",
+        )
+        with PrivacyProxyServer(cfg) as srv:
+            # 1. OPTIONS preflight echoes X-Privacy-Client in Access-Control-Allow-Headers
+            for path, expected_methods in (
+                ("/v1/control/state", "GET, OPTIONS"),
+                ("/v1/control/settings", "POST, OPTIONS"),
+            ):
+                st_opt, hdrs_opt, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "OPTIONS",
+                    path,
+                    headers={"Origin": "deskapp://app", "Sec-Fetch-Site": "cross-site"},
+                )
+                self.assertEqual(st_opt, 204)
+                self.assertEqual(hdrs_opt.get("access-control-allow-origin"), "deskapp://app")
+                self.assertEqual(hdrs_opt.get("vary"), "Origin")
+                self.assertEqual(hdrs_opt.get("access-control-allow-methods"), expected_methods)
+                self.assertEqual(
+                    hdrs_opt.get("access-control-allow-headers"),
+                    "Content-Type, X-Privacy-Control-Token, X-Privacy-Client",
+                )
+                self.assertNotIn("access-control-allow-credentials", hdrs_opt)
+
+            # 2. Loopback AND trusted tailnet: GET /v1/control/state?slim=1 and POST /v1/control/settings
+            #    succeed (200) with Origin: deskapp://app + X-Privacy-Client: deskapp (no token needed).
+            for host_hdr, extra_hdrs, client_val, lockdown_target, label in (
+                (None, {}, "deskapp", True, "loopback"),
+                (ts_host, {"X-Forwarded-For": "100.64.10.20"}, "DeskApp", False, "tailnet"),
+            ):
+                st_get, hdrs_get, raw_get = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/state?slim=1",
+                    host_header=host_hdr,
+                    headers={
+                        **extra_hdrs,
+                        "Origin": "deskapp://app",
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Privacy-Client": client_val,
+                    },
+                )
+                self.assertEqual(st_get, 200, f"{label} GET failed: {raw_get!r}")
+                self.assertEqual(hdrs_get.get("access-control-allow-origin"), "deskapp://app")
+                self.assertEqual(hdrs_get.get("vary"), "Origin")
+                self.assertNotIn("access-control-allow-credentials", hdrs_get)
+                get_body = json.loads(raw_get.decode("utf-8"))
+                self.assertIn("settings", get_body)
+                self.assertNotIn("analytics", get_body)
+
+                st_post, hdrs_post, raw_post = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    host_header=host_hdr,
+                    headers={
+                        **extra_hdrs,
+                        "Origin": "deskapp://app",
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Privacy-Client": client_val,
+                        "Content-Type": "application/json",
+                    },
+                    body=json.dumps({"lockdown": lockdown_target}).encode("utf-8"),
+                )
+                self.assertEqual(st_post, 200, f"{label} POST failed: {raw_post!r}")
+                self.assertEqual(hdrs_post.get("access-control-allow-origin"), "deskapp://app")
+                self.assertEqual(hdrs_post.get("vary"), "Origin")
+                self.assertNotIn("access-control-allow-credentials", hdrs_post)
+                post_body = json.loads(raw_post.decode("utf-8"))
+                self.assertEqual(post_body["settings"]["lockdown"], lockdown_target)
+
+            # 3. Missing, empty, whitespace, comma-folded, or mismatched X-Privacy-Client -> 403
+            bad_client_cases: tuple[tuple[str, dict[str, str]], ...] = (
+                ("missing", {}),
+                ("empty", {"X-Privacy-Client": ""}),
+                ("whitespace", {"X-Privacy-Client": "   "}),
+                ("mismatched", {"X-Privacy-Client": "otherapp"}),
+                ("comma_folded", {"X-Privacy-Client": "deskapp, deskapp"}),
+                ("scheme_suffix", {"X-Privacy-Client": "deskapp://app"}),
+            )
+            for case_name, client_hdr in bad_client_cases:
+                for host_hdr, extra_hdrs, net_label in (
+                    (None, {}, "loopback"),
+                    (ts_host, {"X-Forwarded-For": "100.64.10.20"}, "tailnet"),
+                ):
+                    st_g, _, raw_g = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        "/v1/control/state?slim=1",
+                        host_header=host_hdr,
+                        headers={
+                            **extra_hdrs,
+                            "Origin": "deskapp://app",
+                            "Sec-Fetch-Site": "cross-site",
+                            **client_hdr,
+                        },
+                    )
+                    self.assertEqual(st_g, 403, f"{net_label} GET bad client={case_name}")
+                    self.assertEqual(
+                        json.loads(raw_g.decode("utf-8"))["error"]["code"],
+                        "invalid_control_token",
+                    )
+
+                    st_p, _, raw_p = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/settings",
+                        host_header=host_hdr,
+                        headers={
+                            **extra_hdrs,
+                            "Origin": "deskapp://app",
+                            "Sec-Fetch-Site": "cross-site",
+                            "Content-Type": "application/json",
+                            **client_hdr,
+                        },
+                        body=json.dumps({"lockdown": False}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_p, 403, f"{net_label} POST bad client={case_name}")
+                    self.assertEqual(
+                        json.loads(raw_p.decode("utf-8"))["error"]["code"],
+                        "invalid_control_token",
+                    )
+
+            # 3b. Duplicate X-Privacy-Client headers via raw socket -> 403 invalid_control_token
+            for dup_method, dup_path, dup_body in (
+                ("GET", "/v1/control/state?slim=1", b""),
+                ("POST", "/v1/control/settings", json.dumps({"lockdown": False}).encode("utf-8")),
+            ):
+                extra_ct = (
+                    f"Content-Type: application/json\r\nContent-Length: {len(dup_body)}\r\n"
+                    if dup_body
+                    else ""
+                )
+                raw_req = (
+                    f"{dup_method} {dup_path} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{srv.port}\r\n"
+                    f"Origin: deskapp://app\r\n"
+                    f"Sec-Fetch-Site: cross-site\r\n"
+                    f"X-Privacy-Client: deskapp\r\n"
+                    f"X-Privacy-Client: deskapp\r\n"
+                    f"{extra_ct}"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii") + dup_body
+                raw_resp = _raw_socket_exchange("127.0.0.1", srv.port, raw_req).decode(
+                    "utf-8", errors="replace"
+                )
+                self.assertTrue(raw_resp.startswith("HTTP/1.1 403 "), raw_resp[:200])
+                self.assertIn("invalid_control_token", raw_resp)
+
+            # 4. Invariant 6: supplying a wrong/empty token alongside matching X-Privacy-Client
+            #    MUST still fail closed with 403 (never silently ignore a bad token!);
+            #    supplying a valid token alongside X-Privacy-Client still succeeds (200).
+            for bad_tok_hdr in (
+                {"X-Privacy-Control-Token": "wrong-token"},
+                {"X-Privacy-Control-Token": ""},
+                {"X-Control-Token": "wrong-alias-token"},
+            ):
+                st_bt_g, _, raw_bt_g = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/state?slim=1",
+                    headers={
+                        "Origin": "deskapp://app",
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Privacy-Client": "deskapp",
+                        **bad_tok_hdr,
+                    },
+                )
+                self.assertEqual(st_bt_g, 403, f"GET bad token {bad_tok_hdr!r}")
+                self.assertEqual(
+                    json.loads(raw_bt_g.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+
+                st_bt_p, _, raw_bt_p = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    headers={
+                        "Origin": "deskapp://app",
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Privacy-Client": "deskapp",
+                        "Content-Type": "application/json",
+                        **bad_tok_hdr,
+                    },
+                    body=json.dumps({"lockdown": False}).encode("utf-8"),
+                )
+                self.assertEqual(st_bt_p, 403, f"POST bad token {bad_tok_hdr!r}")
+                self.assertEqual(
+                    json.loads(raw_bt_p.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+
+            st_good_tok, hdrs_good_tok, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/state?slim=1",
+                headers={
+                    "Origin": "deskapp://app",
+                    "Sec-Fetch-Site": "cross-site",
+                    "X-Privacy-Client": "deskapp",
+                    "X-Privacy-Control-Token": srv.control_token,
+                },
+            )
+            self.assertEqual(st_good_tok, 200)
+            self.assertEqual(hdrs_good_tok.get("access-control-allow-origin"), "deskapp://app")
+
+            # 5. Invariant 3: HTTP(S) loopback origins NEVER bypass token even with matching X-Privacy-Client
+            for http_origin, http_scheme in (
+                ("http://127.0.0.1:5173", "http"),
+                ("https://127.0.0.1:5173", "https"),
+                ("http://localhost:5173", "http"),
+            ):
+                st_hg, _, raw_hg = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/state?slim=1",
+                    headers={
+                        "Origin": http_origin,
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Privacy-Client": http_scheme,
+                    },
+                )
+                self.assertEqual(st_hg, 403, f"HTTP(S) GET must require token: {http_origin}")
+                self.assertEqual(
+                    json.loads(raw_hg.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+
+                st_hp, _, raw_hp = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    headers={
+                        "Origin": http_origin,
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Privacy-Client": http_scheme,
+                        "Content-Type": "application/json",
+                    },
+                    body=json.dumps({"lockdown": False}).encode("utf-8"),
+                )
+                self.assertEqual(st_hp, 403, f"HTTP(S) POST must require token: {http_origin}")
+                self.assertEqual(
+                    json.loads(raw_hp.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+
+            # 6. Invariant 4: Tailscale Funnel and untrusted remote XFF STILL fail closed with 403 loopback_only
+            for untrusted_host, untrusted_hdrs, untrusted_label in (
+                (
+                    ts_host,
+                    {"X-Forwarded-For": "100.64.10.20", "Tailscale-Funnel-Request": "?1"},
+                    "tailnet funnel",
+                ),
+                (None, {"Tailscale-Funnel-Request": "?1"}, "loopback funnel"),
+                (None, {"X-Forwarded-For": "203.0.113.5"}, "untrusted xff"),
+            ):
+                for method, path, body in (
+                    ("GET", "/v1/control/state?slim=1", None),
+                    ("POST", "/v1/control/settings", json.dumps({"lockdown": False}).encode("utf-8")),
+                ):
+                    req_hdrs = {
+                        **untrusted_hdrs,
+                        "Origin": "deskapp://app",
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Privacy-Client": "deskapp",
+                    }
+                    if body is not None:
+                        req_hdrs["Content-Type"] = "application/json"
+                    st_fn, hdrs_fn, raw_fn = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        method,
+                        path,
+                        host_header=untrusted_host,
+                        headers=req_hdrs,
+                        body=body,
+                    )
+                    self.assertEqual(st_fn, 403, f"{untrusted_label} {method} {path}")
+                    self.assertEqual(
+                        json.loads(raw_fn.decode("utf-8"))["error"]["code"],
+                        "loopback_only",
+                    )
+                    self._assert_no_cors_headers(hdrs_fn, f"{untrusted_label} {method} {path}")
+
+            # 7. Invariant 2: non-CORS routes STILL fail closed with 403 + ZERO CORS headers
+            for method, path, body in (
+                ("POST", "/v1/control/config/reset", b"{}"),
+                ("POST", "/v1/control/mirrors/sync", b"{}"),
+                ("POST", "/v1/diagnostics/doctor", b"{}"),
+                ("POST", "/v1/control/config", json.dumps({"lockdown": False}).encode("utf-8")),
+                ("GET", "/v1/control/mirrors", None),
+                ("GET", "/v1/control/activity", None),
+            ):
+                req_hdrs = {
+                    "Origin": "deskapp://app",
+                    "X-Privacy-Client": "deskapp",
+                }
+                if body is not None:
+                    req_hdrs["Content-Type"] = "application/json"
+                st_nc, hdrs_nc, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    method,
+                    path,
+                    headers=req_hdrs,
+                    body=body,
+                )
+                self.assertEqual(st_nc, 403, f"Non-CORS route must fail closed: {method} {path}")
+                self._assert_no_cors_headers(hdrs_nc, f"non-CORS {method} {path}")
+
+            # 8. Non-CORS loopback POST /v1/control/settings with X-Privacy-Client (no Origin) STILL requires token
+            st_no_orig, hdrs_no_orig, raw_no_orig = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers={
+                    "X-Privacy-Client": "deskapp",
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({"lockdown": False}).encode("utf-8"),
+            )
+            self.assertEqual(st_no_orig, 403)
+            self.assertEqual(
+                json.loads(raw_no_orig.decode("utf-8"))["error"]["code"],
+                "invalid_control_token",
+            )
+            self._assert_no_cors_headers(hdrs_no_orig, "non-CORS POST without Origin")
 
 
 if __name__ == "__main__":
