@@ -1695,12 +1695,12 @@ header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
 /* ---- One grid for all three tabs. The tabs and a summary stay in view on the left. ---- */
 .workbench { display: grid; grid-template-columns: 430px minmax(0, 1fr); gap: 20px; align-items: start; }
 .rail { position: sticky; top: 0; } #rail { max-height: calc(100vh - 62px); overflow-y: auto; }
-.loop, .side { margin: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.side { margin: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
 /* The first row on the right is as high as the tabs, so both columns start their cards on one line. */
 .top-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; min-height: 46px; margin-bottom: 8px; }
 
 /* ---- Configuration: map and stages ---- */
-.loop { padding: 8px 10px; }
+.loop { margin: 0; padding: 0; }
 svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 118px); min-height: 420px; margin-inline: auto; font: 12.5px var(--sans); }
 .arch text { fill: var(--text); pointer-events: none; }
 .arch .h { font-weight: 650; font-size: 13px; } .arch .s, .arch .e { fill: var(--muted); }
