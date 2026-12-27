@@ -6,11 +6,13 @@ import io
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -382,6 +384,76 @@ class SchemaExecOdsAndSqliteTests(unittest.TestCase):
         tsv_bytes = b"region\tamount\nEU\t125\nUS\t275\n"
         tables = load_tabular_bytes(tsv_bytes, "summary.tsv")
         self.assertEqual(tables["summary"], [{"region": "EU", "amount": 125}, {"region": "US", "amount": 275}])
+
+    def test_p1_4_sqlite_generated_virtual_column_bomb_and_virtual_tables_blocked(self) -> None:
+        # 1. GENERATED ALWAYS AS (replace(...)) VIRTUAL memory-amplification bomb MUST be blocked fail-closed!
+        bomb_db = _make_sqlite_bytes(
+            """
+            CREATE TABLE bomb (
+                a TEXT,
+                b TEXT GENERATED ALWAYS AS (replace(a, 'a', 'aaaaaaaaaa')) VIRTUAL,
+                c TEXT GENERATED ALWAYS AS (replace(b, 'a', 'aaaaaaaaaa')) VIRTUAL
+            );
+            INSERT INTO bomb (a) VALUES ('aaaaaaaaaa');
+            """
+        )
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(bomb_db, "bomb.sqlite")
+
+        # 2. Virtual tables are excluded upfront in sqlite_master.
+        try:
+            vtab_only_db = _make_sqlite_bytes(
+                "CREATE VIRTUAL TABLE docs_fts USING fts5(body); INSERT INTO docs_fts VALUES ('hello');"
+            )
+        except sqlite3.OperationalError:
+            vtab_only_db = None
+        if vtab_only_db is not None:
+            with self.assertRaises(ContractValidationError):
+                load_tabular_bytes(vtab_only_db, "vtab_only.sqlite")
+
+        # 3. Cumulative cell byte cap enforced during streaming iteration.
+        large_text_db = _make_sqlite_bytes(
+            """
+            CREATE TABLE notes (id INT, body TEXT);
+            INSERT INTO notes VALUES (1, '""" + ("X" * 30_000) + """');
+            INSERT INTO notes VALUES (2, '""" + ("Y" * 30_000) + """');
+            INSERT INTO notes VALUES (3, '""" + ("Z" * 30_000) + """');
+            """
+        )
+        with mock.patch("gateway.core.schema_exec.MAX_SQLITE_TOTAL_CELL_BYTES", 50_000):
+            with self.assertRaises(ContractValidationError):
+                load_tabular_bytes(large_text_db, "big_cells.sqlite")
+
+    def test_p2_2_load_tabular_file_traversal_sanitized_errors_and_ods_devices(self) -> None:
+        # 1. Parent traversal '..' refused fail-closed.
+        with self.assertRaises(ContractValidationError):
+            load_tabular_file("../outside.csv")
+
+        # 2. Missing file error sanitizes OSError (never leaks full parent temp directory path!).
+        with tempfile.TemporaryDirectory(prefix="secret_host_marker_dir_") as tmp:
+            missing = Path(tmp) / "missing_report.csv"
+            with self.assertRaises(ContractValidationError) as ctx:
+                load_tabular_file(missing)
+            self.assertNotIn("secret_host_marker_dir_", str(ctx.exception))
+            self.assertIn("FileNotFoundError", str(ctx.exception))
+
+            # 3. Symlinked parent directory refused via O_DIRECTORY | O_NOFOLLOW.
+            real_sub = Path(tmp) / "real_sub"
+            real_sub.mkdir()
+            (real_sub / "ok.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+            link_sub = Path(tmp) / "link_sub"
+            os.symlink(real_sub, link_sub)
+            with self.assertRaises(ContractValidationError):
+                load_tabular_file(link_sub / "ok.csv")
+
+        # 4. ODS archive with FIFO special device entry rejected.
+        fifo_buf = io.BytesIO()
+        with zipfile.ZipFile(fifo_buf, "w") as zf:
+            zi = zipfile.ZipInfo("content.xml")
+            zi.external_attr = (stat.S_IFIFO | 0o600) << 16
+            zf.writestr(zi, b"<root/>")
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(fifo_buf.getvalue(), "fifo.ods")
 
 
 if __name__ == "__main__":

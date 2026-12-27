@@ -6648,6 +6648,119 @@ class PrivacyMcpReadDocumentAndExtendedTableTests(unittest.TestCase):
             self.assertTrue(r_dump.is_error)
             self.assertEqual(r_dump.error_code, "disabled_by_policy")
 
+            # P2-1: Live mirror_strict_additions MUST block analyze_table even when manifest says excluded_strict=False!
+            h_live_strict = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    sandbox_prefer_deterministic_tables=True,
+                    mirror_strict_additions=("data/metrics.sqlite",),
+                ),
+                workspaces=[{"name": "demo", "source_root": src, "mirror_root": mir, "store": store}],
+            )
+            r_live_block = h_live_strict.call_tool(
+                "analyze_table",
+                {
+                    "workspace": "demo",
+                    "path": "data/metrics.sqlite",
+                    "sql": "SELECT COUNT(*) AS n FROM table_1",
+                },
+            )
+            self.assertTrue(r_live_block.is_error)
+            self.assertEqual(r_live_block.error_code, "disabled_by_policy")
+
+    def test_p0_1_p0_2_p1_3_archive_inner_path_strict_manifest_sealing_and_page_cap(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mcp_doc_r1_") as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            mir = root / "mir"
+            (src / "health").mkdir(parents=True)
+            mir.mkdir(parents=True)
+
+            # Build an archive placed inside an allowlisted outer path (`health/bundle.zip`) containing:
+            # - safe doc with PII in snake_case and kebab-case filenames
+            # - STRICT health entry
+            # - mirror_strict_additions entry
+            # - hidden dot-dir & hard-locked secret entries
+            # - innocent path whose extracted text is STRICT medical content
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("docs/brief.txt", b"Standard project roadmap summary.")
+                zf.writestr("clients/clara_vance_report.txt", b"Quarterly client milestone update.")
+                zf.writestr("docs/elena-lindqvist-notes.txt", b"Design review checklist.")
+                zf.writestr("health/blood_panel.txt", b"Routine lab values.")
+                zf.writestr("docs/board_secret.txt", b"Confidential board resolution.")
+                zf.writestr(".aws/config", b"[default]\nregion=eu-west-1")
+                zf.writestr("cfg/credentials.json", b'{"secret":"fake"}')
+                zf.writestr("state/pseudonym_map.json", b"{}")
+                zf.writestr(
+                    "docs/summary_update.txt",
+                    b"Patient ferritin 18 ug/L, blood panel clinical diagnosis and prescription dosage.",
+                )
+            (src / "health" / "bundle.zip").write_bytes(zbuf.getvalue())
+
+            settings = ControlCenterSettings(
+                mirror_strict_allowlist=("health/bundle.zip",),
+                mirror_strict_additions=("docs/board_secret.txt",),
+            )
+            handlers = PrivacyMcpHandlers(
+                settings=settings,
+                workspaces=[{"name": "vault", "source_root": src, "mirror_root": mir}],
+            )
+
+            # P0-1: Even though outer `health/bundle.zip` is allowlisted, inner_path MUST be checked independently!
+            for blocked_inner in (
+                "health/blood_panel.txt",
+                "./health//blood_panel.txt",
+                "docs/board_secret.txt",
+                ".aws/config",
+                "cfg/credentials.json",
+                "state/pseudonym_map.json",
+            ):
+                r_blk = handlers.call_tool(
+                    "read_document",
+                    {"workspace": "vault", "path": "health/bundle.zip", "inner_path": blocked_inner},
+                )
+                self.assertTrue(r_blk.is_error, f"Must block inner_path={blocked_inner!r}")
+                self.assertEqual(r_blk.error_code, "disabled_by_policy")
+                err_payload = json.loads(r_blk.text)
+                self.assertIn("blocked_action", err_payload)
+                self.assertIn("user_approval_prompt", err_payload)
+
+            # P0-1 Wall 1b: Post-extraction STRICT content check runs on norm_inner independently of outer allowlist!
+            r_med = handlers.call_tool(
+                "read_document",
+                {"workspace": "vault", "path": "health/bundle.zip", "inner_path": "docs/summary_update.txt"},
+            )
+            self.assertTrue(r_med.is_error)
+            self.assertEqual(r_med.error_code, "disabled_by_policy")
+            self.assertNotIn("ferritin", r_med.text.lower())
+
+            # P0-2: Sealed archive manifest omits ALL hidden/secret/STRICT entries (zero raw names, integer count only)
+            # AND masks snake_case/kebab-case filename PII (`clara_vance`, `elena-lindqvist`).
+            r_man = handlers.call_tool("read_document", {"workspace": "vault", "path": "health/bundle.zip"})
+            self.assertTrue(r_man.ok, r_man.text)
+            self.assertIn("docs/brief.txt", r_man.text)
+            self.assertIn("omitted_sensitive_entries: 5", r_man.text)
+            for leaked_name in (
+                "blood_panel",
+                "board_secret",
+                ".aws",
+                "credentials.json",
+                "pseudonym_map",
+                "clara_vance",
+                "elena-lindqvist",
+            ):
+                self.assertNotIn(leaked_name, r_man.text.lower(), f"Manifest leaked {leaked_name!r}: {r_man.text}")
+            self.assertIn("<<PERSON_", r_man.text)
+
+            # P1-3: Huge page_start / page_end rejected cleanly with invalid_params.
+            for bad_args in (
+                {"workspace": "vault", "path": "health/bundle.zip", "page_start": 10_001},
+                {"workspace": "vault", "path": "health/bundle.zip", "page_end": 2**31},
+            ):
+                r_pg = handlers.call_tool("read_document", bad_args)
+                self.assertTrue(r_pg.is_error)
+                self.assertEqual(r_pg.error_code, "invalid_params")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1799,6 +1799,7 @@ def evaluate_declarative_rubric(
 
 DEFAULT_MAX_TABULAR_BYTES = 5 * 1024 * 1024  # 5 MiB
 DEFAULT_MAX_SQLITE_BYTES = 10 * 1024 * 1024  # 10 MiB
+MAX_SQLITE_TOTAL_CELL_BYTES = 16 * 1024 * 1024  # 16 MiB cumulative cell cap
 DEFAULT_MAX_TABULAR_ROWS = 10_000
 DEFAULT_MAX_TABULAR_COLS = 256
 DEFAULT_MAX_TABULAR_SHEETS = 16
@@ -2572,10 +2573,10 @@ def _xml_attr_local(elem: ET.Element, local_name: str, default: str = "") -> str
 
 def _parse_ods_repeat(elem: ET.Element, attr: str) -> int:
     raw = _xml_attr_local(elem, attr, "1").strip()
-    try:
-        val = int(raw)
-    except ValueError as exc:
-        raise ContractValidationError(f"Invalid ODS {attr}: {raw!r}.") from exc
+    digits = raw[1:] if raw.startswith(("+", "-")) else raw
+    if not digits or len(digits) > 9 or not digits.isdigit():
+        raise ContractValidationError(f"Invalid ODS {attr}: {raw[:32]!r}.")
+    val = int(raw)
     if val < 1:
         raise ContractValidationError(f"ODS {attr} must be >= 1.")
     return val
@@ -2593,21 +2594,25 @@ def _load_ods_bytes(
     try:
         zf = zipfile.ZipFile(io.BytesIO(raw_bytes), "r")
     except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, OSError) as exc:
-        raise ContractValidationError(f"Invalid ODS archive {Path(filename).name!r}: {exc}") from exc
+        raise ContractValidationError(f"Invalid ODS archive {Path(filename).name!r}: {type(exc).__name__}") from exc
 
+    archive_len = len(raw_bytes)
     with zf:
         entry_map = _validate_xlsx_zip_entries(zf.infolist(), max_uncompressed_bytes=max_uncompressed_bytes)
         for info in entry_map.values():
-            if (info.external_attr >> 16) and stat.S_ISLNK(info.external_attr >> 16):
-                raise ContractValidationError("ODS archive contains a symlink entry.")
+            mode = info.external_attr >> 16
+            if mode and (stat.S_ISLNK(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode) or stat.S_ISFIFO(mode)):
+                raise ContractValidationError("ODS archive contains a symlink or special device entry.")
+            eff_comp = min(info.compress_size, archive_len)
             if info.file_size > _ODS_RATIO_CHECK_MIN_BYTES and (
-                info.compress_size <= 0 or (info.file_size / info.compress_size) > _ODS_MAX_COMPRESSION_RATIO
+                eff_comp <= 0 or (info.file_size / eff_comp) > _ODS_MAX_COMPRESSION_RATIO
             ):
                 raise ContractValidationError("ODS archive exceeded safe compression ratio guard.")
         if "content.xml" not in entry_map:
             raise ContractValidationError(f"ODS archive {Path(filename).name!r} is missing content.xml.")
 
         info = entry_map["content.xml"]
+        eff_comp = min(info.compress_size, archive_len)
         chunks: list[bytes] = []
         actual = 0
         try:
@@ -2617,14 +2622,14 @@ def _load_ods_bytes(
                     if actual > max_uncompressed_bytes:
                         raise ContractValidationError("ODS archive exceeded uncompressed byte limit.")
                     if actual > _ODS_RATIO_CHECK_MIN_BYTES and (
-                        info.compress_size <= 0 or (actual / info.compress_size) > _ODS_MAX_COMPRESSION_RATIO
+                        eff_comp <= 0 or (actual / eff_comp) > _ODS_MAX_COMPRESSION_RATIO
                     ):
                         raise ContractValidationError("ODS archive exceeded safe compression ratio guard.")
                     chunks.append(piece)
         except ContractValidationError:
             raise
         except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, RuntimeError, OSError) as exc:
-            raise ContractValidationError(f"Failed to read ODS content.xml: {exc}") from exc
+            raise ContractValidationError(f"Failed to read ODS content.xml: {type(exc).__name__}") from exc
 
     root = _parse_safe_xlsx_xml(b"".join(chunks), "content.xml")
     table_elems = [el for el in root.iter() if _xml_local_tag(el.tag) == "table"]
@@ -2715,6 +2720,7 @@ def _load_sqlite_bytes(
     max_rows: int,
     max_cols: int,
     max_tables: int,
+    max_bytes: int = DEFAULT_MAX_SQLITE_BYTES,
 ) -> dict[str, list[dict[str, Any]]]:
     if len(raw_bytes) < 100 or raw_bytes[:16] != _SQLITE_MAGIC_HEADER:
         raise ContractValidationError(f"Invalid SQLite database header in {Path(filename).name!r}.")
@@ -2722,10 +2728,9 @@ def _load_sqlite_bytes(
     def _ro_authorizer(action: int, arg1: str | None, arg2: str | None, dbname: str | None, source: str | None) -> int:
         if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ):
             return sqlite3.SQLITE_OK
-        if action == sqlite3.SQLITE_FUNCTION and arg2 and arg2.lower() in ALLOWED_SQL_FUNCTIONS:
-            return sqlite3.SQLITE_OK
         return sqlite3.SQLITE_DENY
 
+    cell_byte_cap = min(MAX_SQLITE_TOTAL_CELL_BYTES, max(65_536, max_bytes * 4))
     tmp_dir: Path | None = None
     conn: sqlite3.Connection | None = None
     try:
@@ -2735,14 +2740,23 @@ def _load_sqlite_bytes(
         else:
             tmp_dir = Path(tempfile.mkdtemp(prefix="apk_sqlite_ro_"))
             db_path = tmp_dir / "input.sqlite"
-            fd = os.open(str(db_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(
+                str(db_path),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
             try:
-                os.write(fd, raw_bytes)
-            finally:
+                os.fchmod(fd, 0o600)
+            except Exception:
                 os.close(fd)
+                raise
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_bytes)
             conn = sqlite3.connect(f"file:{urllib.parse.quote(str(db_path))}?mode=ro&immutable=1", uri=True, check_same_thread=False)
 
         conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA trusted_schema = OFF")
+        conn.execute("PRAGMA cell_size_check = ON")
         if hasattr(conn, "setlimit"):
             for lim_name, lim_val in (
                 ("SQLITE_LIMIT_LENGTH", _SQLITE_LIMIT_LENGTH),
@@ -2756,37 +2770,95 @@ def _load_sqlite_bytes(
 
         deadline = time.monotonic() + 2.0
         conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 5000)
-        conn.set_authorizer(_ro_authorizer)
 
-        raw_tables = [
-            r[0]
+        vtab_names = {
+            r[0].lower()
             for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT ?",
-                (max_tables + 1,),
+                "SELECT name FROM sqlite_master "
+                "WHERE type = 'table' AND sql IS NOT NULL "
+                "AND lower(ltrim(sql)) LIKE 'create virtual table%'"
             ).fetchall()
             if isinstance(r[0], str) and r[0]
+        }
+        vtab_shadow_names = {
+            f"{vt}{suf}"
+            for vt in vtab_names
+            for suf in ("_data", "_idx", "_content", "_docsize", "_config", "_node", "_rowid", "_parent", "_stat", "_segdir", "_segments")
+        }
+        master_rows = conn.execute(
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+            "AND sql IS NOT NULL AND lower(ltrim(sql)) NOT LIKE 'create virtual table%' "
+            "ORDER BY name LIMIT ?",
+            (max_tables + len(vtab_shadow_names) + 1,),
+        ).fetchall()
+        raw_tables = [
+            r[0]
+            for r in master_rows
+            if isinstance(r[0], str)
+            and r[0]
+            and r[0].lower() not in vtab_shadow_names
+            and isinstance(r[1], str)
+            and not re.match(r"^\s*create\s+virtual\s+table\b", r[1], re.IGNORECASE)
         ]
         if not raw_tables:
             raise ContractValidationError(f"SQLite database {Path(filename).name!r} contains no user tables.")
         if len(raw_tables) > max_tables:
             raise ContractValidationError(f"SQLite database exceeds maximum allowed tables ({max_tables}).")
 
+        # Inspect table_xinfo before attaching the zero-function authorizer so virtual generated columns
+        # (which can amplify memory via replace/etc. without triggering SQLITE_FUNCTION) are rejected upfront.
+        for raw_tname in raw_tables:
+            escaped_tbl = raw_tname.replace('"', '""')
+            xinfo = conn.execute(f'PRAGMA table_xinfo("{escaped_tbl}")').fetchall()
+            if len(xinfo) > max_cols:
+                raise ContractValidationError(f"SQLite table {raw_tname!r} exceeds maximum allowed columns ({max_cols}).")
+            if any(len(col_meta) >= 7 and col_meta[6] == 2 for col_meta in xinfo):
+                raise ContractValidationError(
+                    f"SQLite table {raw_tname!r} contains virtual generated columns, which are blocked for security."
+                )
+
+        # Zero-function read-only authorizer for all table data reads.
+        conn.set_authorizer(_ro_authorizer)
+
         tables: dict[str, list[dict[str, Any]]] = {}
         seen_lower: set[str] = set()
         total_rows = 0
+        total_cell_bytes = 0
         for idx, raw_tname in enumerate(raw_tables, start=1):
             remaining = max_rows - total_rows
             cur = conn.execute(f'SELECT * FROM "{raw_tname.replace(chr(34), chr(34) * 2)}" LIMIT ?', (remaining + 1,))
             raw_cols = [d[0] for d in (cur.description or ())]
             if len(raw_cols) > max_cols:
                 raise ContractValidationError(f"SQLite table {raw_tname!r} exceeds maximum allowed columns ({max_cols}).")
-            fetched = cur.fetchall()
-            if len(fetched) > remaining:
-                raise ContractValidationError(f"SQLite database exceeds maximum allowed row count ({max_rows}).")
-            if not fetched or not raw_cols:
+            if not raw_cols:
                 continue
             headers = _deduplicate_headers(raw_cols)
-            rows = [{headers[i]: _coerce_sqlite_cell(rv[i]) for i in range(len(headers))} for rv in fetched]
+            n_cols = len(headers)
+            rows: list[dict[str, Any]] = []
+            for rv in cur:
+                if len(rows) >= remaining:
+                    raise ContractValidationError(f"SQLite database exceeds maximum allowed row count ({max_rows}).")
+                row_dict: dict[str, Any] = {}
+                for i in range(n_cols):
+                    raw_val = rv[i]
+                    if isinstance(raw_val, (bytes, bytearray)):
+                        coerced: Any = f"<blob:{len(raw_val)}B>"
+                        total_cell_bytes += len(coerced) + min(len(raw_val), 65_536)
+                    else:
+                        coerced = _coerce_sqlite_cell(raw_val)
+                        if isinstance(coerced, str):
+                            total_cell_bytes += len(coerced.encode("utf-8"))
+                        else:
+                            total_cell_bytes += 8
+                    if total_cell_bytes > cell_byte_cap:
+                        raise ContractValidationError(
+                            f"SQLite database exceeds maximum cumulative cell byte limit ({cell_byte_cap} bytes)."
+                        )
+                    row_dict[headers[i]] = coerced
+                rows.append(row_dict)
+            if not rows:
+                continue
             total_rows += len(rows)
             base_name = _sanitize_tabular_table_name(raw_tname, fallback=f"table_{idx}")
             cand, suffix = base_name, 2
@@ -2798,7 +2870,7 @@ def _load_sqlite_bytes(
     except ContractValidationError:
         raise
     except sqlite3.DatabaseError as exc:
-        raise ContractValidationError(f"Failed to read SQLite database {Path(filename).name!r}: {exc}") from exc
+        raise ContractValidationError(f"Failed to read SQLite database {Path(filename).name!r}: {type(exc).__name__}") from exc
     finally:
         if conn is not None:
             try:
@@ -2888,10 +2960,80 @@ def load_tabular_bytes(
             max_rows=max_rows,
             max_cols=max_cols,
             max_tables=max_tables,
+            max_bytes=eff_max_bytes,
         )
     raise ContractValidationError(
         f"Unsupported tabular file extension {suffix!r}; expected .csv, .tsv, .json, .xlsx, .ods, .sqlite, .sqlite3, or .db."
     )
+
+
+def _is_valid_macos_root_alias(path: Path) -> bool:
+    """Allow only macOS root-owned OS compatibility symlinks (``/var``, ``/tmp``, ``/etc``)."""
+    if sys.platform != "darwin":
+        return False
+    raw = str(path)
+    if raw not in {"/var", "/tmp", "/etc"}:
+        return False
+    try:
+        st = os.lstat(raw)
+        if not stat.S_ISLNK(st.st_mode) or st.st_uid != 0:
+            return False
+        return os.readlink(raw) == f"private{raw}"
+    except OSError:
+        return False
+
+
+def _open_tabular_parent_dir_nofollow(target: Path) -> tuple[int, str]:
+    """Open ``target.parent`` step-by-step using ``O_RDONLY | O_DIRECTORY | O_NOFOLLOW`` + ``dir_fd``."""
+    if not target.name or target.name in (".", ".."):
+        raise ContractValidationError("Invalid tabular file path.")
+    if ".." in target.parts:
+        raise ContractValidationError("Refusing parent-traversal ('..') in tabular file path.")
+
+    abs_target = target if target.is_absolute() else (Path.cwd() / target)
+    parent_parts = list(abs_target.parent.parts)
+    if not parent_parts:
+        raise ContractValidationError("Invalid directory for tabular file path.")
+
+    anchor = parent_parts[0]
+    segs = parent_parts[1:]
+    if (
+        sys.platform == "darwin"
+        and anchor == "/"
+        and segs
+        and _is_valid_macos_root_alias(Path("/") / segs[0])
+    ):
+        segs = ["private", *segs]
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        cur_fd = os.open(anchor, dir_flags)
+    except OSError as exc:
+        raise ContractValidationError(f"Unable to open tabular root directory ({type(exc).__name__}).") from exc
+
+    try:
+        for seg in segs:
+            if seg in ("", "."):
+                continue
+            if seg == "..":
+                raise ContractValidationError("Refusing parent-traversal ('..') in tabular file path.")
+            try:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ContractValidationError(
+                        "Refusing symlink or non-directory component in tabular file path."
+                    ) from exc
+                raise ContractValidationError(
+                    f"Unable to traverse tabular file directory ({type(exc).__name__})."
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+    return cur_fd, abs_target.name
 
 
 def load_tabular_file(
@@ -2904,56 +3046,49 @@ def load_tabular_file(
     max_uncompressed_bytes: int = DEFAULT_MAX_XLSX_UNCOMPRESSED_BYTES,
     max_tables: int = DEFAULT_MAX_SQLITE_TABLES,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Read a regular non-symlink tabular/SQLite file with ``O_NOFOLLOW | O_NONBLOCK``."""
+    """Read a regular non-symlink tabular/SQLite file via step-by-step ``O_DIRECTORY | O_NOFOLLOW`` + ``dir_fd``."""
     if not isinstance(path, (Path, str)) or (isinstance(path, str) and not path.strip()):
         raise ContractValidationError("path must be a non-empty Path or string.")
     target = Path(path)
+    if ".." in target.parts:
+        raise ContractValidationError("Refusing parent-traversal ('..') in tabular file path.")
     suffix = target.suffix.lower()
     eff_max_bytes = (
         DEFAULT_MAX_SQLITE_BYTES if suffix in _SQLITE_SUFFIXES else DEFAULT_MAX_TABULAR_BYTES
     ) if max_bytes is None else _require_positive_bound(max_bytes, "max_bytes")
 
-    # Walk ancestor path segments refusing symlinks (allowing macOS /var, /tmp, /etc root aliases).
-    cur = Path(target.anchor) if target.is_absolute() else Path(".")
-    for part in target.parts[1:] if target.is_absolute() else target.parts:
-        cur = cur / part
-        if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
-            continue
+    parent_fd, leaf = _open_tabular_parent_dir_nofollow(target)
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
         try:
-            if stat.S_ISLNK(os.lstat(cur).st_mode):
-                raise ContractValidationError(f"Refusing symlink tabular path component: {target.name!r}.")
-        except FileNotFoundError:
-            break
+            fd = os.open(leaf, flags, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
+                raise ContractValidationError(f"Refusing symlink or non-regular tabular file {target.name!r}.") from exc
+            raise ContractValidationError(
+                f"Unable to open tabular file {target.name!r} ({type(exc).__name__})."
+            ) from exc
 
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    if hasattr(os, "O_NONBLOCK"):
-        flags |= os.O_NONBLOCK
-    try:
-        fd = os.open(str(target), flags)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
-            raise ContractValidationError(f"Refusing symlink or non-regular tabular file {target.name!r}.") from exc
-        raise ContractValidationError(f"Unable to open tabular file {target.name!r}: {exc}") from exc
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ContractValidationError(f"Tabular path {target.name!r} is not a regular file.")
-        if st.st_size > eff_max_bytes:
-            raise ContractValidationError(f"Tabular file exceeds max size ({eff_max_bytes} bytes).")
-        chunks: list[bytes] = []
-        total = 0
-        cap = eff_max_bytes + 1
-        while total < cap:
-            piece = os.read(fd, min(65_536, cap - total))
-            if not piece:
-                break
-            chunks.append(piece)
-            total += len(piece)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ContractValidationError(f"Tabular path {target.name!r} is not a regular file.")
+            if st.st_size > eff_max_bytes:
+                raise ContractValidationError(f"Tabular file exceeds max size ({eff_max_bytes} bytes).")
+            chunks: list[bytes] = []
+            total = 0
+            cap = eff_max_bytes + 1
+            while total < cap:
+                piece = os.read(fd, min(65_536, cap - total))
+                if not piece:
+                    break
+                chunks.append(piece)
+                total += len(piece)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(parent_fd)
 
     if total > eff_max_bytes:
         raise ContractValidationError(f"Tabular file exceeds max size ({eff_max_bytes} bytes).")

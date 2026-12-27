@@ -11,28 +11,33 @@ from __future__ import annotations
 import email
 import email.policy
 import errno
-import html
+import html.parser
 import io
 import os
 import posixpath
 import re
+import selectors
 import shutil
 import stat
 import subprocess
 import tarfile
 import tempfile
+import threading
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from .contracts import ContractValidationError, CoreGatewayError
 from .telemetry import open_parent_dir_nofollow, reject_symlinks, sanitize_audit_text
 
 DEFAULT_MAX_CHARS = 12_000
 HARD_MAX_CHARS = 40_000
+MAX_PAGE_NUMBER = 10_000
+MAX_XML_DEPTH = 64
 MAX_OFFICE_ZIP_BYTES = 15 * 1024 * 1024
 MAX_OFFICE_UNCOMPRESSED_BYTES = 30 * 1024 * 1024
 MAX_OFFICE_ZIP_ENTRIES = 500
@@ -47,7 +52,10 @@ PDF_SCANNED_MIN_CHARS = 40
 PDF_SUBPROCESS_TIMEOUT_S = 15.0
 
 MAX_RTF_BYTES = 10 * 1024 * 1024
+MAX_RTF_DEPTH = 256
 MAX_EML_BYTES = 15 * 1024 * 1024
+MAX_EML_PARTS = 200
+MAX_EML_DECODED_BYTES = 2 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 25 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES = 200
 MAX_ARCHIVE_INSPECT_ENTRIES = 2000
@@ -59,23 +67,23 @@ ARCHIVE_EXTENSIONS: frozenset[str] = frozenset({".zip", ".tar", ".tar.gz", ".tgz
 NESTED_ARCHIVE_EXTENSIONS: frozenset[str] = ARCHIVE_EXTENSIONS | frozenset({".gz", ".bz2", ".xz", ".7z", ".rar"})
 SUPPORTED_DOCUMENT_EXTENSIONS: frozenset[str] = OFFICE_EXTENSIONS | ARCHIVE_EXTENSIONS | frozenset({".pdf", ".rtf", ".eml"})
 BLOCKED_ARCHIVE_EXTENSIONS: frozenset[str] = frozenset({
-    ".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".exe", ".dll",
-    ".dmg", ".pkg", ".app", ".so", ".dylib", ".pyc", ".pyo", ".class", ".o", ".a", ".bin", ".iso", ".img",
+    ".env", ".pem", ".key", ".p12", ".p8", ".pfx", ".jks", ".keystore", ".kdbx", ".age", ".gpg", ".asc",
+    ".exe", ".dll", ".dmg", ".pkg", ".app", ".so", ".dylib", ".pyc", ".pyo", ".class", ".o", ".a", ".bin", ".iso", ".img",
 })
 BLOCKED_ARCHIVE_BASENAMES: frozenset[str] = frozenset({
-    ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".netrc", ".npmrc", ".pypirc",
+    ".env", ".envrc", ".htpasswd", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+    ".netrc", ".npmrc", ".pypirc", "credentials.json", "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml",
 })
 
 _XML_FORBIDDEN_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _XML_ENCODING_ATTR_RE = re.compile(r"(<\?xml\b[^>]*?)\s+encoding\s*=\s*(['\"])[^'\"]*\2", re.IGNORECASE)
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_PPTX_SLIDE_RE = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
-_PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\n?endstream", re.DOTALL)
-_PDF_BT_ET_RE = re.compile(rb"BT\b(.*?)\bET", re.DOTALL)
+_PPTX_SLIDE_RE = re.compile(r"^ppt/slides/slide(\d{1,9})\.xml$")
 _PDF_HEX_STR_RE = re.compile(rb"<([0-9A-Fa-f\s]+)>")
-_HTML_SKIP_RE = re.compile(r"<(?:script|style|head)\b[^>]*>[\s\S]*?</(?:script|style|head)\s*>", re.IGNORECASE)
-_HTML_BREAK_RE = re.compile(r"</?(?:p|div|br|tr|li|h[1-6]|blockquote)\b[^>]*>", re.IGNORECASE)
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_HTML_SKIP_TAGS: frozenset[str] = frozenset({"script", "style", "head"})
+_HTML_BREAK_TAGS: frozenset[str] = frozenset({
+    "p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote",
+})
 _RTF_SKIP_DESTS: frozenset[str] = frozenset({
     "fonttbl", "colortbl", "stylesheet", "pict", "object", "header", "footer",
     "headerl", "headerr", "headerf", "footerl", "footerr", "footerf", "info",
@@ -116,6 +124,7 @@ class DocumentReadResult:
     entries: tuple[dict[str, Any], ...] = ()
     attachments: tuple[dict[str, str], ...] = ()
     warnings: tuple[str, ...] = ()
+    omitted_entries: int = 0
 
     def to_audit_dict(self) -> dict[str, Any]:
         return {
@@ -126,6 +135,7 @@ class DocumentReadResult:
             "ocr_used": self.ocr_used,
             "scanned_pdf": self.scanned_pdf,
             "entry_count": len(self.entries),
+            "omitted_entries": self.omitted_entries,
             "attachment_count": len(self.attachments),
             "warnings": list(self.warnings),
         }
@@ -134,6 +144,30 @@ class DocumentReadResult:
 def detect_document_extension(filename: str) -> str:
     name = (filename or "").strip().lower()
     return ".tar.gz" if name.endswith(".tar.gz") else Path(name).suffix.lower()
+
+
+def max_bytes_for_extension(ext: str) -> int:
+    """Return the fail-closed byte cap for a supported document or archive extension."""
+    return _EXT_SIZE_CAPS.get((ext or "").strip().lower(), MAX_ARCHIVE_MEMBER_BYTES)
+
+
+def _parse_bounded_int(
+    raw: str | None, *, default: int, min_val: int, max_val: int, max_digits: int = 9,
+) -> int:
+    if not raw:
+        return default
+    s = raw.strip()
+    if not s:
+        return default
+    digits = s[1:] if s[0] in ("+", "-") else s
+    if not digits or len(digits) > max_digits or not digits.isdigit():
+        return default
+    val = int(s)
+    if val < min_val:
+        return min_val
+    if val > max_val:
+        return max_val
+    return val
 
 
 def _cap_text(text: str, max_chars: int) -> tuple[str, bool]:
@@ -229,23 +263,30 @@ def _validate_archive_entry_path(raw_name: str, *, allow_root_dot: bool = False)
     return norm
 
 
+validate_archive_entry_path = _validate_archive_entry_path
+
+
 def _is_blocked_archive_path(entry_path: str) -> bool:
     parts = [p.lower() for p in entry_path.split("/") if p]
     if not parts:
         return True
+    if any(p in (".git", "_live") or p.startswith(".") for p in parts):
+        return True
     leaf = parts[-1]
     if leaf in BLOCKED_ARCHIVE_BASENAMES or leaf.startswith((".env.", "pseudonym_map.")):
         return True
-    return any(p in (".git", "_live") for p in parts[:-1]) or Path(leaf).suffix.lower() in BLOCKED_ARCHIVE_EXTENSIONS
+    return Path(leaf).suffix.lower() in BLOCKED_ARCHIVE_EXTENSIONS
 
 
-def _check_ratio(uncompressed: int, compressed: int, label: str) -> None:
-    if uncompressed > _RATIO_MIN_BYTES and (compressed <= 0 or uncompressed / compressed > MAX_COMPRESSION_RATIO):
+def _check_ratio(uncompressed: int, compressed: int, label: str, *, archive_size: int | None = None) -> None:
+    eff_comp = min(compressed, archive_size) if archive_size is not None else compressed
+    if uncompressed > _RATIO_MIN_BYTES and (eff_comp <= 0 or uncompressed / eff_comp > MAX_COMPRESSION_RATIO):
         raise DocumentSecurityError(f"{label} exceeded safe compression ratio guard (possible zip bomb).")
 
 
 def _validate_zip_entries(
-    zf: zipfile.ZipFile, *, max_entries: int, max_uncompressed: int, max_member_bytes: int, label: str, check_total: bool = True,
+    zf: zipfile.ZipFile, *, max_entries: int, max_uncompressed: int, max_member_bytes: int, label: str,
+    check_total: bool = True, archive_size: int | None = None,
 ) -> list[tuple[str, zipfile.ZipInfo]]:
     infos = zf.infolist()
     if len(infos) > max_entries:
@@ -261,7 +302,7 @@ def _validate_zip_entries(
             continue
         if info.file_size < 0 or info.file_size > max_member_bytes:
             raise DocumentSecurityError(f"{label} member exceeds max uncompressed bytes.")
-        _check_ratio(info.file_size, info.compress_size, label)
+        _check_ratio(info.file_size, info.compress_size, label, archive_size=archive_size)
         declared_total += info.file_size
         if check_total and declared_total > max_uncompressed:
             raise DocumentSecurityError(f"{label} exceeds max uncompressed bytes.")
@@ -269,7 +310,10 @@ def _validate_zip_entries(
     return validated
 
 
-def _read_zip_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo, *, max_member: int, budget: list[int], label: str) -> bytes:
+def _read_zip_member(
+    zf: zipfile.ZipFile, info: zipfile.ZipInfo, *, max_member: int, budget: list[int], label: str,
+    archive_size: int | None = None,
+) -> bytes:
     chunks, read_n = [], 0
     try:
         with zf.open(info, "r") as stream:
@@ -278,13 +322,24 @@ def _read_zip_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo, *, max_member: 
                 budget[0] -= len(piece)
                 if read_n > max_member or budget[0] < 0:
                     raise DocumentSecurityError(f"{label} exceeded decompressed byte cap.")
-                _check_ratio(read_n, info.compress_size, label)
+                _check_ratio(read_n, info.compress_size, label, archive_size=archive_size)
                 chunks.append(piece)
     except DocumentSecurityError:
         raise
     except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, RuntimeError, OSError) as exc:
         raise DocumentReaderError(f"Failed to read {label} entry: {type(exc).__name__}") from exc
     return b"".join(chunks)
+
+
+def _check_xml_depth(root: ET.Element, label: str, *, max_depth: int = MAX_XML_DEPTH) -> None:
+    stack: list[tuple[ET.Element, int]] = [(root, 0)]
+    while stack:
+        el, depth = stack.pop()
+        if depth > max_depth:
+            raise DocumentSecurityError(f"XML nesting in {label} exceeds maximum depth ({max_depth}).")
+        nxt_depth = depth + 1
+        for ch in el:
+            stack.append((ch, nxt_depth))
 
 
 def _parse_safe_xml(xml_bytes: bytes, label: str) -> ET.Element:
@@ -300,9 +355,13 @@ def _parse_safe_xml(xml_bytes: bytes, label: str) -> ET.Element:
     if is_utf16:
         text = _XML_ENCODING_ATTR_RE.sub(r"\1", text, count=1)
     try:
-        return ET.fromstring(text)
+        root = ET.fromstring(text)
+    except RecursionError as exc:
+        raise DocumentSecurityError(f"XML nesting in {label} exceeds safe recursion depth.") from exc
     except ET.ParseError as exc:
         raise DocumentReaderError(f"Malformed XML in {label}.") from exc
+    _check_xml_depth(root, label, max_depth=MAX_XML_DEPTH)
+    return root
 
 
 def _open_office_zip(raw_bytes: bytes, label: str) -> tuple[zipfile.ZipFile, dict[str, zipfile.ZipInfo]]:
@@ -315,7 +374,7 @@ def _open_office_zip(raw_bytes: bytes, label: str) -> tuple[zipfile.ZipFile, dic
     try:
         entries = dict(_validate_zip_entries(
             zf, max_entries=MAX_OFFICE_ZIP_ENTRIES, max_uncompressed=MAX_OFFICE_UNCOMPRESSED_BYTES,
-            max_member_bytes=MAX_OFFICE_UNCOMPRESSED_BYTES, label=label,
+            max_member_bytes=MAX_OFFICE_UNCOMPRESSED_BYTES, label=label, archive_size=len(raw_bytes),
         ))
     except Exception:
         zf.close()
@@ -361,7 +420,10 @@ def _extract_docx(raw_bytes: bytes, page_start: int | None, page_end: int | None
         if "word/document.xml" not in entries:
             raise DocumentReaderError("DOCX missing word/document.xml.")
         root = _parse_safe_xml(
-            _read_zip_member(zf, entries["word/document.xml"], max_member=MAX_OFFICE_UNCOMPRESSED_BYTES, budget=[MAX_OFFICE_UNCOMPRESSED_BYTES], label="DOCX"),
+            _read_zip_member(
+                zf, entries["word/document.xml"], max_member=MAX_OFFICE_UNCOMPRESSED_BYTES,
+                budget=[MAX_OFFICE_UNCOMPRESSED_BYTES], label="DOCX", archive_size=len(raw_bytes),
+            ),
             "word/document.xml",
         )
     pages: list[list[str]] = [[]]
@@ -412,43 +474,75 @@ def _extract_pptx(raw_bytes: bytes, page_start: int | None, page_end: int | None
             raise DocumentReaderError("PPTX contains no slides.")
         total, budget, sections = len(slides), [MAX_OFFICE_UNCOMPRESSED_BYTES], []
         for snum, spath in slides[(page_start - 1 if page_start else 0) : (page_end or total)]:
-            body = _slide_text(_parse_safe_xml(_read_zip_member(zf, entries[spath], max_member=MAX_OFFICE_UNCOMPRESSED_BYTES, budget=budget, label="PPTX"), spath))
+            body = _slide_text(_parse_safe_xml(_read_zip_member(zf, entries[spath], max_member=MAX_OFFICE_UNCOMPRESSED_BYTES, budget=budget, label="PPTX", archive_size=len(raw_bytes)), spath))
             npath = f"ppt/notesSlides/notesSlide{snum}.xml"
-            notes = _slide_text(_parse_safe_xml(_read_zip_member(zf, entries[npath], max_member=MAX_OFFICE_UNCOMPRESSED_BYTES, budget=budget, label="PPTX"), npath))[:1500].strip() if npath in entries else ""
+            notes = _slide_text(_parse_safe_xml(_read_zip_member(zf, entries[npath], max_member=MAX_OFFICE_UNCOMPRESSED_BYTES, budget=budget, label="PPTX", archive_size=len(raw_bytes)), npath))[:1500].strip() if npath in entries else ""
             sections.append(f"## Slide {snum}" + (f"\n{body}" if body else "") + (f"\nNotes: {notes}" if notes else ""))
     text, trunc = _cap_text("\n\n".join(sections), max_chars)
     return DocumentReadResult(format="pptx", text=text, truncated=trunc, page_count=total)
 
 
 def _extract_odf(raw_bytes: bytes, *, is_odp: bool, page_start: int | None, page_end: int | None, max_chars: int) -> DocumentReadResult:
-    def _inline(el: ET.Element) -> str:
-        parts = [el.text] if el.text else []
-        for ch in el:
-            loc = _xml_local(ch.tag)
-            if loc == "s":
-                parts.append(" " * min(max(1, int(_xml_attr(ch, "c", "1") or 1)), 16))
-            elif loc == "tab":
-                parts.append("\t")
-            elif loc == "line-break":
-                parts.append("\n")
+    def _inline(root_el: ET.Element) -> str:
+        parts: list[str] = [root_el.text] if root_el.text else []
+        stack: list[tuple[ET.Element, int, int]] = [(root_el, 0, 0)]
+        while stack:
+            el, idx, depth = stack[-1]
+            if idx < len(el):
+                stack[-1] = (el, idx + 1, depth)
+                ch = el[idx]
+                loc = _xml_local(ch.tag)
+                if loc == "s":
+                    parts.append(" " * _parse_bounded_int(_xml_attr(ch, "c", "1"), default=1, min_val=1, max_val=16))
+                    if ch.tail:
+                        parts.append(ch.tail)
+                elif loc == "tab":
+                    parts.append("\t")
+                    if ch.tail:
+                        parts.append(ch.tail)
+                elif loc == "line-break":
+                    parts.append("\n")
+                    if ch.tail:
+                        parts.append(ch.tail)
+                else:
+                    if depth + 1 > MAX_XML_DEPTH:
+                        raise DocumentSecurityError(f"ODF XML nesting exceeds maximum depth ({MAX_XML_DEPTH}).")
+                    if ch.text:
+                        parts.append(ch.text)
+                    stack.append((ch, 0, depth + 1))
             else:
-                parts.append(_inline(ch))
-            if ch.tail:
-                parts.append(ch.tail)
+                stack.pop()
+                if stack and el.tail:
+                    parts.append(el.tail)
         return "".join(parts)
 
     def _blocks(container: ET.Element) -> list[str]:
         out: list[str] = []
-        for ch in container:
+        stack: list[tuple[ET.Element, int, int, int]] = [(container, 0, 0, 0)]
+        while stack:
+            cur, idx, depth, list_depth = stack[-1]
+            if idx >= len(cur):
+                stack.pop()
+                continue
+            stack[-1] = (cur, idx + 1, depth, list_depth)
+            ch = cur[idx]
             loc = _xml_local(ch.tag)
-            if loc == "h" and (txt := _inline(ch).strip()):
-                out.append(f"{'#' * min(max(1, int(_xml_attr(ch, 'outline-level', '1') or 1)), 6)} {txt}")
-            elif loc == "p" and (txt := _inline(ch).strip()):
-                out.append(txt)
+            prefix = "- " * list_depth
+            if loc == "h":
+                if txt := _inline(ch).strip():
+                    lvl = _parse_bounded_int(_xml_attr(ch, "outline-level", "1"), default=1, min_val=1, max_val=6)
+                    out.append(f"{prefix}{'#' * lvl} {txt}")
+            elif loc == "p":
+                if txt := _inline(ch).strip():
+                    out.append(f"{prefix}{txt}")
             elif loc == "list":
-                for item in ch:
-                    if _xml_local(item.tag) == "list-item":
-                        out.extend(f"- {s}" for s in _blocks(item))
+                if depth + 1 > MAX_XML_DEPTH:
+                    raise DocumentSecurityError(f"ODF XML nesting exceeds maximum depth ({MAX_XML_DEPTH}).")
+                stack.append((ch, 0, depth + 1, list_depth))
+            elif loc == "list-item":
+                if depth + 1 > MAX_XML_DEPTH:
+                    raise DocumentSecurityError(f"ODF XML nesting exceeds maximum depth ({MAX_XML_DEPTH}).")
+                stack.append((ch, 0, depth + 1, list_depth + 1))
             elif loc == "table":
                 rows: list[list[str]] = []
                 for row_el in ch:
@@ -458,7 +552,7 @@ def _extract_odf(raw_bytes: bytes, *, is_odp: bool, page_start: int | None, page
                     for ce in row_el:
                         if _xml_local(ce.tag) not in ("table-cell", "covered-table-cell"):
                             continue
-                        rep = max(1, int(_xml_attr(ce, "number-columns-repeated", "1") or 1))
+                        rep = _parse_bounded_int(_xml_attr(ce, "number-columns-repeated", "1"), default=1, min_val=1, max_val=1_000_000)
                         txt = " ".join(_inline(p).strip() for p in ce if _xml_local(p.tag) in ("p", "h")).strip()
                         if txt or rep <= 32:
                             cells.extend([txt] * min(rep, 64))
@@ -469,9 +563,11 @@ def _extract_odf(raw_bytes: bytes, *, is_odp: bool, page_start: int | None, page
                     if len(rows) >= 200:
                         break
                 if md := _md_table(rows):
-                    out.append(md)
+                    out.append(f"{prefix}{md}")
             elif loc in ("frame", "text-box", "section", "g", "notes"):
-                out.extend(_blocks(ch))
+                if depth + 1 > MAX_XML_DEPTH:
+                    raise DocumentSecurityError(f"ODF XML nesting exceeds maximum depth ({MAX_XML_DEPTH}).")
+                stack.append((ch, 0, depth + 1, list_depth))
         return out
 
     fmt = "odp" if is_odp else "odt"
@@ -480,7 +576,10 @@ def _extract_odf(raw_bytes: bytes, *, is_odp: bool, page_start: int | None, page
         if "content.xml" not in entries:
             raise DocumentReaderError(f"{fmt.upper()} missing content.xml.")
         root = _parse_safe_xml(
-            _read_zip_member(zf, entries["content.xml"], max_member=MAX_OFFICE_UNCOMPRESSED_BYTES, budget=[MAX_OFFICE_UNCOMPRESSED_BYTES], label=fmt.upper()),
+            _read_zip_member(
+                zf, entries["content.xml"], max_member=MAX_OFFICE_UNCOMPRESSED_BYTES,
+                budget=[MAX_OFFICE_UNCOMPRESSED_BYTES], label=fmt.upper(), archive_size=len(raw_bytes),
+            ),
             "content.xml",
         )
     if is_odp:
@@ -502,6 +601,67 @@ def _extract_odf(raw_bytes: bytes, *, is_odp: bool, page_start: int | None, page
         return DocumentReadResult(format="odt", text=text, truncated=trunc, page_count=total)
     text, trunc = _cap_text(joined, max_chars)
     return DocumentReadResult(format="odt", text=text, truncated=trunc, page_count=1)
+
+
+def _is_ascii_word_byte(b: int) -> bool:
+    return (48 <= b <= 57) or (65 <= b <= 90) or (97 <= b <= 122) or b == 95
+
+
+def _iter_pdf_streams(raw_bytes: bytes) -> Iterator[bytes]:
+    """Single-pass O(N) PDF stream extractor (immune to unclosed-stream ReDoS)."""
+    pos, n = 0, len(raw_bytes)
+    while pos < n:
+        s_idx = raw_bytes.find(b"stream", pos)
+        if s_idx == -1:
+            break
+        after = s_idx + 6
+        if s_idx >= 3 and raw_bytes[s_idx - 3 : s_idx] == b"end":
+            pos = after
+            continue
+        if after < n and raw_bytes[after] == 0x0A:
+            body_start = after + 1
+        elif after + 1 < n and raw_bytes[after] == 0x0D and raw_bytes[after + 1] == 0x0A:
+            body_start = after + 2
+        else:
+            pos = after
+            continue
+        e_idx = raw_bytes.find(b"endstream", body_start)
+        if e_idx == -1:
+            break
+        body_end = e_idx
+        if body_end > body_start and raw_bytes[body_end - 1] == 0x0A:
+            body_end -= 1
+            if body_end > body_start and raw_bytes[body_end - 1] == 0x0D:
+                body_end -= 1
+        yield raw_bytes[body_start:body_end]
+        pos = e_idx + 9
+
+
+def _iter_pdf_bt_blocks(data: bytes) -> Iterator[bytes]:
+    """Single-pass O(N) PDF BT..ET block extractor (immune to unclosed-BT ReDoS)."""
+    pos, n = 0, len(data)
+    while pos < n:
+        bt = data.find(b"BT", pos)
+        if bt == -1:
+            break
+        if (bt > 0 and _is_ascii_word_byte(data[bt - 1])) or (bt + 2 < n and _is_ascii_word_byte(data[bt + 2])):
+            pos = bt + 2
+            continue
+        scan, et = bt + 2, -1
+        while scan < n:
+            cand = data.find(b"ET", scan)
+            if cand == -1:
+                break
+            before_ok = cand == 0 or not _is_ascii_word_byte(data[cand - 1])
+            after_ok = cand + 2 >= n or not _is_ascii_word_byte(data[cand + 2])
+            if before_ok and after_ok:
+                et = cand
+                break
+            scan = cand + 2
+        if et == -1:
+            break
+        yield data[bt + 2 : et]
+        pos = et + 2
 
 
 def _extract_pdf_stdlib(raw_bytes: bytes, page_start: int | None, page_end: int | None) -> str:
@@ -542,10 +702,9 @@ def _extract_pdf_stdlib(raw_bytes: bytes, page_start: int | None, page_end: int 
         return out.decode("latin-1", errors="replace"), i
 
     rem, stream_texts = MAX_PDF_STDLIB_DECOMPRESSED_BYTES, []
-    for idx, m in enumerate(_PDF_STREAM_RE.finditer(raw_bytes)):
+    for idx, raw in enumerate(_iter_pdf_streams(raw_bytes)):
         if idx >= MAX_PDF_STDLIB_STREAMS or rem <= 0:
             break
-        raw = m.group(1)
         data = raw
         if raw[:2] in (b"\x78\x9c", b"\x78\x01", b"\x78\xda", b"\x78\x5e"):
             try:
@@ -558,7 +717,8 @@ def _extract_pdf_stdlib(raw_bytes: bytes, page_start: int | None, page_end: int 
         if not (b"Tj" in data or b"TJ" in data or b"BT" in data):
             continue
         pieces: list[str] = []
-        for blk in (_PDF_BT_ET_RE.findall(data) or [data]):
+        bt_blocks = list(_iter_pdf_bt_blocks(data))
+        for blk in (bt_blocks or [data]):
             i, n, cur = 0, len(blk), []
             while i < n:
                 if blk[i] == 0x28:
@@ -584,6 +744,112 @@ def _extract_pdf_stdlib(raw_bytes: bytes, page_start: int | None, page_end: int 
     return "\n\n".join(t for t in stream_texts if t)
 
 
+def _run_pdftotext_bounded(
+    argv: list[str], raw_bytes: bytes, *, max_stdout_bytes: int, timeout_s: float,
+) -> bytes:
+    """Run ``pdftotext`` with threaded stdin feed and strictly bounded stdout streaming."""
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        shell=False,
+        env=_safe_env(),
+    )
+
+    def _feed_stdin() -> None:
+        if proc.stdin is None:
+            return
+        try:
+            view = memoryview(raw_bytes)
+            for off in range(0, len(view), 65_536):
+                proc.stdin.write(view[off : off + 65_536])
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    feeder = threading.Thread(target=_feed_stdin, daemon=True)
+    feeder.start()
+    chunks: list[bytes] = []
+    total, timed_out, capped = 0, False, False
+    deadline = time.monotonic() + timeout_s
+    sel = selectors.DefaultSelector()
+    try:
+        if proc.stdout is not None:
+            fd = proc.stdout.fileno()
+            os.set_blocking(fd, False)
+            sel.register(fd, selectors.EVENT_READ)
+            while total < max_stdout_bytes:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    break
+                events = sel.select(timeout=min(rem, 0.25))
+                if not events:
+                    if proc.poll() is not None:
+                        try:
+                            piece = os.read(fd, min(65_536, max_stdout_bytes - total))
+                            if piece:
+                                chunks.append(piece)
+                                total += len(piece)
+                        except BlockingIOError:
+                            pass
+                        break
+                    continue
+                try:
+                    piece = os.read(fd, min(65_536, max_stdout_bytes - total))
+                except BlockingIOError:
+                    continue
+                if not piece:
+                    break
+                chunks.append(piece)
+                total += len(piece)
+        if total >= max_stdout_bytes:
+            capped = True
+        if timed_out or capped:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        else:
+            rem = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+    finally:
+        sel.close()
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        feeder.join(timeout=1.0)
+    if timed_out:
+        return b""
+    if proc.returncode == 0 or (capped and chunks):
+        return b"".join(chunks)
+    return b""
+
+
 def _extract_pdf(
     raw_bytes: bytes, page_start: int | None, page_end: int | None, max_chars: int, vision_page_reader_fn: VisionPageReaderFn | None,
 ) -> DocumentReadResult:
@@ -600,9 +866,11 @@ def _extract_pdf(
             argv += ["-l", str(page_end)]
         argv += ["-", "-"]
         try:
-            proc = subprocess.run(argv, input=raw_bytes, capture_output=True, timeout=PDF_SUBPROCESS_TIMEOUT_S, shell=False, env=_safe_env())
-            if proc.returncode == 0 and proc.stdout:
-                extracted = proc.stdout[: HARD_MAX_CHARS * 4].decode("utf-8", errors="replace")
+            out_bytes = _run_pdftotext_bounded(
+                argv, raw_bytes, max_stdout_bytes=HARD_MAX_CHARS * 4, timeout_s=PDF_SUBPROCESS_TIMEOUT_S,
+            )
+            if out_bytes:
+                extracted = out_bytes.decode("utf-8", errors="replace")
         except (OSError, subprocess.SubprocessError):
             pass
     if len(re.sub(r"\s+", "", extracted)) < PDF_SCANNED_MIN_CHARS:
@@ -618,20 +886,29 @@ def _extract_pdf(
         tmp_dir = Path(tempfile.mkdtemp(prefix="apk_pdf_"))
         try:
             proc = subprocess.run(
-                [pdftoppm_bin, "-png", "-r", "150", "-f", str(ocr_start), "-l", str(ocr_end), "-", str(tmp_dir / "page")],
-                input=raw_bytes, capture_output=True, timeout=PDF_SUBPROCESS_TIMEOUT_S, shell=False, env=_safe_env(),
+                [
+                    pdftoppm_bin, "-png", "-r", "150", "-scale-to", "2048",
+                    "-f", str(ocr_start), "-l", str(ocr_end), "-", str(tmp_dir / "page"),
+                ],
+                input=raw_bytes, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=PDF_SUBPROCESS_TIMEOUT_S, shell=False, env=_safe_env(),
             )
             if proc.returncode == 0:
-                pngs = sorted(tmp_dir.glob("page-*.png"), key=lambda p: int(p.stem.rsplit("-", 1)[-1]) if p.stem.rsplit("-", 1)[-1].isdigit() else 0)[:MAX_PDF_OCR_PAGES]
+                pngs = sorted(
+                    tmp_dir.glob("page-*.png"),
+                    key=lambda p: _parse_bounded_int(p.stem.rsplit("-", 1)[-1], default=0, min_val=0, max_val=MAX_PAGE_NUMBER),
+                )[:MAX_PDF_OCR_PAGES]
                 parts: list[str] = []
                 for idx, png in enumerate(pngs, start=ocr_start):
                     suf = png.stem.rsplit("-", 1)[-1]
-                    pnum = int(suf) if suf.isdigit() else idx
+                    pnum = _parse_bounded_int(suf, default=idx, min_val=1, max_val=MAX_PAGE_NUMBER)
                     if pt := str(vision_page_reader_fn(png, pnum) or "").strip():
                         parts.append(f"## Page {pnum}\n{pt}")
                 if parts:
                     text, trunc = _cap_text("\n\n".join(parts), max_chars)
                     return DocumentReadResult(format="pdf", text=text, truncated=trunc, page_count=len(pngs), ocr_used=True, scanned_pdf=True)
+        except (OSError, subprocess.SubprocessError):
+            pass
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
     return DocumentReadResult(
@@ -648,7 +925,17 @@ def _extract_rtf(raw_bytes: bytes, max_chars: int) -> DocumentReadResult:
     if not text.lstrip().startswith("{\\rtf"):
         raise DocumentSecurityError("Invalid RTF header (expected {\\rtf).")
     stack: list[tuple[int, bool]] = []
-    uc_skip, skip_group, ignorable, skip_chars, pos, out = 1, False, False, 0, 0, []
+    uc_skip, skip_group, ignorable, skip_chars, pos, out, out_chars = 1, False, False, 0, 0, [], 0
+    out_cap = max(max_chars * 4, HARD_MAX_CHARS * 4)
+
+    def _emit(chunk: str) -> None:
+        nonlocal out_chars
+        if not chunk or out_chars >= out_cap:
+            return
+        piece = chunk[: out_cap - out_chars]
+        out.append(piece)
+        out_chars += len(piece)
+
     for m in _RTF_TOKEN_RE.finditer(text):
         if m.start() > pos and not skip_group:
             seg = text[pos : m.start()]
@@ -656,10 +943,12 @@ def _extract_rtf(raw_bytes: bytes, max_chars: int) -> DocumentReadResult:
                 drop = min(skip_chars, len(seg))
                 seg, skip_chars = seg[drop:], skip_chars - drop
             if seg:
-                out.append(seg)
+                _emit(seg)
         pos = m.end()
         hex_b, word, param, special, brace = m.groups()
         if brace == "{":
+            if len(stack) >= MAX_RTF_DEPTH:
+                raise DocumentSecurityError(f"RTF nesting exceeds maximum depth ({MAX_RTF_DEPTH}).")
             stack.append((uc_skip, skip_group))
             ignorable = False
         elif brace == "}":
@@ -675,67 +964,149 @@ def _extract_rtf(raw_bytes: bytes, max_chars: int) -> DocumentReadResult:
             if ignorable or wl in _RTF_SKIP_DESTS:
                 skip_group = True
             elif wl == "uc" and param:
-                uc_skip = max(0, min(8, int(param)))
+                uc_skip = _parse_bounded_int(param, default=uc_skip, min_val=0, max_val=8)
             elif wl == "u" and param:
-                code = int(param) + (65536 if int(param) < 0 else 0)
-                if 0 <= code <= 0x10FFFF:
-                    out.append(chr(code))
+                raw_u = _parse_bounded_int(param, default=-999_999, min_val=-32768, max_val=0x10FFFF)
+                if raw_u != -999_999:
+                    code = raw_u + (65536 if raw_u < 0 else 0)
+                    if 0 <= code <= 0x10FFFF:
+                        _emit(chr(code))
                 skip_chars = uc_skip
             elif wl in _RTF_WORD_MAP:
-                out.append(_RTF_WORD_MAP[wl])
+                _emit(_RTF_WORD_MAP[wl])
             ignorable = False
         elif hex_b:
             if skip_chars > 0:
                 skip_chars -= 1
             else:
-                out.append(bytes([int(hex_b, 16)]).decode("cp1252", errors="replace"))
+                _emit(bytes([int(hex_b, 16)]).decode("cp1252", errors="replace"))
         elif special in ("\\", "{", "}"):
-            out.append(special)
+            _emit(special)
         elif special == "~":
-            out.append(" ")
+            _emit(" ")
         elif special in ("-", "_"):
-            out.append("-")
+            _emit("-")
     if pos < len(text) and not skip_group:
-        out.append(text[pos:])
+        _emit(text[pos:])
     final_text, trunc = _cap_text("".join(out), max_chars)
     return DocumentReadResult(format="rtf", text=final_text, truncated=trunc)
+
+
+class _HtmlTextExtractor(html.parser.HTMLParser):
+    """Single-pass O(N) stdlib HTML-to-text extractor skipping <script>/<style>/<head>."""
+
+    def __init__(self, *, max_chars: int = HARD_MAX_CHARS * 4) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_stack: list[str] = []
+        self._chunks: list[str] = []
+        self._chars = 0
+        self._max_chars = max_chars
+
+    def _append(self, text: str) -> None:
+        if not text or self._chars >= self._max_chars:
+            return
+        piece = text[: self._max_chars - self._chars]
+        self._chunks.append(piece)
+        self._chars += len(piece)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tl = tag.lower()
+        if tl in _HTML_SKIP_TAGS:
+            self._skip_stack.append(tl)
+        elif not self._skip_stack and tl in _HTML_BREAK_TAGS:
+            self._append("\n")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if not self._skip_stack and tag.lower() in _HTML_BREAK_TAGS:
+            self._append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        tl = tag.lower()
+        if tl in _HTML_SKIP_TAGS and tl in self._skip_stack:
+            while self._skip_stack:
+                if self._skip_stack.pop() == tl:
+                    break
+        elif not self._skip_stack and tl in _HTML_BREAK_TAGS:
+            self._append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_stack and data:
+            self._append(data)
+
+    def get_text(self) -> str:
+        return "".join(self._chunks).strip()
+
+
+def _html_to_text(raw_html: str) -> str:
+    parser = _HtmlTextExtractor(max_chars=HARD_MAX_CHARS * 4)
+    parser.feed(raw_html)
+    parser.close()
+    return parser.get_text()
 
 
 def _extract_eml(raw_bytes: bytes, max_chars: int) -> DocumentReadResult:
     if len(raw_bytes) > MAX_EML_BYTES:
         raise DocumentSecurityError("EML exceeds 15 MiB limit.")
-    msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(raw_bytes)
+    try:
+        msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(raw_bytes)
+    except RecursionError as exc:
+        raise DocumentSecurityError("EML MIME nesting exceeds safe recursion depth.") from exc
     headers = [
         f"{h}: {v}"
         for h in ("Subject", "From", "To", "Date")
         if (raw_v := msg.get(h)) and (v := re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw_v)).strip()[:300])
     ]
-    plain, html_p, atts = [], [], []
-    for part in msg.walk():
-        if part.is_multipart():
-            continue
-        ctype = (part.get_content_type() or "application/octet-stream").lower()
-        fname = part.get_filename()
-        if (part.get_content_disposition() or "").lower() == "attachment" or (fname and ctype not in ("text/plain", "text/html")):
-            leaf = re.sub(r"[\x00-\x1f\x7f]+", "", (fname or "unnamed").replace("\\", "/").rsplit("/", 1)[-1])[:120]
-            atts.append({"filename": leaf or "unnamed", "content_type": ctype[:80]})
-            continue
-        try:
-            payload = part.get_payload(decode=True)
-            decoded = (payload or b"").decode(part.get_content_charset() or "utf-8", errors="replace") if isinstance(payload, bytes) else str(payload or "")
-        except Exception:
-            continue
-        if ctype == "text/plain" and decoded.strip():
-            plain.append(decoded.strip())
-        elif ctype == "text/html" and decoded.strip():
-            html_p.append(html.unescape(_HTML_TAG_RE.sub("", _HTML_BREAK_RE.sub("\n", _HTML_SKIP_RE.sub("", decoded)))).strip())
+    plain: list[str] = []
+    html_p: list[str] = []
+    atts: list[dict[str, str]] = []
+    part_count = 0
+    decoded_bytes_total = 0
+    try:
+        for part in msg.walk():
+            part_count += 1
+            if part_count > MAX_EML_PARTS:
+                raise DocumentSecurityError(f"EML exceeds maximum MIME part count ({MAX_EML_PARTS}).")
+            if part.is_multipart():
+                continue
+            ctype = (part.get_content_type() or "application/octet-stream").lower()
+            fname = part.get_filename()
+            if (part.get_content_disposition() or "").lower() == "attachment" or (fname and ctype not in ("text/plain", "text/html")):
+                if len(atts) < 50:
+                    leaf = re.sub(r"[\x00-\x1f\x7f]+", "", (fname or "unnamed").replace("\\", "/").rsplit("/", 1)[-1])[:120]
+                    atts.append({"filename": leaf or "unnamed", "content_type": ctype[:80]})
+                continue
+            if ctype not in ("text/plain", "text/html"):
+                continue
+            if decoded_bytes_total >= MAX_EML_DECODED_BYTES:
+                continue
+            try:
+                payload = part.get_payload(decode=True)
+                rem_bytes = MAX_EML_DECODED_BYTES - decoded_bytes_total
+                if isinstance(payload, bytes):
+                    bounded_payload = payload[:rem_bytes]
+                    decoded_bytes_total += len(bounded_payload)
+                    decoded = bounded_payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+                else:
+                    s_payload = str(payload or "")[:rem_bytes]
+                    decoded_bytes_total += len(s_payload.encode("utf-8", errors="ignore"))
+                    decoded = s_payload
+            except Exception:
+                continue
+            if ctype == "text/plain" and decoded.strip():
+                plain.append(decoded.strip())
+            elif ctype == "text/html" and decoded.strip():
+                extracted_html = _html_to_text(decoded)
+                if extracted_html:
+                    html_p.append(extracted_html)
+    except RecursionError as exc:
+        raise DocumentSecurityError("EML MIME nesting exceeds safe recursion depth.") from exc
     sections = ["\n".join(headers)] if headers else []
     if body := "\n\n".join(plain or html_p):
         sections.append(body)
     if atts:
-        sections.append("Attachments (not extracted):\n" + "\n".join(f"- {a['filename']} ({a['content_type']})" for a in atts[:50]))
+        sections.append("Attachments (not extracted):\n" + "\n".join(f"- {a['filename']} ({a['content_type']})" for a in atts))
     text, trunc = _cap_text("\n\n".join(sections), max_chars)
-    return DocumentReadResult(format="eml", text=text, truncated=trunc, attachments=tuple(atts[:50]))
+    return DocumentReadResult(format="eml", text=text, truncated=trunc, attachments=tuple(atts))
 
 
 def _extract_archive(
@@ -768,7 +1139,7 @@ def _extract_archive(
         if trunc_entries:
             lines.append(f"[listing capped at {MAX_ARCHIVE_ENTRIES} entries]")
         txt, tr = _cap_text("\n".join(lines), max_chars)
-        return DocumentReadResult(format=fmt_label, text=txt, truncated=tr, entries=tuple(listed))
+        return DocumentReadResult(format=fmt_label, text=txt, truncated=tr, entries=tuple(listed), omitted_entries=skipped)
 
     def _finish_inner(member_bytes: bytes, norm: str) -> DocumentReadResult:
         m_ext = detect_document_extension(norm)
@@ -798,6 +1169,7 @@ def _extract_archive(
             for norm, info in _validate_zip_entries(
                 zf, max_entries=MAX_ARCHIVE_INSPECT_ENTRIES, max_uncompressed=MAX_ARCHIVE_TAR_DECOMPRESSED_BYTES,
                 max_member_bytes=MAX_ARCHIVE_MEMBER_BYTES, label="ZIP archive", check_total=False,
+                archive_size=len(raw_bytes),
             ):
                 if _is_blocked_archive_path(norm):
                     skipped += 1
@@ -811,7 +1183,13 @@ def _extract_archive(
                 return _finish_manifest()
             if target_inner not in by_path:
                 raise DocumentReaderError(f"Archive entry not found: {target_inner!r}.")
-            return _finish_inner(_read_zip_member(zf, by_path[target_inner], max_member=MAX_ARCHIVE_MEMBER_BYTES, budget=[MAX_ARCHIVE_MEMBER_BYTES], label="ZIP member"), target_inner)
+            return _finish_inner(
+                _read_zip_member(
+                    zf, by_path[target_inner], max_member=MAX_ARCHIVE_MEMBER_BYTES,
+                    budget=[MAX_ARCHIVE_MEMBER_BYTES], label="ZIP member", archive_size=len(raw_bytes),
+                ),
+                target_inner,
+            )
 
     tar_bytes = raw_bytes
     if ext in (".tar.gz", ".tgz"):
@@ -830,11 +1208,12 @@ def _extract_archive(
     except (tarfile.TarError, OSError) as exc:
         raise DocumentReaderError("Invalid TAR archive.") from exc
     with tf:
-        members = tf.getmembers()
-        if len(members) > MAX_ARCHIVE_INSPECT_ENTRIES:
-            raise DocumentSecurityError(f"TAR archive exceeds maximum entry count ({MAX_ARCHIVE_INSPECT_ENTRIES}).")
         by_tar: dict[str, tarfile.TarInfo] = {}
-        for m in members:
+        inspected = 0
+        for m in tf:
+            inspected += 1
+            if inspected > MAX_ARCHIVE_INSPECT_ENTRIES:
+                raise DocumentSecurityError(f"TAR archive exceeds maximum entry count ({MAX_ARCHIVE_INSPECT_ENTRIES}).")
             if m.issym() or m.islnk() or m.isdev() or m.ischr() or m.isblk() or m.isfifo():
                 raise DocumentSecurityError("TAR archive contains a symlink, hardlink, or device entry.")
             norm = _validate_archive_entry_path(m.name, allow_root_dot=m.isdir())
@@ -873,8 +1252,8 @@ def _dispatch_document_bytes(
     if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
         raise ContractValidationError("max_chars must be a positive integer.")
     for label, val in (("page_start", page_start), ("page_end", page_end)):
-        if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 1):
-            raise ContractValidationError(f"{label} must be a positive 1-indexed integer.")
+        if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > MAX_PAGE_NUMBER):
+            raise ContractValidationError(f"{label} must be an integer between 1 and {MAX_PAGE_NUMBER}.")
     if page_start is not None and page_end is not None and page_start > page_end:
         raise ContractValidationError("page_start must be <= page_end.")
     if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:

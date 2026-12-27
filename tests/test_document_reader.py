@@ -6,9 +6,11 @@ from __future__ import annotations
 import io
 import os
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import zipfile
 import zlib
@@ -458,6 +460,157 @@ class DocumentReaderSecurityTests(unittest.TestCase):
             read_document_bytes(b"NOT_RTF_HEADER", "fake.rtf")
         with self.assertRaises(ContractValidationError):
             read_document_bytes(b"{\\rtf1 hi}", "memo.rtf", inner_path="x.txt")
+
+    def test_p0_2_archive_blocks_hidden_dirs_git_live_and_hard_locked_secrets(self) -> None:
+        secret_entries = {
+            "docs/safe_note.txt": b"Quarterly engineering summary.",
+            ".aws/credentials": b"aws_secret_access_key=fake",
+            ".ssh/id_rsa": b"-----BEGIN OPENSSH PRIVATE KEY-----",
+            ".kube/config": b"token: fake",
+            ".docker/config.json": b"{}",
+            "repo/.git": b"gitdir: ../.git/modules/sub",
+            "vault/_live": b"live snapshot marker",
+            "vault/_live/note.txt": b"live note",
+            "app/.env.local": b"TOKEN=fake",
+            "app/.envrc": b"export SECRET=fake",
+            "cfg/credentials.json": b'{"key":"fake"}',
+            "cfg/secrets.yaml": b"password: fake",
+            "cfg/secrets.yml": b"password: fake",
+            "cfg/secrets.toml": b'token = "fake"',
+            "cfg/.htpasswd": b"user:hash",
+            "keys/auth.p8": b"key",
+            "keys/app.keystore": b"keystore",
+            "keys/msg.gpg": b"gpg",
+            "keys/msg.age": b"age",
+            "keys/sig.asc": b"asc",
+            "state/pseudonym_map.json": b"{}",
+        }
+        zbytes = _make_zip(secret_entries)
+        manifest = read_document_bytes(zbytes, "audit.zip")
+        self.assertEqual(manifest.format, "zip")
+        self.assertEqual([e["path"] for e in manifest.entries], ["docs/safe_note.txt"])
+        self.assertEqual(manifest.omitted_entries, len(secret_entries) - 1)
+        for forbidden in secret_entries:
+            if forbidden == "docs/safe_note.txt":
+                continue
+            self.assertNotIn(forbidden, manifest.text)
+            with self.assertRaises(DocumentSecurityError, msg=f"Must block inner_path={forbidden!r}"):
+                read_document_bytes(zbytes, "audit.zip", inner_path=forbidden)
+
+    def test_p1_1_linear_time_pdf_and_eml_html_no_redos(self) -> None:
+        # Unclosed PDF stream / BT markers must finish in linear O(N) time (no quadratic backtracking).
+        unclosed_streams = b"%PDF-1.4\n" + (b"stream\n" * 6000)
+        unclosed_bt = b"%PDF-1.4\nstream\n" + (b"BT (x) " * 4000) + b"\nendstream\n"
+        with mock.patch("gateway.core.document_reader.shutil.which", return_value=None):
+            t0 = time.monotonic()
+            read_document_bytes(unclosed_streams, "unclosed_stream.pdf")
+            read_document_bytes(unclosed_bt, "unclosed_bt.pdf")
+            elapsed_pdf = time.monotonic() - t0
+        self.assertLess(elapsed_pdf, 1.0, f"PDF stdlib scan took {elapsed_pdf:.2f}s (possible ReDoS)")
+
+        # Malformed/unclosed HTML tags in EML must finish in linear O(N) time via HTMLParser.
+        html_msg = EmailMessage()
+        html_msg["Subject"] = "Unclosed HTML"
+        html_msg.add_alternative(
+            "<p>Visible intro</p>" + ("<script>var x=1;" * 3000) + "<p>Hidden inside unclosed script</p>",
+            subtype="html",
+        )
+        t1 = time.monotonic()
+        res_eml = read_document_bytes(html_msg.as_bytes(), "malformed.eml")
+        elapsed_html = time.monotonic() - t1
+        self.assertLess(elapsed_html, 1.0, f"HTML extraction took {elapsed_html:.2f}s (possible ReDoS)")
+        self.assertIn("Visible intro", res_eml.text)
+        self.assertNotIn("var x=1", res_eml.text)
+
+    def test_p1_2_recursion_depth_and_amplification_guards(self) -> None:
+        # 1,500-deep ODT XML must raise DocumentSecurityError (never RecursionError).
+        deep_odt = _make_odt("<text:section>" * 1500 + "<text:p>Deep</text:p>" + "</text:section>" * 1500)
+        with self.assertRaises(DocumentSecurityError):
+            read_document_bytes(deep_odt, "deep.odt")
+
+        # Huge digit-length XML attribute must not crash int().
+        big_attr_odt = _make_odt(
+            f'<text:p>Hello<text:s text:c="{"9" * 5000}"/>World</text:p>'
+        )
+        res_attr = read_document_bytes(big_attr_odt, "big_attr.odt")
+        self.assertIn("Hello World", res_attr.text)
+
+        # 1,200-deep nested MIME EML must raise DocumentSecurityError (never RecursionError).
+        chunks = [b"Subject: Deep\r\n"]
+        for i in range(1200):
+            b_id = f"b{i}".encode("ascii")
+            chunks.append(b"Content-Type: multipart/mixed; boundary=\"" + b_id + b"\"\r\n\r\n--" + b_id + b"\r\n")
+        chunks.append(b"Content-Type: text/plain\r\n\r\nhello\r\n")
+        deep_eml = b"".join(chunks)
+        with self.assertRaises(DocumentSecurityError):
+            read_document_bytes(deep_eml, "deep.eml")
+
+        # EML exceeding MAX_EML_PARTS (200) must raise DocumentSecurityError.
+        many_parts_eml = EmailMessage()
+        many_parts_eml["Subject"] = "Many Parts"
+        many_parts_eml.set_content("Part 0")
+        for i in range(210):
+            many_parts_eml.add_attachment(b"x", maintype="text", subtype="plain", filename=f"f{i}.txt")
+        with self.assertRaises(DocumentSecurityError):
+            read_document_bytes(many_parts_eml.as_bytes(), "many.eml")
+
+        # RTF brace depth > 256 must raise DocumentSecurityError, and huge \\u param must not crash.
+        deep_rtf = b"{\\rtf1" + (b"{" * 300) + b"x" + (b"}" * 301)
+        with self.assertRaises(DocumentSecurityError):
+            read_document_bytes(deep_rtf, "deep.rtf")
+
+        huge_param_rtf = b"{\\rtf1\\u" + (b"9" * 5000) + b"?SafeText}"
+        res_rtf = read_document_bytes(huge_param_rtf, "huge_param.rtf")
+        self.assertIn("SafeText", res_rtf.text)
+
+    def test_p1_3_page_bounds_and_pdftoppm_timeout_hardening(self) -> None:
+        pdf_bytes = _make_blank_pdf(pages=1)
+        for bad_start, bad_end in ((10_001, None), (None, 10_001), (2**31, None), (True, None)):
+            with self.assertRaises(ContractValidationError):
+                read_document_bytes(pdf_bytes, "scan.pdf", page_start=bad_start, page_end=bad_end)  # type: ignore[arg-type]
+
+        # pdftoppm TimeoutExpired must be caught cleanly (fallback notice, no crash) and pass -scale-to 2048.
+        seen_argv: list[list[str]] = []
+
+        def _timeout_run(argv: list[str], **kwargs: object) -> object:
+            seen_argv.append(list(argv))
+            self.assertEqual(kwargs.get("stderr"), subprocess.DEVNULL)
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=15.0)
+
+        with (
+            mock.patch(
+                "gateway.core.document_reader.shutil.which",
+                side_effect=lambda name: "/usr/bin/pdftoppm" if name == "pdftoppm" else None,
+            ),
+            mock.patch("gateway.core.document_reader.subprocess.run", side_effect=_timeout_run),
+        ):
+            res = read_document_bytes(pdf_bytes, "scan.pdf", vision_page_reader_fn=lambda p, n: "unused")
+        self.assertTrue(res.scanned_pdf)
+        self.assertFalse(res.ocr_used)
+        self.assertIn("scanned_pdf_no_text", res.warnings)
+        self.assertEqual(len(seen_argv), 1)
+        self.assertIn("-scale-to", seen_argv[0])
+        self.assertIn("2048", seen_argv[0])
+
+    def test_p2_4_forged_zip_compress_size_and_lazy_tar_cap(self) -> None:
+        # Forged huge compress_size header on a tiny zip bomb must still be caught using min(compress_size, len(raw_bytes)).
+        bomb_bytes = bytearray(_make_zip({"payload.txt": b"0" * (256 * 1024)}))
+        # Inflate compress_size inside Central Directory and Local File Header? Simpler: mock info.compress_size via ZipInfo
+        # Actually verify directly via _check_ratio with archive_size bound.
+        from gateway.core.document_reader import _check_ratio
+
+        with self.assertRaises(DocumentSecurityError):
+            _check_ratio(256 * 1024, 10_000_000, "ZIP archive", archive_size=1024)
+
+        # TAR archive with > MAX_ARCHIVE_INSPECT_ENTRIES (2000) raises DocumentSecurityError lazily.
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:") as tf:
+            for i in range(2005):
+                ti = tarfile.TarInfo(name=f"f{i}.txt")
+                ti.size = 1
+                tf.addfile(ti, io.BytesIO(b"a"))
+        with self.assertRaises(DocumentSecurityError):
+            read_document_bytes(buf.getvalue(), "huge.tar")
 
 
 if __name__ == "__main__":
