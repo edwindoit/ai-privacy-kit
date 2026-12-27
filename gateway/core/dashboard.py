@@ -1685,10 +1685,10 @@ header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
 .icon-btn:hover { color: var(--accent); background: var(--accent-soft); }
 .link-btn { min-height: 24px; border: 0; background: none; padding: 0; color: var(--accent); font-weight: 600; font-size: 13px; text-align: left; text-decoration: none; }
 .link-btn:hover { text-decoration: underline; text-underline-offset: 3px; }
-.tab-nav { display: flex; height: 46px; margin-bottom: 8px; border-bottom: 1px solid var(--border); }
+.tab-nav { display: flex; height: 46px; margin-bottom: 8px; }
 .tab-btn { position: relative; flex: 1 1 auto; padding: 4px 14px; border: 0; background: none; color: var(--muted); font-size: 15px; font-weight: 600; white-space: nowrap; }
 .tab-btn:hover { color: var(--text); } .tab-btn[aria-selected="true"] { color: var(--accent); }
-.tab-btn[aria-selected="true"]::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 3px; border-radius: 3px 3px 0 0; background: var(--accent); }
+.tab-btn[aria-selected="true"]::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: 2px; height: 3px; border-radius: 999px; background: var(--accent); }
 .tab-btn:focus-visible { outline-offset: -3px; }
 .banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 10px; padding: 9px 14px; border: 1px solid color-mix(in srgb, var(--ask) 45%, var(--border)); border-radius: 10px; background: var(--ask-soft); color: var(--ask); font-size: 13.5px; } .banner > span { flex: 1 1 260px; }
 
