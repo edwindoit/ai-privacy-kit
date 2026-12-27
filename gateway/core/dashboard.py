@@ -2291,8 +2291,8 @@ _DASHBOARD_JS = r"""
     perm: function () {
       // From another computer, the question of macOS would open unseen on the screen of the host. So you get the steps, and no button.
       var d = cap("desktop_driver"), target = "**" + (d.grant_target_name || "Python") + "**";
-      // macOS caches CGPreflightScreenCaptureAccess() per process, so a service reload is needed after toggling Screen Recording on.
-      var srHint = (d.available === true || permission("screen_recording")) ? "" : '<div class="full d">After turning on Screen Recording, macOS needs a quick restart of Privacy Shield ' + ON_HOST + ' before <b>Check again</b> turns green.</div>' + cmdBox("privacy-kit service install");
+      // macOS caches CGPreflightScreenCaptureAccess() per process, so an in-place LaunchAgent restart is needed after toggling Screen Recording on.
+      var srHint = (d.available === true || permission("screen_recording")) ? "" : '<div class="full d">After turning on Screen Recording, macOS needs a quick restart of Privacy Shield ' + ON_HOST + ' before <b>Check again</b> turns green.</div>' + cmdBox("launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway");
       return ["Allow Desktop Control in macOS", REMOTE ? "Open System Settings on the host Mac (for example via Screen Sharing) \u2192 Privacy & Security \u2192 turn on " + target + " under Screen Recording and Accessibility, then select **Check again**." : "In System Settings \u203a Privacy & Security, turn on " + target + " for both.", '<div class="full steps">' + [["screen_recording", "Screen Recording"], ["accessibility", "Accessibility"]].map(function (p) {
         return "<div><span>" + p[1] + "</span>" + (permission(p[0]) ? badge("good", "On", "check") : REMOTE ? badge("ask", "Needed") : '<button type="button" class="btn sm go"' + act("permit", p[0]) + (d.can_request_permission === false ? " disabled" : "") + ">Allow in macOS</button>") + "</div>";
       }).join("") + "</div>" + srHint + recheck("perm")];

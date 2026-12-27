@@ -62,9 +62,9 @@ export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 for t in tinfoil-proxy ollama tesseract browse playwright claude codex opencode; do command -v "$t" >/dev/null && echo "ready: $t" || echo "missing: $t"; done
 ([ -d "/Applications/T3 Code.app" ] || [ -d "$HOME/Applications/T3 Code.app" ] || [ -d "$HOME/.t3" ] || command -v t3 >/dev/null) && echo "ready: T3 Code" || echo "missing: T3 Code"
 [ -s ~/.config/tinfoil/api-key ] && echo "ready: Tinfoil key" || echo "missing: Tinfoil key"   # looks only if the file exists
-for p in 8788 8080 1234 11434; do curl -fsS --max-time 1 "http://127.0.0.1:$p/v1/models" 2>/dev/null | head -c 300 && echo " (port $p)"; done
+for p in 8788 8080 1234 11434; do out=$(curl -fsS --max-time 1 "http://127.0.0.1:$p/v1/models" 2>/dev/null || true); if [ -n "$out" ]; then printf '%s (port %s)\n' "${out:0:300}" "$p"; fi; done
 command -v tailscale >/dev/null && tailscale serve status 2>/dev/null || true
-privacy-kit doctor --json --skip-sandbox | grep -E "capability-ner-backends|capability-local-llm|tee-proxy-reachability" || true
+privacy-kit doctor --json --skip-sandbox | python3 -c 'import json, sys; [print(c["id"], c["status"], c["summary"], sep=" | ") for c in json.load(sys.stdin).get("checks", []) if c.get("id") in {"capability-ner-backends", "capability-local-llm", "tee-proxy-reachability"}]'
 find ~/Projects ~/Documents ~/Desktop -mindepth 1 -maxdepth 1 -type d -not -name '.*' 2>/dev/null
 find ~/Projects ~/Documents ~/Desktop -maxdepth 3 -type d -name .obsidian 2>/dev/null   # the parent folder is an Obsidian vault
 ```
@@ -115,7 +115,7 @@ Send **one** message with the progress line, how it works, and the checklist. Th
 >
 > **E. Your AI apps**
 > - I connect all the apps that I found: T3 Code, Claude Code, Codex, and OpenCode **(Recommended)**. I add one entry to each app, and your other settings stay as they are.
-> - **T3 Code Custom Frontend** (when T3 Code is installed): enables the one-click **Privacy Shield** toggle right in T3 Code **(Recommended)**.
+> - Optional: **T3 Code Custom Frontend** (only if you load a Privacy Shield Custom Frontend bundle in T3 Code; enables the Privacy Shield toggle in the permissions menu).
 > - Optional extras: **GLiNER** (~1 GB extra local name detector, off by default so installs stay small), or your own tools, like mail or chats, with the same protection.
 >
 > For example: "go", or "go, add client-work, and skip Codex".
@@ -126,9 +126,9 @@ Send **one** message with the progress line, how it works, and the checklist. Th
 - **C:** the edit safety scan uses only a local model, also when the user picks Tinfoil in B. **Always probe existing loopback OpenAI-compatible servers (`127.0.0.1:8788`, `:8080`, `:1234`, `:11434` via `/v1/models` or `privacy-kit doctor --json`) first.** If a local model (such as `gemma-4-12b-vision`, `gemma4`, or `qwen`) is already running on localhost, **recommend reusing that running model** (`privacy-kit config set local_chat_url=<url> local_chat_model=<model>`, plus `local_vision_url` and `local_vision_model` when it supports vision) instead of installing Ollama and downloading a duplicate 8 GB model. Offer Ollama + `gemma4:12b` only when no local model server is already running. `gemma4:12b` needs about 16 GB of memory. On a smaller Mac, say that and mark **Skip** as (Recommended).
 - **D:** show each tool as ready or missing: Web Search, Image Reader, Safe Spreadsheets, Document Reader, Browser Control, and Desktop Control. If both `browse` and `playwright` are missing, offer Playwright for Browser Control as "Missing", with its real size (about 150 MB).
 - **E:** name all the apps that you found. Inside T3 Code, put T3 Code first.
-  - When T3 Code is detected, include **T3 Code Custom Frontend** inside item **E**. If the user approves it, Step 3 installs/reloads the service with `--control-cors-origin t3code://app --control-cors-allow-tokenless-desktop` (plus `--allowed-host <tailnet-host>:<port>` and `--allowed-host <tailnet-host>` when Tailscale Serve is active) and explains the one-click **Privacy Shield** toggle in T3 Code (`privacy-kit serve` handles `sandbox-airlock-*` directly).
+  - When T3 Code is detected, list **T3 Code Custom Frontend** as an explicit optional choice (never mark it **(Recommended)**), noting it only applies when loading a Privacy Shield Custom Frontend bundle so plain `"go"` never enables tokenless desktop CORS for stock T3 Code users. Only if the user explicitly opts in, reload the service in Step 3 using the flags in [Background service](#background-service).
   - Offer **GLiNER** (`[recommended,gliner]`) only as an optional opt-in (off by default so fast installs stay tiny unless the user asks for the extra local detector).
-  - If the user asks to bridge a custom local MCP wrapper (for example for mail, chats, or calendar), note that you can set `AI_PRIVACY_KIT_MCP_COMMAND` in the service or docs so sandboxed chats use it automatically.
+  - If the user asks to connect their own mail, chats, or calendar tools safely, point to [Mail, chats, calendar, and other tools](#mail-chats-calendar-and-other-tools).
 - Never ask whether to start the background service: it runs already. Leave out the privacy settings of AI accounts: only the user can switch them, and Step 3 links to them.
 
 ### Step 3 — Set It All Up, Then Hand Over to the Dashboard
@@ -137,7 +137,7 @@ Send **one** message with the progress line, how it works, and the checklist. Th
 
 1. **Downloads:** [Private Cloud AI](#private-cloud-ai-tee-providers), [Local AI model](#local-ai-model), and [local helpers](#local-helpers). Start the large model first, and do the next points while it loads. If the user opted into **GLiNER**, install the `[recommended,gliner]` extra ([Manual install](#manual-install)).
 2. **Key:** inside T3 Code, ask for the Tinfoil key with `request_secret` ([how](#the-tinfoil-key)). Only that card needs the user.
-3. **Settings:** put all [settings for the choices](#settings-for-each-choice) in one `privacy-kit config set`, then [reload the service](#reload-after-a-settings-change) once (including `--control-cors-origin t3code://app --control-cors-allow-tokenless-desktop`, and `--allowed-host <tailnet-host>:<port> --allowed-host <tailnet-host>` when Tailscale Serve is active, if the user approved T3 Code Custom Frontend).
+3. **Settings:** put all [settings for the choices](#settings-for-each-choice) in one `privacy-kit config set`, then [reload the service](#reload-after-a-settings-change) once (applying the exact T3 Code Custom Frontend and/or Tailscale Serve flags from [Background service](#background-service) when opted in or when Tailscale Serve is active).
 4. **AI apps:** [connect each approved app](#connect-the-ai-apps) yourself.
 5. **Folders:** start each one in the background, so nothing freezes:
 
@@ -165,7 +165,7 @@ If an older install does not know `--background`, run the same command without i
 > 1. **Check your Sensitive files list** when the background sync is done: open **Folders** (stage 2) and select **Sensitive**.
 > 2. **Tick off [Cloud provider privacy](http://127.0.0.1:8787/#retention)** in **Agents & Guard** (stage 4). These are one-click switches on the websites of your AI providers, and the only ones that I cannot click for you.
 >
-> *You also chose Desktop Control: in macOS, open System Settings → Privacy & Security, and turn on **Python** under Screen Recording and Accessibility, then run `privacy-kit service install` once so Privacy Shield picks up the new Screen Recording permission.*
+> *You also chose Desktop Control: in macOS, open System Settings → Privacy & Security, and turn on **Python** under Screen Recording and Accessibility, then run `launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway` once so Privacy Shield picks up the new Screen Recording permission.*
 >
 > **How to start a protected chat**
 > - **Full sandbox in Terminal (recommended on Mac):** run `privacy-kit claude` or `privacy-kit codex` (add `--allow-edits` when you want edits staged for review). The whole AI agent runs inside the offline sandbox with Safe Tools and zero access to the rest of your Mac.
@@ -180,7 +180,7 @@ Leave out what the user skipped, and say what is not protected yet. Show the Des
 For you, not for the user:
 
 - **Never run `privacy-kit mirror diff`, `privacy-kit mirror apply`, `privacy-kit proposals show`, or `privacy-kit proposals apply` yourself.** They show real names or change real files. Let the user run them in their own Terminal.
-- **What `privacy-kit mcp --allow-edits` does:** it gives the app the Safe Tools and an offline workspace that holds only the masked copy. It does not take away the app's own file and web tools. With the Privacy Shield toggle of a T3 Code Custom Frontend, the agent itself runs in the sandbox (`privacy-kit serve` handles `sandbox-airlock-*` directly once enabled with the T3 Code CORS flags), so it has no other way out. This kit does not ship the T3 Code frontend bundle itself, so never promise the toggle to a user who does not have T3 Code.
+- **What `privacy-kit mcp --allow-edits` does:** it gives the app the Safe Tools and an offline workspace that holds only the masked copy. It does not take away the app's own file and web tools. With the Privacy Shield toggle of a T3 Code Custom Frontend, the agent itself runs in the sandbox, so it has no other way out. This kit does not ship the T3 Code frontend bundle itself, so never promise the toggle to a user who does not have T3 Code.
 - Edits from a connected app wait in `privacy-kit mirror diff`. Edits that a host integration stages wait in `privacy-kit proposals list`; the user then runs `privacy-kit proposals show <proposal_id>` and `privacy-kit proposals apply <proposal_id>`.
 - A chat sees the folders that were ready when it started. After a new folder or a new connection, the user opens a new chat.
 - After the user changes a real folder, `privacy-kit mirror sync --all` updates the safe copies.
@@ -234,13 +234,14 @@ To run only the checks: `privacy-kit doctor && privacy-kit selftest`. `doctor` i
 - Listens only on this computer (`127.0.0.1:8787`), needs no `sudo`, and writes files that only the user can read (`0600`).
 - macOS: `~/Library/LaunchAgents/com.ai-privacy-kit.gateway.plist`. Linux: `~/.config/systemd/user/ai-privacy-kit.service`.
 - `privacy-kit service install --dry-run` shows what it will do. `privacy-kit service uninstall` removes only that file. Settings, safe copies, keys, and logs stay.
-- **T3 Code Custom Frontend & Tailscale Serve:** when T3 Code Custom Frontend is approved, install/reload with `--control-cors-origin t3code://app --control-cors-allow-tokenless-desktop`. If `tailscale serve status` shows Tailscale Serve is proxying port `8787` on a remote host, also pass both `--allowed-host <tailnet-host>:<port>` and `--allowed-host <tailnet-host>` (and link `https://<host>.<tailnet>.ts.net:<port>/` in Step 3):
+- **T3 Code Custom Frontend & Tailscale Serve:** only when the user explicitly opts into **T3 Code Custom Frontend** (with a Privacy Shield Custom Frontend bundle), install/reload with `--control-cors-origin t3code://app --control-cors-allow-tokenless-desktop`. If `tailscale serve status` shows Tailscale Serve is proxying port `8787` on a remote host, pass both `--allowed-host <tailnet-host>:<port>` and `--allowed-host <tailnet-host>` (and link `https://<host>.<tailnet>.ts.net:<port>/` in Step 3):
 
 ```bash
-# Local Mac with T3 Code Custom Frontend:
+# Local Mac with T3 Code Custom Frontend (opt-in only):
 privacy-kit service install --control-cors-origin t3code://app --control-cors-allow-tokenless-desktop
 
-# Remote Mac proxied via Tailscale Serve (replace host.example.ts.net:8445 with the exact tailscale serve status host/port):
+# Remote Mac proxied via Tailscale Serve (add --control-cors-* only if T3 Code Custom Frontend is opted in;
+# replace host.example.ts.net:8445 with the exact tailscale serve status host/port):
 privacy-kit service install --control-cors-origin t3code://app --control-cors-allow-tokenless-desktop --allowed-host host.example.ts.net:8445 --allowed-host host.example.ts.net
 ```
 
@@ -250,7 +251,7 @@ The running service reads its settings when it starts. After `privacy-kit config
 
 - **macOS:** run `privacy-kit service install` again, with the same options as before.
 - **Linux:** run `systemctl --user restart ai-privacy-kit.service`.
-- **macOS Screen Recording permission:** macOS caches Screen Recording (`CGPreflightScreenCaptureAccess()`) for the lifetime of the running `privacy-kit serve` process. After the user grants Screen Recording to **Python** in System Settings, run `privacy-kit service install` once to reload the service so it picks up the new permission and Dashboard **Check again** turns green.
+- **macOS Screen Recording permission:** macOS caches Screen Recording (`CGPreflightScreenCaptureAccess()`) for the lifetime of the running `privacy-kit serve` process. After the user grants Screen Recording to **Python** in System Settings, restart the LaunchAgent in place with `launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway` so it picks up the new permission (preserving any custom `--allowed-host` or `--control-cors-*` flags in the plist) and Dashboard **Check again** turns green.
 
 ## Connect the AI apps
 
@@ -316,7 +317,7 @@ Mail, chats, a calendar, or a database: see [Mail, chats, calendar, and other to
    - If `privacy-kit` is not on `PATH`: `command`: the full path to the Python that runs it, `args`: `["-m", "gateway.v2_cli", "mcp", "--allow-edits"]`.
 3. This works the same for each provider in T3 Code, with an API key or a web login.
 4. For the Tinfoil key, use `request_secret` ([how](#the-tinfoil-key)). Never send the user to Terminal for it.
-5. **Optional, T3 Code Custom Frontend:** when T3 Code is detected and the user approves T3 Code Custom Frontend in Step 2, install/reload the service with `--control-cors-origin t3code://app --control-cors-allow-tokenless-desktop` (plus `--allowed-host <tailnet-host>:<port>` and `--allowed-host <tailnet-host>` when Tailscale Serve proxies `:8787`). A user with a Privacy Shield Custom Frontend bundle loads it with **View → Use Custom Frontend…** to get the one-click **Privacy Shield** toggle in the bottom-right permissions menu (`privacy-kit serve` handles `sandbox-airlock-*` directly).
+5. **Optional, T3 Code Custom Frontend:** only if the user loads a Privacy Shield Custom Frontend bundle and explicitly opts in during Step 2, install/reload the service with the T3 Code CORS (and Tailscale Serve, if active) flags in [Background service](#background-service). The user loads the bundle with **View → Use Custom Frontend…** to get the Privacy Shield toggle in the permissions menu at the bottom right.
 
 ## Settings for each choice
 
@@ -368,7 +369,7 @@ Install only what the user approved. On Linux, a command that needs `sudo` is fo
 | `tesseract` | Reads text in images offline | `brew install tesseract` (Linux: package `tesseract-ocr`) |
 | OpenCode Browse (`browse`) | Browser Control, first choice | Nothing to install if `browse` is there. `browse status` shows if its browser is connected |
 | Playwright | Browser Control, only if `browse` is missing | `npm install -g playwright && playwright install chromium` |
-| macOS permissions | Desktop Control | The user turns on **Python** in System Settings → Privacy & Security, under Screen Recording and Accessibility, then reloads `privacy-kit service install` once so the running service picks up Screen Recording. You cannot toggle permissions for them |
+| macOS permissions | Desktop Control | The user turns on **Python** in System Settings → Privacy & Security, under Screen Recording and Accessibility, then restarts the service in place with `launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway` so it picks up Screen Recording. You cannot toggle permissions for them |
 
 ## Private Cloud AI (TEE) Providers
 
@@ -422,8 +423,6 @@ Follow `docs/custom-tools.md`. There are two safe patterns:
 
 - **Pattern A, private AI only:** the tool may read raw data, but only with Local AI or a Verified E2EE provider (Tinfoil or Maple). Nothing readable reaches a regular cloud AI.
 - **Pattern B, cloud AI:** a small wrapper on this computer (`PrivacyMcpHandlers`) masks and leak-checks each result with the same session (`AirlockSession`, `verify_no_outbound_leaks`). Sending and changing go through `propose_action`, so the user approves each one.
-
-If the user asks to bridge a custom local MCP wrapper (for example for mail, chats, or calendar), you can set `AI_PRIVACY_KIT_MCP_COMMAND` in the service environment or docs so sandboxed chats use that wrapper automatically.
 
 Never give a cloud model a raw mail, chat, or database tool, and never run one inside the offline sandbox.
 

@@ -1020,10 +1020,11 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
                     # Both show which permission is still missing, and both can check again.
                     "assert.ok(html.includes('data-act=\"recheck\" data-v=\"perm\"') && /Screen Recording<\\/span><span class=\"badge b-good\"/.test(html)); assert.strictEqual(html.includes('Needed'), remote);",
                     # Screen Recording is already granted here, so the macOS Screen Recording restart hint is omitted.
-                    "assert.ok(!html.includes('privacy-kit service install'), html);",
+                    "assert.ok(!html.includes('launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway') && !html.includes('After turning on Screen Recording'), html);",
                 )
 
     def test_desktop_permission_screen_recording_restart_hint_renders_when_missing(self) -> None:
+        restart_cmd = "launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway"
         page = render_dashboard_html(
             [],
             **self.LIVE,
@@ -1047,15 +1048,40 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
                     "const document = { getElementById: () => ({ textContent: PAYLOAD }), querySelector: () => null };",
                     _js_block("var ICONS = {", "  // ---- Drawing."),
                     f"const expectedHint = 'After turning on Screen Recording, macOS needs a quick restart of Privacy Shield {expected_where} before <b>Check again</b> turns green.';",
-                    # 1. Direct guideBox('perm') renders the hint, copyable restart command chip, and Check again button.
+                    f"const restartCmd = {json.dumps(restart_cmd)};",
+                    # 1. Direct guideBox('perm') renders the hint, copyable in-place restart command chip, and Check again button.
                     "const box = guideBox('perm');",
                     "assert.ok(box.includes(expectedHint), box);",
-                    "assert.ok(box.includes('data-act=\"copy\" data-v=\"privacy-kit service install\"'), box);",
-                    "assert.ok(box.indexOf(expectedHint) < box.indexOf('privacy-kit service install') && box.indexOf('privacy-kit service install') < box.indexOf('data-act=\"recheck\" data-v=\"perm\"'), box);",
+                    "assert.ok(box.includes('data-act=\"copy\" data-v=\"' + restartCmd + '\"'), box);",
+                    "assert.ok(!box.includes('privacy-kit service install'), box);",
+                    "assert.ok(box.indexOf(expectedHint) < box.indexOf(restartCmd) && box.indexOf(restartCmd) < box.indexOf('data-act=\"recheck\" data-v=\"perm\"'), box);",
                     # 2. Both Stage 3 and Quick-start modal include the hint when opened.
-                    "U.guide = 'perm|s3-desktop'; const s3 = stage3(); assert.ok(s3.includes(expectedHint) && s3.includes('privacy-kit service install'), s3);",
-                    "U.guide = ''; U.tools = true; const modal = setupRows(); assert.ok(modal.includes(expectedHint) && modal.includes('privacy-kit service install'), modal);",
+                    "U.guide = 'perm|s3-desktop'; const s3 = stage3(); assert.ok(s3.includes(expectedHint) && s3.includes(restartCmd), s3);",
+                    "U.guide = ''; U.tools = true; const modal = setupRows(); assert.ok(modal.includes(expectedHint) && modal.includes(restartCmd), modal);",
                 )
+
+        # 3. When desktop_driver.available is True (even with screen_recording_granted absent), the restart hint is omitted.
+        avail_page = render_dashboard_html(
+            [],
+            **self.LIVE,
+            control_state={
+                "settings": control_center.ControlCenterSettings().to_dict(),
+                "capabilities": {
+                    "desktop_driver": {
+                        "available": True,
+                        "grant_target_name": "Python",
+                    }
+                },
+            },
+        )
+        self._node(
+            f"const location = {{ hostname: '127.0.0.1' }}, PAYLOAD = {json.dumps(json.dumps(_page_payload(avail_page)))};",
+            "const document = { getElementById: () => ({ textContent: PAYLOAD }), querySelector: () => null };",
+            _js_block("var ICONS = {", "  // ---- Drawing."),
+            f"const restartCmd = {json.dumps(restart_cmd)};",
+            "const box = guideBox('perm');",
+            "assert.ok(!box.includes(restartCmd) && !box.includes('After turning on Screen Recording'), box);",
+        )
 
     def test_a_message_stays_above_the_buttons_of_the_setup_dialog(self) -> None:
         self._node(

@@ -1324,13 +1324,14 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             "/v1/models",
             "tailscale serve status",
             "--control-cors-origin t3code://app --control-cors-allow-tokenless-desktop",
-            "sandbox-airlock-*",
             "[recommended,gliner]",
-            "AI_PRIVACY_KIT_MCP_COMMAND",
             "https://<host>.<tailnet>.ts.net:<port>/",
             "CGPreflightScreenCaptureAccess()",
+            "launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway",
         ):
             self.assertIn(required, llms_install, f"llms-install.md missing required section/term: {required!r}")
+        for premature in ("AI_PRIVACY_KIT_MCP_COMMAND", "sandbox-airlock-*"):
+            self.assertNotIn(premature, llms_install)
         # The rules come before the first step.
         rules = [llms_install.index(h) for h in ("## Strict Safety Rules", "## How to Talk to the User", "### Step 1 ")]
         self.assertEqual(rules, sorted(rules))
@@ -1354,11 +1355,11 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             "Copy safe bug report",
             "bwrap --unshare-net",
             "--control-cors-origin t3code://app --control-cors-allow-tokenless-desktop",
-            "sandbox-airlock-*",
             "[recommended,gliner]",
-            "AI_PRIVACY_KIT_MCP_COMMAND",
         ):
             self.assertIn(required, readme, f"README.md missing required quickstart item: {required!r}")
+        for premature in ("AI_PRIVACY_KIT_MCP_COMMAND", "sandbox-airlock-*"):
+            self.assertNotIn(premature, readme)
         for term in banned_terms:
             self.assertNotIn(term, readme)
         self.assertTrue((REPO_ROOT / "docs" / "custom-tools.md").is_file())
@@ -1409,6 +1410,18 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             self.assertIn(choice, setup)
         self.assertNotIn("Playwright", setup)
         self.assertGreaterEqual(setup.count("(Recommended"), 5)
+        # T3 Code Custom Frontend stays an explicit opt-in so plain "go" never enables tokenless desktop CORS for stock T3 Code users.
+        custom_fe_lines = [line for line in setup.splitlines() if "T3 Code Custom Frontend" in line]
+        self.assertEqual(len(custom_fe_lines), 1)
+        self.assertNotIn("Recommended", custom_fe_lines[0])
+        # Exact CORS/allowed-host flag lists live in one place under Background service.
+        bg_section = reference[reference.index("## Background service"):reference.index("## Connect the AI apps")]
+        self.assertIn("--control-cors-origin t3code://app --control-cors-allow-tokenless-desktop", bg_section)
+        self.assertNotIn("--control-cors-origin", steps)
+        self.assertNotIn("--control-cors-origin", reference.replace(bg_section, ""))
+        # Step 1 parses multi-line `doctor --json` via python3 instead of single-line grep.
+        self.assertIn("json.load(sys.stdin)", install)
+        self.assertNotIn("grep -E \"capability-ner-backends", install)
         # No pointless question, no odd single setting, no awkward words.
         for never in (r"background service", r"usage data|telemetry", r"may (AI )?read", r"private files"):
             self.assertNotRegex(setup, re.compile(never, re.IGNORECASE))
