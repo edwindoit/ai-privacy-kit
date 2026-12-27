@@ -1974,6 +1974,8 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .guide-r { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 7px 10px; } .guide-r .end { margin-left: auto; } .guide-r > .full { flex: 1 1 100%; } .route > .guide { margin: 0 0 10px; }
 .cmd { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; min-height: 34px; padding: 3px 3px 3px 11px; border-radius: 8px; background: var(--surface-2); font-family: var(--mono); font-size: 12px; line-height: 1.45; } .guide .cmd { background: var(--surface); } .cmd > span { overflow-wrap: anywhere; } .cmd .btn { flex: none; font-family: var(--sans); }
 .cmds { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+/* A connected private cloud is one green line. Its commands stay behind the small toggle. */
+.route > .tee-on { padding-left: 26px; } .tee-on { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; } .tee-on .badge { white-space: normal; overflow-wrap: anywhere; } .tee-on .link-btn { display: inline-flex; align-items: center; gap: 6px; } .tee-on .ch { width: 11px; height: 11px; stroke-width: 2.6; transition: transform .15s; } .tee-on [aria-expanded="true"] .ch { transform: rotate(90deg); }
 .fields { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; } .fields label { display: grid; gap: 3px; font-size: 12.5px; font-weight: 600; color: var(--muted); } .fields .wide { grid-column: 1 / -1; }
 .need-s { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 5px 8px; }
 .steps { display: grid; gap: 5px; } .steps > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-height: 32px; }
@@ -1986,7 +1988,7 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 
 /* Cloud provider privacy: one short checklist for each AI provider, and one line when it is done. Plum is your own tick, green is a check by Privacy Shield, amber needs you. */
 .ret { padding: 9px 0 8px; } .ret + .ret { border-top: 1px solid var(--line); } .ret h4 { font-size: 14px; font-weight: 650; }
-.cks { margin: 1px 0 0; padding: 0; list-style: none; font-size: 13.5px; } .cks > li { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0 10px; } .cks .ck { margin-top: 7.5px; } .ck-t, .ck-b > span + span { padding: 6px 0; line-height: 20px; } .cks .btn { margin-top: 1.5px; } .cks .d { white-space: nowrap; } .cks .hint { display: block; white-space: normal; overflow-wrap: anywhere; }
+.cks { margin: 1px 0 0; padding: 0; list-style: none; font-size: 13.5px; } .cks > li { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0 10px; } .cks .ck { margin-top: 7.5px; } .ck-t, .ck-b > span + span { padding: 6px 0; line-height: 20px; } .cks .btn { margin-top: 1.5px; } .cks .d { white-space: nowrap; } .cks .hint { display: block; white-space: normal; overflow-wrap: anywhere; } .cks .ck-n { flex: 1 1 100%; margin: -3px 0 6px 27px; }
 .ck { flex: none; display: grid; place-items: center; width: 17px; height: 17px; border: 1.5px solid var(--off); border-radius: 5px; background: var(--surface); color: transparent; transition: background .15s, border-color .15s; } .ck .i { width: 11px; height: 11px; stroke-width: 3.2; }
 .ck.auto { border-color: transparent; background: var(--good-soft); color: var(--good-ink); } .ck.need { border-color: var(--ask); } [aria-checked="true"] > .ck { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
 .ck-t { flex: 1 1 150px; } .ck-b { flex: 1 1 230px; display: flex; align-items: flex-start; gap: 10px; padding: 0; border: 0; background: none; text-align: left; } .ck-b:not(:disabled):hover > .ck { border-color: var(--accent); }
@@ -2022,7 +2024,8 @@ summary::-webkit-details-marker { display: none; } summary .ch { width: 11px; he
 .mode { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 3px 9px; align-content: start; padding: 11px 13px 12px; border: 1px solid transparent; border-radius: 10px; background: color-mix(in srgb, var(--surface-2) 70%, transparent); font-size: 13px; color: var(--muted); text-align: left; } .mode b { font-size: 14px; font-weight: 650; color: var(--text); } .mode > span:last-child { grid-column: 2; } .mode .radio { margin-top: 2px; }
 .mode:hover { border-color: var(--border); } .mode[aria-checked="true"] { border-color: var(--edge); background: var(--accent-soft); }
 .lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px 18px; } .lists h4 { display: flex; align-items: center; gap: 7px; margin-bottom: 4px; font-size: 13px; font-weight: 650; } .lists .tokens input { flex-basis: 84px; }
-.more-card > summary { display: flex; align-items: center; gap: 8px; min-height: 46px; cursor: pointer; list-style: none; font-weight: 650; } .more-card > summary .d { font-weight: 400; } .more-card form { padding: 2px 0 14px; }
+.more-card > summary { display: flex; align-items: center; gap: 8px; min-height: 46px; cursor: pointer; list-style: none; font-weight: 650; } .more-card > summary .d { font-weight: 400; } .more-card form { padding: 2px 0 14px; } .more-card + .more-card { margin-top: 10px; }
+.api-l { display: grid; gap: 10px; padding: 2px 0 14px; list-style: none; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; } .api-l b, .api-l span { display: block; } .api-l b { color: var(--text); font-weight: 650; }
 .dg { padding: 12px 0 8px; border-top: 1px solid var(--line); } .dg:first-child { border-top: 0; } .dg-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; } .dg-h > .i { color: var(--accent); } .dg .d { margin-top: 2px; } .dg-a { display: flex; flex-wrap: wrap; gap: 7px; margin: 9px 0 4px; } .dg .bar { margin: 9px 0 6px; }
 .dg details { margin-top: 2px; } .dg summary { display: inline-flex; align-items: center; gap: 7px; min-height: 32px; cursor: pointer; list-style: none; font-size: 13px; font-weight: 600; color: var(--muted); } .dg summary:hover { color: var(--text); }
 .checks { display: grid; padding: 0 0 6px 19px; list-style: none; font-size: 13px; } .checks li { display: flex; gap: 8px; padding: 3px 0; } .checks .i { width: 14px; height: 14px; margin-top: 3px; color: var(--good); stroke-width: 2.4; } .checks .bad .i { color: var(--danger); } .checks .idle .i { color: var(--muted); } .checks .maybe .i { color: var(--ask); }
@@ -2032,18 +2035,19 @@ summary::-webkit-details-marker { display: none; } summary .ch { width: 11px; he
 .veil.open { opacity: 1; visibility: visible; transition: opacity .2s ease; }
 .setup { display: flex; flex-direction: column; width: min(1180px, 100%); max-height: 100%; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); box-shadow: var(--deep); overflow: hidden; transform: translateY(14px) scale(.985); transition: transform .24s cubic-bezier(.2,.8,.3,1); }
 .veil.open .setup { transform: none; }
-.setup-h { display: flex; align-items: center; gap: 12px; padding: 10px 14px 9px 22px; } .setup-h > .i { width: 28px; height: 28px; color: var(--accent); } .setup-h h2 { margin-right: auto; font-size: 20px; } .setup-h .icon-btn .i { width: 20px; height: 20px; }
+.setup-h { display: flex; align-items: center; gap: 12px; padding: 10px 14px 9px 22px; } .setup-h > .i { width: 28px; height: 28px; color: var(--accent); } .setup-h h2 { font-size: 20px; } #setup-sum { margin-right: auto; } #setup-sum .badge { font-size: 13px; } .setup-h .icon-btn .i { width: 20px; height: 20px; }
 .setup-b { flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; border-block: 1px solid var(--line); --tint: color-mix(in srgb, var(--surface-2) 60%, var(--surface)); }
 .heads, .sr { display: grid; grid-template-columns: minmax(0, 1.06fr) minmax(0, 1fr); }
 .heads { position: sticky; top: 0; z-index: 2; border-bottom: 1px solid var(--line); font-size: 13px; font-weight: 650; } .heads span { padding: 6px 22px; background: var(--surface); color: var(--muted); } .heads span + span { background: var(--tint); border-left: 1px solid var(--line); }
 .sr + .sr { border-top: 1px solid var(--line); }
 .sr-l { padding: 14px 22px 15px; } .sr-r { padding: 14px 22px 15px; background: var(--tint); border-left: 1px solid var(--line); }
+.sr.next .sr-h .b-main { background: var(--accent); color: var(--accent-ink); }
 .sr.next .sr-l { box-shadow: inset 3px 0 0 var(--accent); }
 .sr-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; min-height: 26px; margin-bottom: 8px; } .sr-h .num .i { width: 14px; height: 14px; stroke-width: 3; } .sr:not(.next):not(.done) .num { background: var(--surface-2); color: var(--muted); }
 .sr-r h3 { min-height: 22px; font-size: 16px; } .sr-r p { margin-top: 4px; font-size: 13.6px; line-height: 1.48; } .sr-r p b { font-weight: 650; }
 .sr-r .live { color: var(--good-ink); font-weight: 600; font-size: 13px; } .sr-r .live.ask { color: var(--ask); } .sr-r .live.idle { color: var(--muted); font-weight: 400; }
 .sr .routes { margin-top: 0; } .cta { min-height: 40px; padding: 6px 18px; font-size: 14.5px; white-space: normal; }
-.do { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 8px 0 2px; }
+.do { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 8px 0 2px; } .do > b { font-size: 13px; font-weight: 650; }
 .mini { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 7px; margin: 12px 0 4px; font-size: 13px; } .mini b { font-weight: 650; } .mini span:not(.badge) { color: var(--muted); } .sr-h + .mini { margin-top: 0; }
 .tl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 14px; margin: 0 0 4px; padding: 0; list-style: none; font-size: 13.5px; } .tl li { display: flex; align-items: center; gap: 8px; } .tl .i { width: 16px; height: 16px; color: var(--accent); }
 .dirs { display: grid; margin: 0 0 8px; padding: 0; list-style: none; } .dirs li { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 9px; min-height: 34px; padding: 3px 0; font-size: 13.5px; } .dirs li + li { border-top: 1px solid var(--line); } .dirs .i { width: 15px; height: 15px; color: var(--accent); } .dirs .d { margin-left: auto; } .dirs .i.ask { color: var(--ask); } .dirs .bar { flex: 1 1 100%; margin-bottom: 4px; } .dirs .sync-e { flex: 1 1 100%; margin: 0 0 4px 24px; } .dirs .sync-e > .i { display: none; } .dirs + .d { margin: -2px 0 8px; }
@@ -2078,7 +2082,7 @@ dialog.askbox { width: min(460px, calc(100vw - 28px)); padding: 18px 20px 16px; 
   .wrap { padding: 12px 14px 48px; } .stage, .card { padding-left: 13px; padding-right: 13px; }
   .tab-btn { flex: 1 1 auto; padding: 4px; font-size: 14px; } .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .facts { grid-template-columns: minmax(0, 1fr); } .jumps a .d { display: none; }
   .header-actions { width: 100%; } .header-actions .btn-agent { flex: 1 1 auto; }
-  .setup-h { flex-wrap: wrap; padding: 11px 10px 9px 14px; } .setup-h > .i { display: none; } .setup-h .btn-agent { order: 3; flex: 1 1 100%; } .sr-l, .sr-r { padding-left: 14px; padding-right: 14px; } .setup-f { padding: 10px 14px; } .setup-f > * { flex: 1 1 auto; }
+  .setup-h { flex-wrap: wrap; padding: 11px 10px 9px 14px; } .setup-h > .i { display: none; } .setup-h h2 { margin-right: auto; } #setup-sum { order: 2; flex: 1 1 100%; } .setup-h .btn-agent { order: 3; flex: 1 1 100%; } .sr-l, .sr-r { padding-left: 14px; padding-right: 14px; } .setup-f { padding: 10px 14px; } .setup-f > * { flex: 1 1 auto; }
   .ttl > h3 { max-width: calc(100% - 26px); } .ex, .tl, .fields, .cnts { grid-template-columns: minmax(0, 1fr); }
   .tool { grid-template-columns: 34px minmax(0, 1fr); } .tool > .seg, .tool-x { grid-column: 1 / -1; } .tool > .seg { margin-top: 7px; }
   .route { grid-template-columns: minmax(0, 1fr); } .route-s { padding-bottom: 2px; } .route > .seg, .route > .badge, .route > .need-s, .route > .eng { justify-self: start; margin: 0 0 9px 32px; } .route > .eng { margin-left: 26px; } .need-s { justify-content: flex-start; }
@@ -2119,7 +2123,7 @@ _DASHBOARD_JS = r"""
 
   // The project page comes from the installed package. A checkout that is not installed has none, so the text then stays general.
   var REPO = /^https:/.test(safeUrl(D.repo_url)) ? safeUrl(D.repo_url).replace(/\/$/, "") : "";
-  var AGENT_PROMPT = "Install and start Privacy Shield using `" + (REPO ? REPO + "/blob/main/llms-install.md`" : "llms-install.md` in the `ai-privacy-kit` folder") + ". Explain how it works in plain English, show me one quick checklist of the folders, models, and AI apps you can set up for me, and wait for my choices before downloading anything or changing my setup.";
+  var AGENT_PROMPT = "Install and start Privacy Shield using `" + (REPO ? REPO + "/blob/main/llms-install.md`" : "llms-install.md` in the `ai-privacy-kit` folder") + ". Explain how it works in plain English, show me one quick checklist of the folders, models, safe tools, and AI apps you can set up for me, and wait for my choices before downloading anything or changing my setup. Then set up everything I approve, and give me the Dashboard link when it is ready.";
   var HOSTNAME = (typeof location !== "undefined" && location && typeof location.hostname === "string") ? location.hostname.toLowerCase() : "";
   var REMOTE = Boolean(HOSTNAME && HOSTNAME !== "127.0.0.1" && HOSTNAME !== "localhost" && HOSTNAME !== "::1" && HOSTNAME !== "[::1]");
   var THIS_MAC = REMOTE ? "the host Mac" : "this Mac";
@@ -2134,7 +2138,7 @@ _DASHBOARD_JS = r"""
   var folders = { state: LIVE ? "loading" : "ready", items: [], error: "" };
   var files = Object.create(null), work = Object.create(null), diags = Object.create(null);
   var feed = { state: LIVE ? "loading" : "ready", threads: [], error: "" };
-  var U = { tab: "config", spy: 1, modal: false, guide: "", adding: "", filter: "all", copied: "", errors: Object.create(null), busy: Object.create(null), prompt: false, tools: false, skip: false, agent: "t3", notice: "", bug: null, touched: false, tee: "" };
+  var U = { tab: "config", spy: 1, modal: false, guide: "", adding: "", filter: "all", copied: "", errors: Object.create(null), busy: Object.create(null), prompt: false, tools: false, skip: false, agent: "t3", notice: "", bug: null, touched: false, tee: "", teeShut: false, probed: false };
 
   // ---- Safe text. Every value from the gateway goes through escHtml before it becomes markup. ----
   function escHtml(s) { return String(s === undefined || s === null ? "" : s).replace(/[&<>"']/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; }); }
@@ -2209,21 +2213,26 @@ _DASHBOARD_JS = r"""
     return ["ask", s === "blocked" ? "Address not allowed" : "Not running"];
   }
   var TEES = {
-    tinfoil: { name: "Tinfoil", box: "a Tinfoil enclave", d: "Pay as you go. Your Mac checks the enclave and encrypts prompts before they leave. Save your API key in `~/.config/tinfoil/api-key`." + RUN_ON_HOST, cmds: ["curl -fsSL https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh | sh", "chmod 600 ~/.config/tinfoil/api-key", "tinfoil-proxy"] },
-    maple: { name: "Maple", box: "a Maple enclave", d: "The same check on your Mac. A good choice if you already use Maple. Save your API key in `~/.config/maple/api-key`." + RUN_ON_HOST, cmds: ["chmod 600 ~/.config/maple/api-key", "maple-proxy"] },
+    tinfoil: { name: "Tinfoil", box: "a Tinfoil enclave", d: "Pay as you go. Your Mac checks the enclave and encrypts prompts before they leave. Save your API key in `~/.config/tinfoil/api-key`." + RUN_ON_HOST, key: "~/.config/tinfoil/api-key", cmds: ["curl -fsSL https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh | sh", "chmod 600 ~/.config/tinfoil/api-key", "tinfoil-proxy"] },
+    maple: { name: "Maple", box: "a Maple enclave", d: "The same check on your Mac. A good choice if you already use Maple. Save your API key in `~/.config/maple/api-key`." + RUN_ON_HOST, key: "~/.config/maple/api-key", cmds: ["chmod 600 ~/.config/maple/api-key", "maple-proxy"] },
     custom_tee_proxy: { name: "Custom proxy", box: "your own enclave", d: "Your own encrypting proxy, " + ON_HOST + " or on your private Tailscale network.", cmds: [] },
     openrouter_tee: { name: "OpenRouter", box: "OpenRouter", d: "", cmds: [] }
   };
   function teeId() { return has(TEES, cfg("tee_provider")) ? cfg("tee_provider") : "tinfoil"; }
   function teeKey() { return teeId() + "|" + (cfg("tee_proxy_url") || ""); }
   function legacyTee() { return teeId() === "openrouter_tee"; }
-  // Only Doctor can say that the proxy answers, so a provider is not "ready" before that check passed.
+  // The gateway looks at the proxy and the key of the provider you use now. Without that look, only Doctor can say that the proxy answers.
+  function teeHealth() { var h = obj(C.model_health.tee); return h.status && (!h.provider || h.provider === teeId()) ? h : null; }
+  function teeNoKey() { var h = teeHealth(); return Boolean(h && h.status === "online" && h.key_configured !== true && TEES[teeId()].key); }
   function teeState() {
     if (legacyTee()) return ["ask", "Not verified E2EE"];
-    if (U.busy.doctor) return ["idle", "Checking\u2026"];
-    if (U.tee === "down|" + teeKey()) return ["ask", "Not running"];
-    return U.tee === "ok|" + teeKey() ? ["", "Verified E2EE"] : ["ask", LIVE ? "Not checked yet" : "Not set up yet"];
+    var h = teeHealth();
+    if (h ? h.status === "online" && !teeNoKey() : U.tee === "ok|" + teeKey()) return h && h.verified === false ? ["", "Connected"] : ["", "Verified E2EE"];
+    if (U.busy.doctor || U.busy.probe) return ["idle", "Checking\u2026"];
+    if (h) return ["ask", teeNoKey() ? "API key missing" : h.status === "unconfigured" ? "Not set up yet" : "Not running"];
+    return ["ask", U.tee === "down|" + teeKey() ? "Not running" : LIVE ? "Not checked yet" : "Not set up yet"];
   }
+  function teeModel() { var h = teeHealth() || {}; return [h.model, cfg("openweight_zdr_model"), obj(obj(C.curated_tee_providers)[teeId()]).default_model].filter(function (m) { return typeof m === "string" && m; })[0] || ""; }
   function permission(key) { return cap("desktop_driver")[key + "_granted"] === true; }
   function ready(id) {
     var ner = cap("ner_backends");
@@ -2235,7 +2244,7 @@ _DASHBOARD_JS = r"""
     if (id === "tee") return teeState()[0] === "";
     return false;
   }
-  function modelName(id) { return id === "tee" ? cfg("openweight_zdr_model") || "private model" : cfg("local_" + id + "_model") || "local model"; }
+  function modelName(id) { return id === "tee" ? teeModel() || "private model" : cfg("local_" + id + "_model") || "local model"; }
   function markOf(name) { var m = /gemma|qwen|gliner|holo/i.exec(name); return m ? m[0].toLowerCase() : "chip"; }
   function browserModel() { return list(obj(C.model_health.local_vision).models).filter(function (m) { return /holo/i.test(m); })[0] || modelName("vision"); }
   var PARTS = {
@@ -2246,10 +2255,18 @@ _DASHBOARD_JS = r"""
     perm: function () { return ["macOS permission", ready("perm") ? ["", "On"] : ["ask", "Needed"], "lock"]; },
     tee: function () { return [modelName("tee"), teeState(), "tee"]; }
   };
+  // One guide is open at a time. The setup of Private Cloud AI also opens by itself, but only when it is your choice and the check found a missing part.
+  function shown(key) { return U.guide === key || (/^tee\|/.test(key) && U.probed && !U.teeShut && privMode() === "tee" && !legacyTee() && Boolean(teeHealth()) && !ready("tee")); }
   // The status of a model, driver or permission. Select it to open its setup right there.
   function pill(id, where) {
     var p = PARTS[id](), key = (id === "eyes" ? "vision" : id) + "|" + where, st = p[1];
-    return '<button type="button" class="eng"' + act("guide", key) + ' aria-expanded="' + (U.guide === key) + '" title="Status and setup"><span class="tile">' + ic(p[2]) + '</span><span class="nm' + (id === "browser" || id === "perm" ? "" : " m") + '">' + escHtml(p[0]) + '</span><span class="st ' + st[0] + '"><span class="dot"></span>' + escHtml(st[1]) + "</span>" + ic("right", "ch") + "</button>";
+    return '<button type="button" class="eng"' + act("guide", key) + ' aria-expanded="' + shown(key) + '" title="Status and setup"><span class="tile">' + ic(p[2]) + '</span><span class="nm' + (id === "browser" || id === "perm" ? "" : " m") + '">' + escHtml(p[0]) + '</span><span class="st ' + st[0] + '"><span class="dot"></span>' + escHtml(st[1]) + "</span>" + ic("right", "ch") + "</button>";
+  }
+
+  // Connected: one green line. The commands and the other providers stay behind the toggle.
+  function teeOn(where) {
+    var key = "tee|" + where, model = teeModel();
+    return '<div class="full tee-on">' + badge("good", TEES[teeId()].name + " connected" + (model ? " \u00b7 " + model : ""), "check") + '<button type="button" class="link-btn"' + act("guide", key) + ' aria-expanded="' + shown(key) + '">Setup &amp; switch provider' + ic("right", "ch") + "</button></div>";
   }
 
   // ---- Guided setup: one short step for every part that can be missing ----
@@ -2270,25 +2287,26 @@ _DASHBOARD_JS = r"""
     gliner: function () { return ["Install GLiNER", "Optional, about 1 GB. It learns new names from your notes, " + ON_HOST + ". Run this, then restart Privacy Shield." + INSTALL_AT, cmdBox(installCmd("uv tool install", "recommended,gliner")) + recheck("gliner")]; },
     chat: function () { return ["Local AI model", "Reads sensitive files " + ON_HOST + ", and scans edits before you apply them.", endpointForm("chat")]; },
     vision: function () { return ["Local vision model", "Looks at images, screenshots, websites, and apps " + ON_HOST + ".", endpointForm("vision")]; },
-    browser: function () { return ["Browser driver", "Opens websites in a separate browser " + ON_HOST + ". Run this, then check again." + RUN_ON_HOST, cmdBox(cap("browser_driver").install_command || "npm install -g playwright && playwright install chromium") + recheck("browser")]; },
+    browser: function () { return ["Browser driver", "Opens websites in a browser " + ON_HOST + ". Privacy Shield looks for OpenCode Browse first, then for Playwright. If you have neither, run this, then check again." + RUN_ON_HOST, cmdBox(cap("browser_driver").install_command || "npm install -g playwright && playwright install chromium") + recheck("browser")]; },
     perm: function () {
-      var d = cap("desktop_driver"), target = d.grant_target_name || "Privacy Shield";
-      return ["Allow Desktop Control in macOS", "In System Settings \u203a Privacy & Security, turn on **" + target + "** for both.", '<div class="full steps">' + [["screen_recording", "Screen Recording"], ["accessibility", "Accessibility"]].map(function (p) {
-        return "<div><span>" + p[1] + "</span>" + (permission(p[0]) ? badge("good", "On", "check") : '<button type="button" class="btn sm go"' + act("permit", p[0]) + (d.can_request_permission === false ? " disabled" : "") + ">Allow in macOS</button>") + "</div>";
+      // From another computer, the question of macOS would open unseen on the screen of the host. So you get the steps, and no button.
+      var d = cap("desktop_driver"), target = "**" + (d.grant_target_name || "Python") + "**";
+      return ["Allow Desktop Control in macOS", REMOTE ? "Open System Settings on the host Mac (for example via Screen Sharing) \u2192 Privacy & Security \u2192 turn on " + target + " under Screen Recording and Accessibility, then select **Check again**." : "In System Settings \u203a Privacy & Security, turn on " + target + " for both.", '<div class="full steps">' + [["screen_recording", "Screen Recording"], ["accessibility", "Accessibility"]].map(function (p) {
+        return "<div><span>" + p[1] + "</span>" + (permission(p[0]) ? badge("good", "On", "check") : REMOTE ? badge("ask", "Needed") : '<button type="button" class="btn sm go"' + act("permit", p[0]) + (d.can_request_permission === false ? " disabled" : "") + ">Allow in macOS</button>") + "</div>";
       }).join("") + "</div>" + recheck("perm")];
     },
     tee: function () {
       var id = teeId(), t = TEES[id], opts = [["tinfoil", "Tinfoil"], ["maple", "Maple"], ["custom_tee_proxy", "Custom proxy"]].concat(legacyTee() ? [["openrouter_tee", "OpenRouter", "ask"]] : []);
       return ["Private Cloud AI (TEE)", legacyTee() ? "OpenRouter can read the text before it reaches the enclave. Pick Tinfoil or Maple for sensitive files." : t.d, '<div class="full">' + seg("Private Cloud AI provider", "provider", id, opts, "sm") + (t.cmds.length ? '<div class="cmds gap">' + t.cmds.map(cmdBox).join("") + "</div>" : "") +
         (id === "custom_tee_proxy" ? '<form class="add-form gap" data-form="teeurl"><input class="line-in" type="text" name="q" value="' + escHtml(cfg("tee_proxy_url") || "") + '" placeholder="http://127.0.0.1:3301/v1" aria-label="Proxy address" autocomplete="off" spellcheck="false"><button type="submit" class="btn sm">Save</button></form>' : "") + errorOf("tee") + '</div><span class="st ' + teeState()[0] + '" role="status"><span class="dot"></span>' + escHtml(teeState()[1]) + "</span>" +
-        (legacyTee() ? "" : '<button type="button" class="btn-primary end"' + act("teecheck") + (U.busy.doctor ? " disabled" : "") + ">" + (U.busy.doctor ? "Checking\u2026" : "Check connection") + "</button>")];
+        (legacyTee() ? "" : '<button type="button" class="btn-primary end"' + act("teecheck") + (U.busy.doctor || U.busy.probe ? " disabled" : "") + ">" + (U.busy.doctor || U.busy.probe ? "Checking\u2026" : "Check again") + "</button>")];
     }
   };
-  function guideBox(id, close) {
+  function guideBox(id, key) {
     var g = GUIDES[id]();
-    return '<div class="guide" role="group" aria-label="' + escHtml(g[0]) + '"><div><b>' + escHtml(g[0]) + '</b><div class="d">' + rich(g[1]) + "</div></div>" + (close ? '<button type="button" class="icon-btn"' + act("guide", U.guide) + ' aria-label="Close this guide">' + ic("close") + "</button>" : "") + '<div class="guide-r">' + g[2] + "</div></div>";
+    return '<div class="guide" role="group"' + (key ? ' data-guide="' + escHtml(key) + '"' : "") + ' aria-label="' + escHtml(g[0]) + '"><div><b>' + escHtml(g[0]) + '</b><div class="d">' + rich(g[1]) + "</div></div>" + (key ? '<button type="button" class="icon-btn"' + act("guide", key) + ' aria-label="Close this guide">' + ic("close") + "</button>" : "") + '<div class="guide-r">' + g[2] + "</div></div>";
   }
-  function guide(id, where) { return U.guide === id + "|" + where ? guideBox(id, true) : ""; }
+  function guide(id, where) { var key = id + "|" + where; return shown(key) ? guideBox(id, key) : ""; }
   function goBtn(id, where, text) { var key = id + "|" + where; return '<button type="button" class="btn sm go"' + act("guide", key) + ' aria-expanded="' + (U.guide === key) + '">' + escHtml(text) + "</button>"; }
 
   // ---- Masking: secrets are always blocked. Auto-mask holds the built-in rules and two optional, independent local detectors. ----
@@ -2416,7 +2434,7 @@ _DASHBOARD_JS = r"""
       ["local", "Local AI only", "Sensitive files stay strictly " + ON_HOST + ". Quality depends on your local model.", "chat"]
     ].map(function (r) {
       var on = mode === r[0];
-      return '<div class="route' + (on ? " on" : "") + '"><button type="button" class="route-b" role="radio" aria-checked="' + on + '"' + act("priv:" + where, r[0]) + off + '><span class="radio"></span><span class="route-t"><b>' + r[1] + "</b>" + (r[0] === "tee" && !legacyTee() ? badge("main", "Recommended") : "") + "<span>" + escHtml(r[2]) + "</span></span></button>" + pill(r[3], where) + guide(r[3], where) + "</div>";
+      return '<div class="route' + (on ? " on" : "") + '"><button type="button" class="route-b" role="radio" aria-checked="' + on + '"' + act("priv:" + where, r[0]) + off + '><span class="radio"></span><span class="route-t"><b>' + r[1] + "</b>" + (r[0] === "tee" && !legacyTee() ? badge("main", "Recommended") : "") + "<span>" + escHtml(r[2]) + "</span></span></button>" + (r[0] === "tee" && ready("tee") ? teeOn(where) : pill(r[3], where)) + guide(r[3], where) + "</div>";
     }).join("") + "</div>" + (legacyTee() && mode === "tee" ? note("ask", "warn", "**Not verified E2EE.** OpenRouter only declares its enclave; " + THIS_MAC + " cannot check it. Pick Tinfoil or Maple.") : "");
   }
   function stage2() {
@@ -2486,11 +2504,12 @@ _DASHBOARD_JS = r"""
   // ---- Cloud provider privacy: one short checklist for each AI provider, in stage 4 and in the setup ----
   // The gateway sends the facts and the links. These are the short words for them. `todo` is the setting that only you can change, and `at` is its
   // place when the link cannot open it. `auto` is what Privacy Shield adds to each request, and `cli` is what the local check proves.
-  // `more` is optional: its first notes belong to the second and later links. An unknown provider shows the steps from the gateway.
+  // `hint` is one line under that setting. `more` is only for API keys and developer tools, so it is in Advanced: its first notes belong to the second
+  // and later links. An unknown provider shows the steps from the gateway.
   var RET = {
     claude: { todo: 'Turn off "Help improve Claude"', more: ["Anthropic API account: look at Settings \u203a Privacy Controls. The API does not train on your data by default."] },
     openai: { todo: 'Turn off "Improve the model for everyone"', auto: "API log opt-out (`store: false`)", cli: "Local CLI prompt telemetry off", more: ["OpenAI API organization: keep data sharing off.", "More opt-outs for your account:"] },
-    google: { todo: 'Turn off "Gemini Apps Activity"', more: ["Gemini API and AI Studio: link paid billing, so your prompts are never used for training.", "Antigravity IDE: turn off Settings \u203a Account \u203a Enable Telemetry."] },
+    google: { todo: 'Turn off "Gemini Apps Activity" (or "Gemini History")', hint: "Workspace accounts may show this greyed out as Off \u2014 that means it is already off.", more: ["Gemini API and AI Studio: link paid billing, so your prompts are never used for training.", "Antigravity IDE: turn off Settings \u203a Account \u203a Enable Telemetry."] },
     openrouter: { todo: 'Turn on "Zero Data Retention endpoints only", and turn off both logging options', auto: "Zero-data-retention flag (`zdr: true`)", more: [] },
     cursor: { todo: 'Turn on "Privacy Mode"', more: ["You can also find it in the app: Cursor Settings \u203a Privacy. It stops training, and the model hosts keep nothing."] },
     grok: { todo: 'Turn off "Improve the model", personalization, and link sharing', at: "Profile \u203a Settings \u203a Data Controls", more: ["These settings are for the Grok app. An xAI API account has its own data settings."] }
@@ -2530,15 +2549,14 @@ _DASHBOARD_JS = r"""
     if (c.status === "needs_fix" && c.can_auto_fix === true) return autoRow(false, text, "", '<button type="button" class="btn sm go"' + act("retfix", p.id) + ' title="Changes ' + escHtml(c.config_display || "the settings of this tool") + '"' + retOff() + ">" + (U.busy.retfix ? "Fixing\u2026" : "Fix") + "</button>");
     return "<li>" + autoBox(false) + '<span class="ck-t">' + escHtml(text) + '<span class="d hint">' + rich(c.summary || "Change this in the settings of the tool.") + "</span></span></li>";
   }
-  function retMore(p, k) {
-    var links = k.todo ? list(p.links).slice(1) : [], notes = k.todo ? k.more : texts(p.steps).filter(function (s) { return !/^mark done/i.test(s); }), rows = [];
-    for (var i = 0; i < Math.max(links.length, notes.length); i += 1) rows.push("<li>" + retStep(notes[i] || "") + " " + webLink(obj(links[i]).url, (obj(links[i]).label || "Open") + "\u00a0\u2197") + "</li>");
-    return rows.length ? '<details class="ret-d"><summary>' + ic("right", "ch") + (k.todo ? "Stronger privacy" : "Show the steps") + '</summary><ul role="list">' + rows.join("") + "</ul></details>" : "";
+  function retSteps(p) {
+    var rows = texts(p.steps).filter(function (s) { return !/^mark done/i.test(s); }).map(function (s) { return "<li>" + retStep(s) + "</li>"; });
+    return rows.length ? '<details class="ret-d"><summary>' + ic("right", "ch") + 'Show the steps</summary><ul role="list">' + rows.join("") + "</ul></details>" : "";
   }
   function retChecks(p) {
     var k = lookup(RET, p.id, {}), sent = texts(p.proxy_auto_enforced);
     return '<ul class="cks" role="list">' + (k.auto && sent.length ? [k.auto] : sent).map(function (t) { return autoRow(true, t, "Automatic"); }).join("") + cliRow(p, k) +
-      '<li><button type="button" class="ck-b" role="checkbox" aria-checked="' + retDone(p) + '"' + act("retdone", p.id) + (LIVE ? "" : " disabled") + '><span class="ck">' + ic("check") + "</span><span>" + escHtml(k.todo || "Turn off training and data sharing") + (k.at ? retDot(k.at) : "") + "</span></button>" + webLink(obj(list(p.links)[0]).url, "Open setting \u2197", "btn sm go") + "</li></ul>" + retMore(p, k);
+      '<li><button type="button" class="ck-b" role="checkbox" aria-checked="' + retDone(p) + '"' + act("retdone", p.id) + (LIVE ? "" : " disabled") + '><span class="ck">' + ic("check") + "</span><span>" + escHtml(k.todo || "Turn off training and data sharing") + (k.at ? retDot(k.at) : "") + "</span></button>" + webLink(obj(list(p.links)[0]).url, "Open setting \u2197", "btn sm go") + (k.hint ? '<span class="d hint ck-n">' + escHtml(k.hint) + "</span>" : "") + "</li></ul>" + (k.todo ? "" : retSteps(p));
   }
   // A provider that is done is one line. Its checklist stays one click away.
   function retBlock(p) {
@@ -2634,16 +2652,25 @@ _DASHBOARD_JS = r"""
   function recommended() { return cfg("web_search_policy_mode") !== "off" && cfg("sandbox_prefer_deterministic_tables") !== false && toolNow(TOOLS[3]) !== "off" && toolNow(TOOLS[4]) !== "off"; }
   function toolGaps() { return ["browser", "vision", "perm"].filter(function (g) { return !ready(g); }); }
   function stepsDone() { return [finds(), folders.items.length > 0 && privReady(), U.skip || (recommended() && !toolGaps().length), scanOn(), Boolean(lastSeen()) && retReady()]; }
+  // "Skip for now" lets you go on, but it is not the same as set up.
+  function skipped() { return U.skip && !(recommended() && !toolGaps().length); }
+  function setupSummary() {
+    var done = stepsDone(), all = done.length, left = done.filter(function (d) { return !d; }).length, skip = skipped() ? 1 : 0, ok = all - left - skip;
+    if (ok === all) return badge("good", "All " + all + " steps set up", "check");
+    if (left === all) return badge("main", all + " quick steps");
+    return badge(left ? "main" : "good", ok + " of " + all + " set up" + (skip ? " \u00b7 1 skipped" : "") + (left ? " \u00b7 " + left + " left to finish" : ""), left ? "" : "check");
+  }
   function setupRows() {
     var done = stepsDone(), next = done.indexOf(false), arrow = '<span class="ar">\u2192</span>';
     function hop(icon, text, cls) { return "<span" + (cls ? ' class="' + cls + '"' : "") + ">" + ic(icon) + escHtml(text) + "</span>"; }
-    function step(n, title, b, left, pay, body, live, proof) {
-      var ok = done[n - 1];
-      return '<section class="sr' + (ok ? " done" : "") + (next === n - 1 ? " next" : "") + '" data-step="' + n + '" aria-labelledby="sr-' + n + '"><div class="sr-l"><div class="sr-h"><span class="num" aria-hidden="true">' + (ok ? ic("check") : n) + '</span><h3 id="sr-' + n + '">' + title + "</h3>" + b + (next === n - 1 ? badge("main", "Do this next") : "") + "</div>" + left + '</div><div class="sr-r"><h3>' + pay + "</h3><p>" + rich(body) + "</p>" + (live ? '<p class="live ' + live[0] + '">' + rich(live[1]) + "</p>" : "") + '<div class="proof">' + proof + "</div></div></section>";
+    // One pill for each step. Any detail next to it is plain text, so it never competes with the pill.
+    function step(n, title, detail, left, pay, body, live, proof) {
+      var ok = done[n - 1], skip = n === 3 && skipped(), pill = skip ? badge("off", "Skipped") : ok ? badge("good", "Set up", "check") : badge("main", next === n - 1 ? "Do this next" : "Left to do");
+      return '<section class="sr' + (ok ? " done" : "") + (next === n - 1 ? " next" : "") + '" data-step="' + n + '" aria-labelledby="sr-' + n + '"><div class="sr-l"><div class="sr-h"><span class="num" aria-hidden="true">' + (ok && !skip ? ic("check") : n) + '</span><h3 id="sr-' + n + '">' + title + "</h3>" + pill + (detail ? '<span class="d">' + escHtml(detail) + "</span>" : "") + "</div>" + left + '</div><div class="sr-r"><h3>' + pay + "</h3><p>" + rich(body) + "</p>" + (live ? '<p class="live ' + live[0] + '">' + rich(live[1]) + "</p>" : "") + '<div class="proof">' + proof + "</div></div></section>";
     }
     var ex = sample(), tee = privMode() === "tee", ok = privReady(), soft = !autoMask() ? "and entries on your blocklist" : finds() ? "emails, and names" : "emails, and clearly labeled names";
     var one = !ready("newmean") ? '<div class="do"><button type="button" class="' + (finds() ? "btn" : "btn-primary cta") + '"' + act("guide", "newmean|setup") + ' aria-expanded="' + (U.guide === "newmean|setup") + '">Install newmean-pii (11 MB)</button><span class="d">Recommended extra local detector. Catches unlabeled names, companies, and places.</span></div>' + guide("newmean", "setup") :
-      runs("newmean") ? '<div class="do">' + badge("good", "newmean-pii is on", "check") + '<button type="button" class="link-btn"' + act("det:newmean", "off") + ">Turn off</button></div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("det:newmean", "on") + '>Turn on newmean-pii</button><span class="d">' + (autoMask() ? "Installed extra local detector. Catches unlabeled names, companies, and places." : "Installed. This also turns on auto-mask.") + "</span></div>";
+      runs("newmean") ? '<div class="do"><b>newmean-pii is on</b><button type="button" class="link-btn"' + act("det:newmean", "off") + ">Turn off</button></div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("det:newmean", "on") + '>Turn on newmean-pii</button><span class="d">' + (autoMask() ? "Installed extra local detector. Catches unlabeled names, companies, and places." : "Installed. This also turns on auto-mask.") + "</span></div>";
     // Folders that sync or need you come first, so the short list never hides them.
     var dirs = folders.items.filter(function (m) { return syncing(m) || stopped(m); }), rest = folders.items.filter(function (m) { return dirs.indexOf(m) < 0; });
     var found = folders.items.length ? '<ul class="dirs">' + dirs.concat(rest).slice(0, 6).map(function (m) {
@@ -2656,20 +2683,20 @@ _DASHBOARD_JS = r"""
     var gaps = toolGaps(), on = toolsOn(), clicks = cfg("browser_interaction_mode") === "interactive_confirm" || cfg("desktop_control_mode") === "interactive_confirm", hands = toolNow(TOOLS[3]) !== "off" || toolNow(TOOLS[4]) !== "off";
     var keeps = on.filter(function (t) { return t.keeps; }).map(function (t) { return t.keeps; }).concat(hands ? [clicks ? "local viewing and clicking" : "local viewing"] : []);
     var three = '<p class="lead">The sandbox cuts off your regular internet and MCP tools, so they cannot leak your files. These five safe replacements take their place:</p><ul class="tl">' + [["find", "Web search, logged-out"], ["image", "Images, read " + ON_HOST], ["table", "Spreadsheets, local SQL"], ["web", "Websites, view only"], ["desk", "Mac apps, view only"]].map(function (t) { return "<li>" + ic(t[0]) + "<span>" + t[1] + "</span></li>"; }).join("") + "</ul>" +
-      (recommended() ? '<div class="do">' + badge("good", "Recommended Safe Tools are on", "check") + (gaps.length && !U.tools ? '<button type="button" class="btn-primary cta"' + act("safetools") + ">Finish local setup (" + gaps.length + ")</button>" : "") + "</div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("safetools") + (cfg("lockdown") === true ? " disabled" : "") + ">Set up recommended Safe Tools (download local models)</button>" + (U.skip ? "" : '<button type="button" class="btn-quiet"' + act("skiptools") + ">Skip for now</button>") + "</div>") +
-      (U.tools ? gaps.length ? gaps.map(function (g) { return guideBox(g, false); }).join("") : note("good", "check", "All local parts are ready.") : "");
-    var four = '<div class="do">' + (scanOn() ? badge("good", "On, automatic", "check") : badge("ask", "Model scan off") + '<button type="button" class="btn-primary cta"' + act("scan", "on") + ">Turn on</button>") + '</div><div class="d">' + rich(tee ? "Nothing to choose here. Instant local risk rules always run. The model scan uses only Local AI " + ON_HOST + ", so your edits never go to the enclave." : "Nothing to choose here. It uses the Local AI from Step 2, and instant local risk rules always run.") + "</div>";
+      (recommended() ? '<div class="do"><b>Recommended Safe Tools are on</b>' + (gaps.length && !U.tools ? '<button type="button" class="btn-primary cta"' + act("safetools") + ">Finish local setup (" + gaps.length + ")</button>" : "") + "</div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("safetools") + (cfg("lockdown") === true ? " disabled" : "") + ">Set up recommended Safe Tools (download local models)</button>" + (U.skip ? "" : '<button type="button" class="btn-quiet"' + act("skiptools") + ">Skip for now</button>") + "</div>") +
+      (U.tools ? gaps.length ? gaps.map(function (g) { return guideBox(g); }).join("") : note("good", "check", "All local parts are ready.") : "");
+    var four = '<div class="do">' + (scanOn() ? "<b>On, automatic</b>" : badge("ask", "Model scan off") + '<button type="button" class="btn-primary cta"' + act("scan", "on") + ">Turn on</button>") + '</div><div class="d">' + rich(tee ? "Nothing to choose here. Instant local risk rules always run. The model scan uses only Local AI " + ON_HOST + ", so your edits never go to the enclave." : "Nothing to choose here. It uses the Local AI from Step 2, and instant local risk rules always run.") + "</div>";
     var a = AGENTS[U.agent], five = seg("Connect your agent", "agent", U.agent, [["t3", "T3 Code"], ["term", "Terminal / MCP agents"]], "sm") + '<div class="d gap">' + (U.agent === "t3" ? "Add this command once as an MCP server in T3 Code. The Private Airlock then masks what your agent reads and sends." : "Run the line for your agent. For OpenCode or Antigravity, add the last one to the MCP settings." + RUN_ON_HOST) + '</div><div class="cmds gap">' + a.cmds.map(cmdBox).join("") + "</div>" +
       '<div class="mini ret-m"><b>Cloud provider privacy</b><span>Once for each AI account.</span>' + retBadge() + retCheck() + "</div>" + retList();
     return step(1, "Smart Name Masking", "", '<div class="mini"><b>Auto-mask names, companies &amp; contacts</b><span>' + (autoMask() ? "On" : "Off") + "</span></div>" + one + '<div class="mini"><b>Personal blocklist</b><span>Optional. Always masked, everywhere.</span></div>' + blocklist("Add a name, client, or codename"),
       "Full-strength AI, without your real details", "Your agent keeps its full strength. Passwords, API keys, IBANs, " + soft + " are blocked or swapped for safe stand-ins before anything leaves " + THIS_MAC + ".",
       finds() ? ["", "Names are found " + ON_HOST + ", also without a label."] : ["ask", autoMask() ? "Auto-mask is on with built-in rules. An extra local detector also catches unlabeled names, companies, and places." : "Auto-mask is off, so only secrets and your blocklist are masked."],
       '<dl class="ex"><dt>You write</dt><dd>' + ex.map(function (p) { return p[0]; }).join("") + "</dd><dt>Cloud AI sees</dt><dd>" + ex.map(function (p) { return p[1]; }).join("") + "</dd></dl>") +
-    step(2, "Folders &amp; Sensitive File Handling", folders.items.length ? badge("main", "Sensitive " + totalPrivate().toLocaleString("en-US")) : "", two,
+    step(2, "Folders &amp; Sensitive File Handling", folders.items.length ? "Sensitive " + totalPrivate().toLocaleString("en-US") : "", two,
       "Sensitive files never reach regular cloud AI", "Health, tax, banking, and legal files never go to regular cloud AI\u2014not even masked. " + (tee && ok ? "**" + (REMOTE ? "The host Mac" : "This Mac") + " encrypts them first, and only " + TEES[teeId()].box + " can read them.**" : ok ? "**Local AI reads them " + ON_HOST + ".**" : "Use Private Cloud AI for full-quality answers from a verified enclave, or keep them " + ON_HOST + " with Local AI."),
       ok ? null : ["ask", legacyTee() && tee ? "OpenRouter is not verified by " + THIS_MAC + ". Pick Tinfoil or Maple." : PRIV_BLOCKED],
       '<div class="hop">' + hop("note", "tax.md") + arrow + (!ok ? hop("lock", "Waits " + ON_HOST) : tee ? hop("lock", "Encrypted") + arrow + hop("tee", TEES[teeId()].box.replace(/^an? /, "")) : hop("chip", "Local AI " + ON_HOST)) + hop("close", "Never regular cloud AI", "no") + "</div>") +
-    step(3, "Safe Tools", U.skip && !recommended() ? badge("off", "Skipped") : "", three,
+    step(3, "Safe Tools", "", three,
       "Useful tools, no way into your files", keeps.length ? "Your AI keeps " + listing(keeps) + ". No website, cookie, or third-party MCP gets access to your real folders." : "All Safe Tools are off. Your AI works only with your prompts and the masked copy of your folders.",
       hands && gaps.length ? ["ask", "Browser and desktop viewing start after the local setup."] : null,
       '<div class="hop">' + (hands ? hop("web", "Browser or desktop in use") + arrow + hop("lock", "Folders disconnect") : hop("find", "Public pages only") + arrow + hop("lock", "No cookies, no accounts")) + "</div>") +
@@ -2677,7 +2704,7 @@ _DASHBOARD_JS = r"""
       "You approve before real files change", "Your AI edits a safe copy first. " + (scanOn() ? "Before you approve, " + THIS_MAC + " automatically scans for hidden prompt injections\u2014like secret grabs, unexpected uploads, or edits outside your request." : "Instant local risk rules still check each edit before you approve it."),
       scanOn() ? ["", scanModel()] : ["ask", "The model scan is off. Hidden prompt injections are harder to spot."],
       '<div class="hop">' + hop("check", "No secret grabs") + hop("check", "No surprise uploads") + hop("check", "Only what you asked for") + "</div>") +
-    step(5, "Connect your agent", lastSeen() ? badge("good", "Last active " + ago(lastSeen()), "check") : "", five,
+    step(5, "Connect your agent", lastSeen() ? "Last active " + ago(lastSeen()) : "", five,
       "One offline sandbox for every agent", "Your agent works on the masked copy, with no regular internet and no way to your other files. The Final Outbound Guard checks each request one last time. With cloud provider privacy, AI providers also do not train on your chats, and they keep them for less time.", null,
       '<div class="hop">' + hop("term", "Your agent") + arrow + hop("box", "Full Sandbox") + arrow + hop("shield", "Final Outbound Guard") + "</div>");
   }
@@ -2804,6 +2831,15 @@ _DASHBOARD_JS = r"""
       choose("tee_provider", "Private Cloud AI provider", teeId(), [["tinfoil", "Tinfoil"], ["maple", "Maple"], ["custom_tee_proxy", "Custom proxy"], ["openrouter_tee", "OpenRouter :tee (not verified E2EE)"]]) + field("tee_proxy_url", "Private Cloud AI proxy address", cfg("tee_proxy_url")) + field("openweight_zdr_model", "Private Cloud AI model", cfg("openweight_zdr_model")) +
       choose("web_search_backend", "Web search service", cfg("web_search_backend"), [["duckduckgo", "DuckDuckGo"], ["searxng", "SearXNG"], ["brave", "Brave"]]) + field("searxng_url", "SearXNG address", cfg("searxng_url"), "", "wide") + "</div>" + errorOf("endpoints") + '<div class="guide-r gap"><button type="submit" class="btn-primary end">Save endpoints</button></div></form></details>';
   }
+  // Optional account settings for API keys and developer tools. The checklist in stage 4 has only what matters for everyone.
+  function apiCard() {
+    var r = retention(), rows = r.mine.concat(r.others).map(function (p) {
+      var k = lookup(RET, p.id, {}), links = k.todo ? list(p.links).slice(1) : [], notes = k.more || [], out = "";
+      for (var i = 0; i < Math.max(links.length, notes.length); i += 1) out += "<span>" + retStep(notes[i] || "") + " " + webLink(obj(links[i]).url, (obj(links[i]).label || "Open") + "\u00a0\u2197") + "</span>";
+      return out ? "<li><b>" + escHtml(p.name || p.id) + "</b>" + out + "</li>" : "";
+    }).join("");
+    return rows ? '<details class="card more-card" id="adv-api"><summary>' + ic("right", "ch") + 'API &amp; IDE privacy links <span class="d">Optional, for API keys and developer tools</span></summary><ul class="api-l" role="list">' + rows + "</ul></details>" : "";
+  }
   var CHECKS = { pass: ["check", ""], fail: ["close", "bad"], warn: ["warn", "maybe"], info: ["note", "idle"], skipped: ["right", "idle"] };
   function diag(id, ico, title, d, tip) {
     var r = diags[id], busy = U.busy[id], cmd = "privacy-kit " + id, done = U.copied === cmd, fails = r ? num(r.failed) : 0, warns = r ? num(r.warn) : 0;
@@ -2848,7 +2884,7 @@ _DASHBOARD_JS = r"""
       (comms() ? pick({ k: "comms_personal_mode", ico: "chat", t: "Personal Chats", d: lookup({ off: "Your AI cannot search your personal chats.", ask_first: "It asks you before each lookup. Names are masked " + ON_HOST + " first.", on_demand: "It searches when needed. Names are masked " + ON_HOST + " first." }, cfg("comms_personal_mode"), ""), tip: ["Needs a local chat connector " + ON_HOST + ". Your AI gets masked results, not the original messages.", "`Allow` is faster, but masked parts of your chats can reach cloud AI without a question."], opts: [["off", "Off", "off"], ["ask_first", "Ask each time", "ask"], ["on_demand", "Allow (masked)"]] }) : "") +
       flip({ k: "schema_exec_alias_columns", ico: "table", t: "Safe Spreadsheets column aliasing", d: "Cloud AI sees `col_1`, `col_2` instead of your real column names.", tip: ["Hides column names that say too much, such as a diagnosis or a client name.", "Your AI understands the table less well, so an answer can need a second try."] }) +
       encryptRow() + "</div>") +
-      place(3, endpointsCard() + note("", "plug", "Do you want to connect your own script or API?").replace("</span></div>", " " + (REPO ? link(REPO + "/blob/main/docs/custom-tools.md", "Adding your own safe tools \u2197") : rich("See `docs/custom-tools.md` in your `ai-privacy-kit` folder.")) + "</span></div>")) +
+      place(3, endpointsCard() + apiCard() + note("", "plug", "Do you want to connect your own script or API?").replace("</span></div>", " " + (REPO ? link(REPO + "/blob/main/docs/custom-tools.md", "Adding your own safe tools \u2197") : rich("See `docs/custom-tools.md` in your `ai-privacy-kit` folder.")) + "</span></div>")) +
       place(4, '<div class="card">' +
       diag("selftest", "shield", "Self-test", "Does a test secret get out?", ["Sends made-up secrets through the shield and looks for them on the other side (Wall 2).", "It uses only test data. It takes a few seconds."]) +
       diag("doctor", "box", "Doctor", "Can anything break out of the sandbox?", ["Tries to escape from the sandbox in many ways, and checks your setup (Wall 3).", "It starts real sandbox processes, so it can take up to a minute."]) + bugCard() + "</div>");
@@ -2901,6 +2937,7 @@ _DASHBOARD_JS = r"""
     TABS.forEach(function (t) { var on = U.tab === t[0]; byId("view-" + t[0]).hidden = !on; if (on) { draw("rail", t[3]()); draw("view-" + t[0], t[2]()); } });
     if (U.modal) {
       draw("setup-prompt", promptBox());
+      draw("setup-sum", setupSummary());
       draw("setup-rows", setupRows());
       draw("setup-foot", '<button type="button" class="btn"' + act("customize") + '>Full configuration \u2192</button><button type="button" class="btn-primary"' + act("start") + ">Start using Privacy Shield</button>");
     }
@@ -2911,7 +2948,12 @@ _DASHBOARD_JS = r"""
 
   // ---- Small helpers for the page ----
   var toastTimer, copyTimer;
-  function toast(text) { draw("toast", rich(text)); byId("toast").classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(function () { byId("toast").classList.remove("show"); }, 3600); }
+  function toast(text) {
+    var box = byId("toast"); draw("toast", rich(text));
+    // The setup dialog has its buttons at the bottom, so there the message stays above them.
+    box.style.bottom = U.modal ? Math.max(22, Math.round(window.innerHeight - byId("setup-foot").getBoundingClientRect().top) + 12) + "px" : "";
+    box.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(function () { box.classList.remove("show"); }, 3600);
+  }
   function kept(key, value) {
     try { if (value === undefined) return localStorage.getItem("privacy-shield-" + key) || ""; localStorage.setItem("privacy-shield-" + key, value); } catch (e) { /* Private windows can block storage. */ }
     return "";
@@ -3035,8 +3077,13 @@ _DASHBOARD_JS = r"""
   function loadHealth() {
     if (!LIVE) return Promise.resolve();
     U.busy.probe = true; render();
-    return request(BASE + "/models/probe").then(function (r) { C.model_health = r; }, function () { /* The status then stays as it was. */ }).then(function () { delete U.busy.probe; render(); });
+    // The check of the private cloud proxy can come with the state, so a probe without it never removes it.
+    return request(BASE + "/models/probe").then(function (r) {
+      return has(r, "tee") ? r : request(BASE + "/state?slim=1").then(function (s) { return Object.assign({}, obj(s.model_health), r); }, function () { return Object.assign({}, C.model_health, r); });
+    }).then(function (h) { C.model_health = h; }, function () { /* The status then stays as it was. */ }).then(function () { delete U.busy.probe; U.probed = true; render(); });
   }
+  // A new provider or address: the old answer about the proxy says nothing about it.
+  function newModels(ok) { if (!ok || !LIVE) return; delete C.model_health.tee; loadHealth(); }
   function keepRetention(r) { if (list(obj(r).providers).length) C.cloud_retention = r; }
   function loadCaps() { return LIVE ? request(BASE + "/capabilities").then(function (r) { C.capabilities = r; }) : preview()(); }
   function loadFiles(id, show, q) {
@@ -3131,8 +3178,9 @@ _DASHBOARD_JS = r"""
     part.querySelector(".part-t").focus({ preventScroll: true }); part.scrollIntoView({ block: "start", behavior: smooth() });
   }
   function openGuide(key) {
-    set({ guide: U.guide === key ? "" : key });
-    var g = U.guide && all((U.modal ? "#setup" : "#app") + " .guide").filter(function (x) { return x.offsetParent; })[0]; if (!g) return;
+    var open = !shown(key); if (/^tee\|/.test(key)) U.teeShut = !open && !ready("tee");
+    set({ guide: open ? key : U.guide === key ? "" : U.guide });
+    var g = open && all((U.modal ? "#setup" : "#app") + " .guide").filter(function (x) { return x.offsetParent && x.getAttribute("data-guide") === key; })[0]; if (!g) return;
     var first = g.querySelector(".guide-r button, .guide-r input"); if (first) first.focus({ preventScroll: true });
     g.scrollIntoView({ block: "nearest", behavior: smooth() });
   }
@@ -3177,20 +3225,23 @@ _DASHBOARD_JS = r"""
     gliner: function () { run("gliner", "gliner", LIVE ? function () { return request(BASE + "/gliner/run", {}); } : preview({ new_names_added: 3 }), function (r) { toast(plural(num(r.new_names_added), "new name", "new names") + " learned"); loadCaps().then(render, render); }); },
     scan: function (v) { save({ reconciler_review_mode: v === "on" ? "auto" : "off" }); },
     priv: function (v, where) {
-      save({ private_files_mode: v === "tee" ? "tee_or_zdr" : "local_only" }).then(function (ok) { var key = (v === "tee" ? "tee|" : "chat|") + where; if (ok && !privReady() && U.guide !== key) openGuide(key); });
+      save({ private_files_mode: v === "tee" ? "tee_or_zdr" : "local_only" }).then(function (ok) { var key = (v === "tee" ? "tee|" : "chat|") + where; if (ok && !privReady() && !shown(key)) openGuide(key); });
     },
     provider: function (v) {
       var patch = { tee_provider: v }; if (v === "custom_tee_proxy") patch.tee_proxy_url = cfg("tee_proxy_url") || "http://127.0.0.1:3301/v1";
-      save(patch, "", "tee");
+      save(patch, "", "tee").then(newModels);
     },
     teecheck: function () {
       delete U.errors.tee;
-      diagnose("doctor").then(function (r) {
+      loadHealth().then(function () { return teeHealth() ? true : diagnose("doctor"); }).then(function (r) {
         if (!r) U.errors.tee = U.errors.doctor;
         // Doctor looks at the proxy only when a setting uses it.
-        else if (LIVE && !teeCheck(r)) U.errors.tee = privMode() === "tee" ? "Doctor did not check the proxy. Check again, or run Doctor in Advanced to see why." : "Switch Sensitive file handling to Private Cloud AI (TEE) first, then click Check connection.";
+        else if (LIVE && !teeHealth() && !teeCheck(r)) U.errors.tee = privMode() === "tee" ? "Doctor did not check the proxy. Check again, or run Doctor in Advanced to see why." : "Switch Sensitive file handling to Private Cloud AI (TEE) first, then select Check again.";
+        else if (teeNoKey()) U.errors.tee = "The proxy runs, but it has no API key yet. Save your key in `" + TEES[teeId()].key + "`, then check again.";
         else if (teeState()[0]) U.errors.tee = "The proxy does not answer yet. Start it, then check again.";
+        else { U.teeShut = false; if (/^tee\|/.test(U.guide)) U.guide = ""; toast(TEES[teeId()].name + " is connected"); }
         render();
+        if (!U.errors.tee) focusOn((U.modal ? "#setup" : "#app") + " .tee-on button");
       });
     },
     recheck: function (id) { run("caps", "caps", loadCaps, function () { toast(ready(id) ? "Ready" : LIVE ? "Not found yet. Finish the step, then check again." : "A preview cannot check your Mac."); if (ready(id)) U.guide = ""; }).then(function () { if (U.errors.caps) { toast(U.errors.caps); delete U.errors.caps; } }); },
@@ -3271,11 +3322,11 @@ _DASHBOARD_JS = r"""
         loadHealth().then(function () { var h = health(kind); toast(h[0] ? "Saved. Status: " + h[1].toLowerCase() + "." : "Saved. The model is ready."); });
       });
     },
-    teeurl: function (f) { save({ tee_provider: "custom_tee_proxy", tee_proxy_url: f.elements.q.value.trim() }, "Proxy address saved", "tee"); },
+    teeurl: function (f) { save({ tee_provider: "custom_tee_proxy", tee_proxy_url: f.elements.q.value.trim() }, "Proxy address saved", "tee").then(newModels); },
     endpoints: function (f) {
       var patch = {}; all("[name]", f).forEach(function (n) { var v = n.value.trim(); if (v !== String(cfg(n.name) || "")) patch[n.name] = v; });
       if (!Object.keys(patch).length) { toast("Nothing changed"); return; }
-      save(patch, "Endpoints saved", "endpoints").then(function (ok) { if (ok) loadHealth(); });
+      save(patch, "Endpoints saved", "endpoints").then(newModels);
     }
   };
 
@@ -3662,7 +3713,7 @@ def render_dashboard_html(
 </div>
 <div class="veil" id="veil">
   <div class="setup" id="setup" role="dialog" aria-modal="true" aria-labelledby="setup-title">
-    <div class="setup-h">{_SHIELD_ICON}<h2 id="setup-title" tabindex="-1">Set up Privacy Shield</h2><button type="button" class="btn-agent" data-act="agentprompt"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 3.5l1.9 5.6 5.6 1.9-5.6 1.9L11 18.5l-1.9-5.6L3.5 11l5.6-1.9zM18.5 15.5v5M16 18h5"></path></svg>Set up with my AI agent</button><button type="button" class="icon-btn" data-act="close" aria-label="Close setup"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button></div>
+    <div class="setup-h">{_SHIELD_ICON}<h2 id="setup-title" tabindex="-1">Set up Privacy Shield</h2><span id="setup-sum"></span><button type="button" class="btn-agent" data-act="agentprompt"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 3.5l1.9 5.6 5.6 1.9-5.6 1.9L11 18.5l-1.9-5.6L3.5 11l5.6-1.9zM18.5 15.5v5M16 18h5"></path></svg>Set up with my AI agent</button><button type="button" class="icon-btn" data-act="close" aria-label="Close setup"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button></div>
     <div class="setup-b" id="setup-scroll" tabindex="-1">
       <div id="setup-prompt"></div>
       <div class="heads" aria-hidden="true"><span>What you do</span><span>What this protects</span></div>

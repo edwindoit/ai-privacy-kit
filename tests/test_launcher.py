@@ -1117,7 +1117,12 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             "uv tool install",
             "pipx",
             "If You Are Running Inside T3 Code",
-            "http://127.0.0.1:8787/#setup",
+            "http://127.0.0.1:8787/#retention",
+            "request_secret",
+            "claude mcp add",
+            "codex mcp add",
+            "gemma4-31b",
+            "View \u2192 Use Custom Frontend",
         ):
             self.assertIn(required, llms_install, f"llms-install.md missing required section/term: {required!r}")
         # The rules come before the first step.
@@ -1158,13 +1163,17 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
         for rule in (
             "before you download a model or a program, protect a folder, connect an AI app",
             '"go" approves only what your checklist marks (Recommended), and nothing else.',
-            "hand-edit agent dotfiles", "read, print, log, or copy credentials", "pseudonym_map.enc", "Stop on any error",
+            "NEVER change an AI app without approval", "hand-edit agent dotfiles", "read, print, log, or copy credentials",
+            # After the "go", the agent connects the apps itself. It does not refuse, and it gives no homework.
+            "AFTER the user's explicit approval, you are allowed and expected to connect each approved AI app yourself", "`t3_mcp_server_update`, `claude mcp add`, `codex mcp add`, or the safe OpenCode update", "Do not refuse this", "pseudonym_map.enc", "Stop on any error",
         ):
             self.assertIn(rule, rules)
         install = steps[steps.index("### Step 1 "):steps.index("### Step 2 ")]
-        for command in ("bash scripts/install.sh --non-interactive", "privacy-kit setup --yes --no-open --no-service", "privacy-kit service install\n", "tinfoil-proxy ollama tesseract playwright"):
+        for command in ("bash scripts/install.sh --non-interactive", "privacy-kit setup --yes --no-open --no-service", "privacy-kit service install\n", "tinfoil-proxy ollama tesseract browse playwright"):
             self.assertIn(command, install)
         self.assertNotRegex(install, r"(?m)^>")  # Step 1 says nothing to the user.
+        self.assertIn("If `browse` is ready, never mention Playwright.", install)
+        self.assertLess(guide.index("OpenCode Browse"), guide.index("Playwright"))
 
         # What the agent says: one setup message and one finish message, in plain words.
         turns = [re.sub(r"^> ?", "", b, flags=re.M) for b in re.findall(r"(?:^>.*\n?)+", steps, re.M)]
@@ -1176,33 +1185,105 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             self.assertNotIn("?", spoken)  # A checklist to answer, not a list of questions.
         setup, finish = turns
         self.assertTrue(setup.startswith("**1. Installed & running \u2713  \u2192  2. Pick what to download & wire  \u2192  3. Fine-tune in Dashboard**"))
-        parts = [setup.index(p) for p in ("**How it works**", "This setup chat is a normal chat", 'reply "go"', "**A. Folders to protect**", "**B. Sensitive files (health, tax, banking)**", "**C. Safe Tools & local helpers**", "**D. Your AI apps**")]
+        parts = [setup.index(p) for p in ("**How it works**", "This setup chat is a normal chat", 'reply "go"', "**A. Folders to protect**", "**B. Sensitive files & Image Reader**", "**C. Local AI for safety scans**", "**D. Safe Tools**", "**E. Your AI apps**")]
         self.assertEqual(parts, sorted(parts))
         how = setup[parts[0]:parts[1]]
         self.assertEqual(how.count("\n- "), 3)
         for fact in ("offline sandbox", "no internet, screen, or raw files", "masked first", "wait for your approval"):
             self.assertIn(fact, how)
-        for choice in ("in the background with a live progress bar", "**(Recommended) Private Cloud AI via Tinfoil:** encrypted on your Mac", "$0/mo", "**Local AI only:** everything stays strictly on this Mac", "Ready:", "Missing:", "like mail or chats"):
+        for choice in (
+            "in the background with a live progress bar", "**(Recommended) Private Cloud AI via Tinfoil:** one strong model, `gemma4-31b`", "both your Sensitive files (health, tax, banking) and your images", "$0/mo",
+            "**Local AI only:** everything stays strictly on this Mac", "**(Recommended) Ollama with `gemma4:12b`**", "strictly on your Mac, never in the cloud",
+            "Web Search, Image Reader, Safe Spreadsheets, and Document Reader", "**Browser Control** with OpenCode Browse", "**Desktop Control**, view only", "Screen Recording and Accessibility", "T3 Code, Claude Code, Codex, and OpenCode **(Recommended)**", "like mail or chats",
+        ):
             self.assertIn(choice, setup)
+        self.assertNotIn("Playwright", setup)
         self.assertGreaterEqual(setup.count("(Recommended"), 5)
         # No pointless question, no odd single setting, no awkward words.
         for never in (r"background service", r"usage data|telemetry", r"may (AI )?read", r"private files"):
             self.assertNotRegex(setup, re.compile(never, re.IGNORECASE))
 
-        # The finish message hands over to the Dashboard and is honest about what is protected.
-        for fact in ("(http://127.0.0.1:8787/#setup)", "[Cloud provider privacy](http://127.0.0.1:8787/#retention)", "**How to start a protected chat**", "syncs in the background", "it is not a full sandbox", "fully sandboxed T3 Code thread"):
+        # The Dashboard has nothing to do before the big setup is done, so its link comes only in the finish message.
+        self.assertIn("**Hold the Dashboard link until the finish message.**", steps)
+        self.assertNotIn("8787", setup)
+        self.assertNotIn("8787", steps[:steps.index(finish.splitlines()[0])].replace("listens only on this computer", ""))
+        # The finish message hands over to the Dashboard, with exactly two things to do there, and is honest about what is protected.
+        left = finish[finish.index("**What's left in the [Dashboard](http://127.0.0.1:8787/) (~1 min)**"):finish.index("**How to start a protected chat**")]
+        self.assertEqual(re.findall(r"^(\d)\. \*\*(.+?)\*\*", left, re.M), [("1", "Check your Sensitive files list"), ("2", "Tick off [Cloud provider privacy](http://127.0.0.1:8787/#retention)")])
+        for fact in ("(stage 2)", "(stage 4)", "turn on **Python** under Screen Recording and Accessibility"):
+            self.assertIn(fact, left)
+        for fact in ("syncs in the background", "it is not a full sandbox", "Privacy Shield Custom Frontend", "the whole AI agent runs inside the sandbox"):
             self.assertIn(fact, finish)
+        self.assertNotRegex(finish, r"(claude|codex|opencode) mcp add|pbpaste")  # The agent did this itself.
         self.assertIn('privacy-kit mirror onboard "/path/to/folder" --background', steps)
         self.assertIn("What `privacy-kit mcp --allow-edits` does:", steps)
 
         # Real names never go into the chat, and the safe copy is usable after connecting.
         self.assertIn("Never run `privacy-kit mirror diff`, `privacy-kit mirror apply`, `privacy-kit proposals show`, or `privacy-kit proposals apply` yourself.", steps)
-        self.assertEqual(reference.count("privacy-kit mcp --allow-edits\n"), 2)
+        self.assertEqual(reference.count("privacy-kit mcp --allow-edits\n"), 3)
+        key = reference[reference.index("### The Tinfoil key"):reference.index("## Cloud provider privacy")]
+        self.assertLess(key.index("**`request_secret`**"), key.index("pbpaste"))
+        self.assertIn("never ask for the key in the chat", key)
+        # The local model for safety scans never moves the Sensitive files.
+        settings = dict(re.findall(r"^\| ([BCD]\. [^|]+) \| `([^`]+)` \|$", reference, re.M))
+        self.assertEqual(settings["B. Private Cloud AI via Tinfoil"], "private_files_mode=tee_or_zdr tee_provider=tinfoil openweight_zdr_model=gemma4-31b")
+        self.assertNotIn("private_files_mode", settings["C. Ollama with `gemma4:12b`"])
         for note in ("Skip reload if the background service is not installed yet.", "the offline sandbox works only on a Mac today", "privacy-kit retention --apply-cli"):
             self.assertIn(note, reference)
         # Each link to a part of this page goes to a real heading.
         anchors = {re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in re.findall(r"^#+ (.+)$", guide, re.M)}
         self.assertLessEqual(set(re.findall(r"\]\(#([^)]+)\)", guide)), anchors)
+
+    def test_llms_install_settings_are_accepted_by_the_gateway(self) -> None:
+        guide = (REPO_ROOT / "llms-install.md").read_text(encoding="utf-8")
+        choices = re.findall(r"^\| [BCD]\. .+ \| `([^`]+)` \|$", guide, re.M)
+        self.assertEqual(len(choices), 5)
+        with tempfile.TemporaryDirectory() as td:
+            for n, choice in enumerate(choices):
+                path = Path(td).resolve() / str(n) / "settings.json"
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(v2_cli.main(["config", "set", "--settings-path", str(path), *choice.split()]), 0, choice)
+
+    def test_opencode_update_adds_one_entry_and_keeps_the_rest(self) -> None:
+        guide = (REPO_ROOT / "llms-install.md").read_text(encoding="utf-8")
+        (code,) = re.findall(r"```python\n(.*?)```", guide, re.S)
+        entry = {"type": "local", "command": ["privacy-kit", "mcp", "--allow-edits"], "enabled": True}
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td).resolve() / "opencode"
+            path = folder / "opencode.json"
+
+            def update() -> subprocess.CompletedProcess[str]:
+                env = {**os.environ, "XDG_CONFIG_HOME": td, "HOME": td}
+                proc = subprocess.run([sys.executable, "-I", "-c", code], env=env, capture_output=True, text=True, check=False)
+                self.assertNotIn("sk-synthetic", proc.stdout + proc.stderr)
+                return proc
+
+            # A new file, then a file with other settings and a key. A second run changes nothing.
+            self.assertEqual(update().returncode, 0)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"mcp": {"ai-privacy-kit": entry}})
+            mine = {"theme": "caf\u00e9", "provider": {"x": {"options": {"apiKey": "sk-synthetic"}}}, "mcp": {"other": {"type": "remote", "url": "https://example.com"}}}
+            path.write_text(json.dumps(mine), encoding="utf-8")
+            for _ in range(2):
+                self.assertEqual(update().returncode, 0)
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {**mine, "mcp": {**mine["mcp"], "ai-privacy-kit": entry}})
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual([p.name for p in folder.iterdir()], ["opencode.json"])
+
+            # Comments, an unknown shape, a link, or a second file: it stops and changes nothing.
+            for text in ('{ // sk-synthetic\n "mcp": {} }', '["sk-synthetic"]', '{"mcp": ["sk-synthetic"]}'):
+                path.write_text(text, encoding="utf-8")
+                proc = update()
+                self.assertEqual((proc.returncode, path.read_text(encoding="utf-8")), (1, text))
+                self.assertTrue(proc.stderr.startswith("STOP: nothing changed."), proc.stderr)
+            real = folder / "real.json"
+            path.rename(real)
+            path.symlink_to(real)
+            self.assertEqual(update().returncode, 1)
+            self.assertTrue(path.is_symlink())
+            path.unlink()
+            (folder / "opencode.jsonc").write_text("{}", encoding="utf-8")
+            self.assertEqual(update().returncode, 1)
+            self.assertFalse(path.exists())
 
     def test_llms_install_commands_and_provider_links_exist(self) -> None:
         guide = (REPO_ROOT / "llms-install.md").read_text(encoding="utf-8")

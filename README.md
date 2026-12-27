@@ -14,11 +14,11 @@ Privacy Shield runs on your own device. It gives the agent a masked copy of your
 
 Paste this prompt into **T3 Code**, **Claude Code**, **Codex**, or **OpenCode**:
 
-> Install and start Privacy Shield using `https://github.com/edwindoit/ai-privacy-kit/blob/main/llms-install.md`. Explain how it works in plain English, show me one quick checklist of the folders, models, and AI apps you can set up for me, and wait for my choices before downloading anything or changing my setup.
+> Install and start Privacy Shield using `https://github.com/edwindoit/ai-privacy-kit/blob/main/llms-install.md`. Explain how it works in plain English, show me one quick checklist of the folders, models, safe tools, and AI apps you can set up for me, and wait for my choices before downloading anything or changing my setup. Then set up everything I approve, and give me the Dashboard link when it is ready.
 
 1. **Installed & running:** your agent installs Privacy Shield, runs the safety checks, and starts it on your own computer.
-2. **Pick what to download & wire:** you get one checklist with folders, Sensitive files, local helpers, and AI apps. Reply "go" for the recommended choices, or change any line.
-3. **Fine-tune in the Dashboard:** large folders sync in the background with a live progress bar, so you can start right away.
+2. **Pick what to download & wire:** you get one checklist: folders, Private Cloud AI for Sensitive files and images (`gemma4-31b` via Tinfoil), a local model for safety scans, Safe Tools, and all your AI apps. Reply "go", and your agent sets up everything that is marked (Recommended) and connects your apps.
+3. **Fine-tune in the Dashboard (~1 min):** you get the link at the end, with two things left: check your Sensitive files list, and tick off **Cloud provider privacy**. Large folders sync in the background with a live progress bar.
 
 ### Path 2 — Run 1 Command in Terminal (Interactive Wizard → Browser Handoff)
 
@@ -134,15 +134,15 @@ privacy-kit proposals show <proposal_id>
 privacy-kit proposals apply <proposal_id>
 ```
 
-- **T3 Code setup:** Run `privacy-kit init --yes` to print the `privacy-kit mcp` snippet, then register it via `t3_mcp_server_update` (never hand-edit T3's `settings.json`). See **[llms-install.md](llms-install.md)** for full rules.
-- **Optional — T3 Code Custom Frontend:** Once you build a custom Privacy Shield frontend bundle for T3 Code, point T3 Code at it via **View → Use Custom Frontend…** to surface Privacy Shield status right alongside your threads.
+- **Connect your AI apps:** your setup agent does this after your "go", with the official way of each app: `t3_mcp_server_update` (T3 Code), `claude mcp add`, `codex mcp add`, and a safe update that adds one entry for OpenCode. It never hand-edits T3's `settings.json` or other agent dotfiles. See **[llms-install.md](llms-install.md)** for full rules.
+- **Optional — T3 Code Custom Frontend:** If you have a Privacy Shield frontend bundle for T3 Code, load it via **View → Use Custom Frontend…** to get the Privacy Shield toggle in the permissions menu at the bottom right.
 - **Optional macOS host egress firewall:** For extra defense-in-depth alongside Masked Mirror + Sandbox, install **[LuLu](https://objective-see.org/products/lulu.html)** (free, open-source) or **Little Snitch**.
 
 ---
 
 ## Private Cloud AI (TEE)
 
-**Private Cloud AI (TEE)** is the recommended choice for **Sensitive files** such as health, tax, and banking: strong enough to keep full quality, encrypted on your Mac first, and `$0/mo` pay-as-you-go through Tinfoil's verified E2EE enclave. Turn it on with `private_files_mode=tee_or_zdr` (or `default_engine=tee_or_zdr` for all work). Choose **Local AI only** (`local_only`, the default until you choose) to keep Sensitive files strictly on your Mac.
+**Private Cloud AI (TEE)** is the recommended choice for **Sensitive files** such as health, tax, and banking: strong enough to keep full quality, encrypted on your Mac first, and `$0/mo` pay-as-you-go through Tinfoil's verified E2EE enclave. The default model, `gemma4-31b`, handles both text and images. The edit safety scan of Review & Apply always stays on your Mac with a local model. Turn it on with `private_files_mode=tee_or_zdr` (or `default_engine=tee_or_zdr` for all work). Choose **Local AI only** (`local_only`, the default until you choose) to keep Sensitive files strictly on your Mac.
 
 Privacy Shield distinguishes verified local E2EE proxies from provider-declared TEE:
 

@@ -264,8 +264,8 @@ class PrivacyDashboardAnalyticsTests(unittest.TestCase):
 # The one prompt that the README and the dashboard share, word for word.
 AGENT_PROMPT = (
     f"Install and start Privacy Shield using `{PROJECT_URL}/blob/main/llms-install.md`. Explain how it works in plain English, "
-    "show me one quick checklist of the folders, models, and AI apps you can set up for me, and wait for my choices before "
-    "downloading anything or changing my setup."
+    "show me one quick checklist of the folders, models, safe tools, and AI apps you can set up for me, and wait for my choices before "
+    "downloading anything or changing my setup. Then set up everything I approve, and give me the Dashboard link when it is ready."
 )
 
 
@@ -417,7 +417,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_setup_dialog_has_five_steps_in_two_columns(self) -> None:
         self.assertIn('id="setup" role="dialog" aria-modal="true" aria-labelledby="setup-title"', self.demo)
-        self.assertIn('<h2 id="setup-title" tabindex="-1">Set up Privacy Shield</h2><button type="button" class="btn-agent" data-act="agentprompt">', self.demo)
+        self.assertIn('<h2 id="setup-title" tabindex="-1">Set up Privacy Shield</h2><span id="setup-sum"></span><button type="button" class="btn-agent" data-act="agentprompt">', self.demo)
         self._views(
             self.demo,
             "const html = clean('setup', setupRows());",
@@ -924,13 +924,114 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "const check = async (...checks) => { answer = () => ({ body: { ok: true, passed: 1, failed: 0, checks } }); ACTS.teecheck(); await settled(); return U.errors.tee; };",
             # Doctor skips the proxy while private files stay on this Mac. That says nothing about the proxy.
             "assert.strictEqual(cfg('private_files_mode'), 'local_only');",
-            "assert.strictEqual(await check(other, null), 'Switch Sensitive file handling to Private Cloud AI (TEE) first, then click Check connection.');",
-            "assert.ok(!U.tee && !ready('tee')); assert.strictEqual(sent[0].path, '/v1/diagnostics/doctor');",
+            "assert.strictEqual(await check(other, null), 'Switch Sensitive file handling to Private Cloud AI (TEE) first, then select Check again.');",
+            # A quick look first. This gateway has no answer about the proxy there, so Doctor checks it.
+            "assert.ok(!U.tee && !ready('tee')); assert.deepStrictEqual(sent.map(s => s.path), ['/v1/control/models/probe', '/v1/control/state?slim=1', '/v1/diagnostics/doctor']);",
             "truth.private_files_mode = 'tee_or_zdr'; settle();",
             "assert.ok(/^Doctor did not check the proxy/.test(await check(other)));",
             "assert.ok(/does not answer yet/.test(await check(other, tee('warn'))) && !ready('tee'));",
             "assert.strictEqual(await check(other, tee('pass')), undefined); assert.ok(ready('tee'));",
         )
+
+    def _tee_page(self, **tee: object) -> str:
+        health = {"tee": {"provider": "tinfoil", "url": "http://127.0.0.1:3301/v1", "model": "gemma4-31b", "status": "online", "key_configured": True, "verified": True, "detail": "", **tee}}
+        settings = control_center.ControlCenterSettings.from_dict({"private_files_mode": "tee_or_zdr", "tee_provider": "tinfoil"}).to_dict()
+        return render_dashboard_html([], **self.LIVE, control_state={"settings": settings, "model_health": health})
+
+    def test_a_connected_private_cloud_is_one_green_line(self) -> None:
+        self._views(
+            self._tee_page(),
+            "U.probed = true; const install = /curl -fsSL|chmod 600|data-act=\"provider\"/;",
+            "for (const where of ['s2', 'setup']) {",
+            " const html = () => privList(where), toggle = () => new RegExp('data-act=\"guide\" data-v=\"tee\\\\|' + where + '\" aria-expanded=\"(\\\\w+)\">Setup &amp; switch provider').exec(html())[1];",
+            " assert.ok(/<span class=\"badge b-good\"><svg.*?<\\/svg>Tinfoil connected \u00b7 gemma4-31b<\\/span>/.test(html()), html());",
+            " assert.ok(!install.test(html()) && !html().includes('data-guide')); assert.strictEqual(toggle(), 'false');",
+            # The commands are one click away, with a check in the same place.
+            " U.guide = 'tee|' + where; assert.ok(install.test(html()) && html().includes('data-act=\"teecheck\">Check again<')); assert.strictEqual(toggle(), 'true'); U.guide = ''; }",
+            "assert.ok(ready('tee') && !every().includes('Sensitive files stay blocked') && setupRows().includes('only a Tinfoil enclave can read them'));",
+            # The name of the model is only text, and it comes from the settings when the check has none.
+            "C.model_health.tee.model = '<img src=x>'; assert.ok(!privList('s2').includes('<img') && privList('s2').includes('connected \u00b7 &#60;img'));",
+            "C.model_health.tee.model = ''; C.settings.openweight_zdr_model = 'my-model'; assert.ok(privList('s2').includes('Tinfoil connected \u00b7 my-model'));",
+            "C.settings.openweight_zdr_model = ''; C.curated_tee_providers = { tinfoil: { default_model: 'gemma4-31b' } }; assert.ok(privList('s2').includes('Tinfoil connected \u00b7 gemma4-31b'));",
+            # An answer about another provider, or about OpenRouter, never counts as connected.
+            "C.settings.tee_provider = 'maple'; assert.ok(!ready('tee') && !privList('s2').includes(' connected'));",
+            "C.settings.tee_provider = 'openrouter_tee'; C.model_health.tee.provider = 'openrouter_tee'; assert.ok(!ready('tee') && !privList('s2').includes(' connected') && !shown('tee|s2'));",
+        )
+        # A preview has no check of its own, so the example check is enough.
+        self._views(self.demo, "assert.ok(!privList('s2').includes(' connected')); U.tee = 'ok|' + teeKey(); assert.ok(privList('s2').includes('Tinfoil connected \u00b7 gemma4-31b') && !privList('s2').includes('curl'));")
+
+    def test_private_cloud_setup_opens_by_itself_only_when_a_part_is_missing(self) -> None:
+        cases = (
+            ({"status": "offline"}, "Not running"),
+            ({"status": "unconfigured", "key_configured": False}, "Not set up yet"),
+            ({"key_configured": False}, "API key missing"),
+        )
+        for tee, words in cases:
+            with self.subTest(status=words):
+                self._views(
+                    self._tee_page(**tee),
+                    # The page can come with an old answer, so it waits for the first look.
+                    "assert.ok(!shown('tee|s2')); U.probed = true;",
+                    f"for (const where of ['s2', 'setup']) {{ const html = privList(where); assert.ok(html.includes('curl -fsSL') && html.includes('>Check again<') && html.includes({json.dumps(words)}) && !html.includes(' connected'), html); }}",
+                    # It stays open during a check, and closed after you close it. With Local AI it never opens by itself.
+                    "U.busy.probe = true; assert.ok(shown('tee|s2') && privList('s2').includes('Checking')); delete U.busy.probe;",
+                    "U.teeShut = true; assert.ok(!privList('s2').includes('curl')); U.teeShut = false; C.settings.private_files_mode = 'local_only'; assert.ok(!privList('s2').includes('curl'));",
+                )
+        # The toggle closes a setup that opened by itself. Closing it while the proxy works does not hide a later problem.
+        self._views(
+            self._tee_page(),
+            _js_block("  function openGuide(key) {", "  function setTheme("),
+            "function set(patch) { Object.assign(U, patch); } function all() { return []; } U.probed = true; const tee = C.model_health.tee, key = 'tee|s2';",
+            "openGuide(key); assert.ok(shown(key)); openGuide(key); assert.ok(!shown(key)); tee.status = 'offline'; assert.ok(shown(key));",
+            "openGuide(key); assert.ok(!shown(key)); openGuide(key); assert.ok(shown(key)); U.guide = 'vision|s3-image'; assert.ok(shown(key) && shown(U.guide));",
+        )
+        self._views(self._tee_page(provider="custom_tee_proxy", key_configured=False), "C.settings.tee_provider = 'custom_tee_proxy'; assert.ok(ready('tee') && privList('s2').includes('Custom proxy connected'));")
+
+    def test_check_again_connects_and_folds_the_private_cloud_setup(self) -> None:
+        self._actions(
+            self._tee_page(status="offline", key_configured=False),
+            "let tee = Object.assign({}, C.model_health.tee); const chat = { status: 'online' };",
+            # The probe has no answer about the proxy here, and it never removes the one from the state.
+            "answer = path => ({ body: /probe/.test(path) ? { local_chat: chat } : { model_health: { tee, local_chat: {} } } });",
+            "const check = async () => { ACTS.teecheck(); await settled(); return U.errors.tee; };",
+            "assert.ok(/does not answer yet/.test(await check())); assert.deepStrictEqual(C.model_health, { tee, local_chat: chat }); assert.ok(U.probed && shown('tee|s2'));",
+            "tee = Object.assign({}, tee, { status: 'online' }); assert.strictEqual(await check(), 'The proxy runs, but it has no API key yet. Save your key in `~/.config/tinfoil/api-key`, then check again.');",
+            "assert.ok(shown('tee|s2') && !ready('tee')); U.guide = 'tee|s2';",
+            "tee = Object.assign({}, tee, { key_configured: true }); assert.strictEqual(await check(), undefined);",
+            "assert.ok(ready('tee') && !shown('tee|s2') && U.guide === ''); assert.strictEqual(said.pop(), 'Tinfoil is connected'); assert.ok(!sent.some(s => /doctor/.test(s.path)));",
+            # A gateway that puts the answer in the probe needs no second request.
+            "sent.length = 0; answer = () => ({ body: { tee, local_chat: chat } }); await check(); assert.deepStrictEqual(sent.map(s => s.path), ['/v1/control/models/probe']);",
+            # A new address: the old answer does not count for it.
+            "answer = path => /settings/.test(path) ? {} : { refuse: 'busy' }; FORMS.teeurl({ elements: { q: { value: 'http://127.0.0.1:4000/v1' } } }); await settled(); assert.ok(!teeHealth() && !ready('tee'));",
+        )
+
+    def test_desktop_permission_from_another_computer_has_steps_and_no_dead_button(self) -> None:
+        page = render_dashboard_html([], **self.LIVE, control_state={"settings": control_center.ControlCenterSettings().to_dict(), "capabilities": {"desktop_driver": {"available": False, "screen_recording_granted": True, "accessibility_granted": False, "grant_target_name": "Python", "can_request_permission": True}}})
+        steps = "Open System Settings on the host Mac (for example via Screen Sharing) \u2192 Privacy &#38; Security \u2192 turn on <b>Python</b> under Screen Recording and Accessibility, then select <b>Check again</b>."
+        for host, remote in (("127.0.0.1", False), ("host.tailnet.example", True)):
+            with self.subTest(host=host):
+                self._node(
+                    f"const location = {{ hostname: {json.dumps(host)} }}, PAYLOAD = {json.dumps(json.dumps(_page_payload(page)))};",
+                    "const document = { getElementById: () => ({ textContent: PAYLOAD }), querySelector: () => null };",
+                    _js_block("var ICONS = {", "  // ---- Drawing."),
+                    f"const html = guideBox('perm'), remote = {json.dumps(remote)}; assert.strictEqual(REMOTE, remote);",
+                    f"assert.strictEqual(html.includes({json.dumps(steps)}), remote, html);",
+                    "assert.strictEqual(html.split('data-act=\"permit\"').length - 1, remote ? 0 : 1); assert.strictEqual(html.includes('Allow in macOS'), !remote); assert.ok(!/ disabled/.test(html));",
+                    # Both show which permission is still missing, and both can check again.
+                    "assert.ok(html.includes('data-act=\"recheck\" data-v=\"perm\"') && /Screen Recording<\\/span><span class=\"badge b-good\"/.test(html)); assert.strictEqual(html.includes('Needed'), remote);",
+                )
+
+    def test_a_message_stays_above_the_buttons_of_the_setup_dialog(self) -> None:
+        self._node(
+            "const box = { style: {}, classList: { add() {}, remove() {} } }, window = { innerHeight: 900 }; let top = 820;",
+            "const byId = id => id === 'toast' ? box : { getBoundingClientRect: () => ({ top }) }, U = { modal: true }; let toastTimer; function draw() {} function rich(t) { return t; }",
+            _js_block("  function toast(text) {", "  function kept("),
+            # `bottom` counts from the lower edge of the window: 80 px of footer, and 12 px of space.
+            "toast('x'); assert.strictEqual(box.style.bottom, '92px'); top = 640; toast('x'); assert.strictEqual(box.style.bottom, '272px');",
+            "U.modal = false; toast('x'); assert.strictEqual(box.style.bottom, ''); clearTimeout(toastTimer);",
+        )
+        self.assertIn('<div class="setup-f" id="setup-foot"></div>', self.demo)
+        self.assertRegex(self.demo, r"\.toast \{ position: fixed; [^}]*pointer-events: none")
 
     def test_odd_names_and_empty_items_never_break_a_view(self) -> None:
         self._views(
@@ -1109,6 +1210,25 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         "const rows = id => [...of(id).split('</ul>')[0].matchAll(/<li>(.*?)<\\/li>/g)].map(m => [/aria-label=\"Checked\"|aria-checked=\"true\"/.test(m[1]), words(m[1])]);",
     )
 
+    def test_quick_start_shows_what_is_set_up_and_what_is_left(self) -> None:
+        self._views(
+            self.demo,
+            "{ const plain = h => h.replace(/<svg.*?<\\/svg>/g, '\u2713 ').replace(/<[^>]*>/g, ''), top = () => plain(setupSummary());",
+            "const heads = () => [...setupRows().matchAll(/<div class=\"sr-h\">.*?<\\/h3>(.*?)<\\/div>/g)].map(m => m[1]), pills = () => heads().map(h => plain(h.split('<span class=\"d\">')[0]));",
+            "let state = [false, false, false, false, false]; stepsDone = () => state;",
+            "assert.strictEqual(top(), '5 quick steps'); assert.deepStrictEqual(pills(), ['Do this next', 'Left to do', 'Left to do', 'Left to do', 'Left to do']);",
+            "state = [true, false, true, true, false]; assert.strictEqual(top(), '3 of 5 set up \u00b7 2 left to finish');",
+            "assert.deepStrictEqual(pills(), ['\u2713 Set up', 'Do this next', '\u2713 Set up', '\u2713 Set up', 'Left to do']);",
+            "state = [true, true, true, true, false]; assert.strictEqual(top(), '4 of 5 set up \u00b7 1 left to finish'); assert.strictEqual(pills()[4], 'Do this next');",
+            "state = [true, true, true, true, true]; assert.strictEqual(top(), '\u2713 All 5 steps set up'); assert.ok(setupSummary().includes('b-good'));",
+            # The last activity stays as plain text next to the one pill.
+            "feed.threads = [{ last_at: new Date().toISOString() }]; assert.ok(heads()[4].includes('<span class=\"d\">Last active '));",
+            "assert.ok(heads().every(h => h.split('class=\"badge').length === 2 && h.includes('b-good')));",
+            # A skipped step is not set up, and the page says so.
+            "U.skip = true; C.settings.web_search_policy_mode = 'off'; assert.strictEqual(top(), '\u2713 4 of 5 set up \u00b7 1 skipped'); assert.strictEqual(pills()[2], 'Skipped');",
+            "state = [true, true, true, true, false]; assert.strictEqual(top(), '3 of 5 set up \u00b7 1 skipped \u00b7 1 left to finish'); }",
+        )
+
     def test_cloud_privacy_is_a_part_of_stage_four_and_of_step_five(self) -> None:
         self._views(
             self._live_retention(("openrouter",)),
@@ -1144,10 +1264,16 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "assert.ok(of('claude').includes('<a class=\"btn sm go\" href=\"https://claude.ai/settings/data-privacy-controls\" target=\"_blank\" rel=\"noopener noreferrer\">Open setting \u2197</a>'));",
             # A check that passed is quiet, and nothing repeats an address or a summary.
             "assert.ok(!/~\\/\\.codex|log_user_prompt/.test(retList()) && !/retention impact|Mark done|By default:|<ol/.test(retList()) && !/https?:|\\.com/.test(words(retList())));",
-            # Everything that is optional stays folded, with each extra link of the catalog.
-            "for (const p of C.cloud_retention.providers) { const extra = of(p.id).split('<details class=\"ret-d\">')[1] || ''; assert.ok(!extra || extra.includes('</svg>Stronger privacy</summary>'));",
-            " assert.deepStrictEqual([...extra.matchAll(/<a [^>]*href=\"([^\"]+)\"[^>]*>([^<]+)</g)].map(m => [m[1], words(m[2])]), p.links.slice(1).map(l => [safeUrl(l.url), words(escHtml(l.label)) + ' \u2197'])); }",
-            "assert.ok(of('google').includes('Antigravity IDE') && of('claude').includes('The API does not train on your data by default.') && !of('openrouter').includes('Stronger privacy'));",
+            # Stage 4 and step 5 hold no hidden extras: one setting and one link for each provider.
+            "for (const p of C.cloud_retention.providers) { assert.ok(!of(p.id).includes('ret-d')); assert.strictEqual(of(p.id).split('<a ').length, 2, p.id); }",
+            "assert.ok(!/Stronger privacy|Antigravity IDE|AI Studio API|by default/.test(stage4() + setupRows()));",
+            # A greyed-out switch of a work account needs no action, and only Google has it.
+            "const calm = 'Workspace accounts may show this greyed out as Off \u2014 that means it is already off.';",
+            "assert.deepStrictEqual(rows('google').pop(), [false, 'Turn off \"Gemini Apps Activity\" (or \"Gemini History\") Open setting \u2197' + calm]); assert.strictEqual(retList().split(calm).length, 2);",
+            # The optional links for API keys and developer tools are one folded note in Advanced, with each extra link of the catalog.
+            "const api = apiCard(); assert.ok(api.startsWith('<details class=\"card more-card\" id=\"adv-api\"><summary>') && advanced().includes(api) && !/<details[^>]* open/.test(api));",
+            "assert.deepStrictEqual([...api.matchAll(/<a [^>]*href=\"([^\"]+)\"[^>]*>([^<]+)</g)].map(m => [m[1], words(m[2])]).sort(), C.cloud_retention.providers.flatMap(p => p.links.slice(1)).map(l => [safeUrl(l.url), words(escHtml(l.label)) + ' \u2197']).sort());",
+            "assert.ok(api.includes('Antigravity IDE') && api.includes('The API does not train on your data by default.') && !api.includes('OpenRouter'));",
             "for (const a of retList().match(/<a [^>]*>/g)) assert.ok(/href=\"https:/.test(a) && a.includes('target=\"_blank\" rel=\"noopener noreferrer\"'), a);",
         )
         # The words for each provider: all known providers, and the same setting as in the guide for AI agents.
