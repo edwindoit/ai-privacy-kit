@@ -5237,19 +5237,46 @@ class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
                 self.assertEqual(data["plan"]["cli"], cli_name)
                 self.assertEqual(data["plan"]["projects"], ["sample-repo"])
 
-            # Forbidden security flag override fails closed with exit code 2
-            err_buf = io.StringIO()
-            with redirect_stderr(err_buf):
-                rc_bad = v2_cli.main([
-                    "claude",
-                    "--settings-path", str(settings_path),
-                    "--mirrors-root", str(mirrors_root),
-                    "--dry-run",
-                    "--",
-                    "--dangerously-skip-permissions",
-                ])
-            self.assertEqual(rc_bad, 2)
-            self.assertIn("Refusing security-flag override", err_buf.getvalue())
+            # Forbidden security flag override, multi-positional, and subcommand bypass fail closed (rc=2)
+            for bad_cli, bad_extra in (
+                ("claude", ["--dangerously-skip-permissions"]),
+                ("claude", ["hello", "world"]),
+                ("codex", ["hello", "exec"]),
+                ("codex", ["", "exec"]),
+            ):
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    rc_bad = v2_cli.main([
+                        bad_cli,
+                        "--settings-path", str(settings_path),
+                        "--mirrors-root", str(mirrors_root),
+                        "--dry-run",
+                        "--",
+                        *bad_extra,
+                    ])
+                self.assertEqual(rc_bad, 2, f"Expected rc=2 for {bad_cli} {bad_extra}")
+                self.assertIn("Refusing", err_buf.getvalue())
+
+            # Allowed extra flag + single prompt emits `"--"` immediately before prompt
+            for cli_name, extra_flag in (("claude", "--verbose"), ("codex", "--no-alt-screen")):
+                buf_p = io.StringIO()
+                with redirect_stdout(buf_p):
+                    rc_p = v2_cli.main([
+                        cli_name,
+                        "--project", "sample-repo",
+                        "--settings-path", str(settings_path),
+                        "--mirrors-root", str(mirrors_root),
+                        "--proposals-dir", str(proposals_dir),
+                        "--audit-log-path", str(audit_path),
+                        "--dry-run",
+                        "--json",
+                        "--",
+                        extra_flag,
+                        "Summarize README.md",
+                    ])
+                self.assertEqual(rc_p, 0)
+                argv_p = json.loads(buf_p.getvalue())["plan"]["argv"]
+                self.assertEqual(argv_p[-3:], [extra_flag, "--", "Summarize README.md"])
 
             # `proposals review` alias parses identically to `proposals show`; `config review` stays rejected (P2-2)
             parser = v2_cli.build_v2_parser()

@@ -2268,6 +2268,8 @@ def _build_tool_call_kept_local_summary(
             return "Read image via Private Cloud AI (TEE)"
         return "Read image locally on-device (0 raw pixels sent)"
     if safe_tool == "read_document":
+        if collector.used_tee_vision:
+            return "Read document via Private Cloud AI (TEE) (masked before cloud)"
         return "Read document locally on-device (masked before cloud)"
     if safe_tool == "analyze_table":
         if isinstance(collector.row_count, int) and not isinstance(collector.row_count, bool) and collector.row_count >= 0:
@@ -2298,6 +2300,30 @@ def _build_tool_call_kept_local_summary(
     if safe_tool == "propose_action":
         return "Recorded host action proposal locally with policy gate"
     return f"Executed {safe_tool} locally with privacy guard"
+
+
+def _is_tee_vision_backend(backend_used: Any) -> bool:
+    """Return True when a vision backend identifier represents Verified E2EE TEE routing."""
+    return str(backend_used or "").startswith(("tee_vision:", "tee-"))
+
+
+def _resolve_tee_model_label(
+    settings: ControlCenterSettings | Mapping[str, Any] | Any,
+    backend_used: Any,
+) -> str:
+    """Resolve a safe audit model label for TEE vision calls without falling back to local model names."""
+    configured = str(_setting_attr(settings, "openweight_zdr_model", "") or "").strip()
+    if configured:
+        lbl = _safe_tool_model_label(configured)
+        if lbl:
+            return lbl
+    tee_provider = str(_setting_attr(settings, "tee_provider", "") or "").strip().lower()
+    default_model = str(CURATED_TEE_PROVIDERS.get(tee_provider, {}).get("default_model") or "").strip()
+    if default_model:
+        lbl = _safe_tool_model_label(default_model)
+        if lbl:
+            return lbl
+    return _safe_tool_model_label(str(backend_used or ""))
 
 
 def _setting_attr(settings: Any, name: str, default: Any = None) -> Any:
@@ -6767,8 +6793,23 @@ class PrivacyMcpHandlers:
                 settings=settings, collector=collector, extra={"raw_pixels_sent": 0},
             )
 
+        raw_name_check = raw_display_name.strip() if isinstance(raw_display_name, str) else ""
+        raw_norm = raw_name_check.replace("\\", "/") if raw_name_check else ""
+        raw_leaf = raw_norm.rsplit("/", 1)[-1].strip() if raw_norm else ""
+        raw_is_abs = bool(raw_norm) and (raw_norm.startswith("/") or bool(re.match(r"^[A-Za-z]:", raw_norm)))
         safe_name = _sanitize_comms_attachment_display_name(raw_display_name)
-        if _is_hard_locked_secret_file(safe_name) or safe_name.lower().startswith("pseudonym_map."):
+        if (
+            (
+                raw_leaf
+                and (
+                    _is_hard_locked_secret_file(raw_leaf)
+                    or raw_leaf.lower().startswith("pseudonym_map.")
+                )
+            )
+            or (raw_name_check and not raw_is_abs and _is_hard_locked_secret_file(raw_name_check))
+            or _is_hard_locked_secret_file(safe_name)
+            or safe_name.lower().startswith("pseudonym_map.")
+        ):
             return self._safe_policy_error(
                 "read_image", "connector", "disabled_by_policy",
                 "Comms image attachment matches a hard-locked secret/credential filename and cannot be read via cloud MCP (0 raw pixels sent).",
@@ -6782,6 +6823,13 @@ class PrivacyMcpHandlers:
         att_is_strict = (
             _is_strict_relpath(safe_name, allowlist=())
             or classify_note_sensitivity(safe_name, "") == SensitivityLevel.STRICT
+            or (
+                bool(raw_leaf)
+                and (
+                    _is_strict_relpath(raw_leaf, allowlist=())
+                    or classify_note_sensitivity(raw_leaf, "") == SensitivityLevel.STRICT
+                )
+            )
             or private_files_mode == "local_only"
             or strict_policy in ("block", "block_and_notify", "local_only")
         )
@@ -7175,15 +7223,12 @@ class PrivacyMcpHandlers:
 
         if res.status in ("local_vision", "local_ocr"):
             if res.status == "local_vision":
-                used_tee = str(res.backend_used or "").startswith("tee-")
+                used_tee = _is_tee_vision_backend(res.backend_used)
                 if used_tee:
                     collector.used_tee_vision = True
-                raw_model_lbl = (
-                    (settings.openweight_zdr_model or res.backend_used)
-                    if used_tee
-                    else settings.local_vision_model
-                )
-                vision_lbl = _safe_tool_model_label(raw_model_lbl)
+                    vision_lbl = _resolve_tee_model_label(settings, res.backend_used)
+                else:
+                    vision_lbl = _safe_tool_model_label(settings.local_vision_model)
             else:
                 vision_lbl = "local-ocr"
             if vision_lbl:
@@ -7512,6 +7557,11 @@ class PrivacyMcpHandlers:
                 )
                 if v_res.status not in ("local_vision", "local_ocr"):
                     return ""
+                if v_res.status == "local_vision" and _is_tee_vision_backend(v_res.backend_used):
+                    collector.used_tee_vision = True
+                    tee_lbl = _resolve_tee_model_label(settings, v_res.backend_used)
+                    if tee_lbl:
+                        collector.model_used = tee_lbl
                 page_txt = v_res.extracted_text or v_res.masked_text or ""
                 if (
                     _is_hard_locked_secret_file(real_rel, page_txt)

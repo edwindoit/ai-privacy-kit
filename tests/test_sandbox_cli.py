@@ -351,7 +351,7 @@ class SandboxCliDryRunAndPolicyTests(unittest.TestCase):
             self.assertEqual(m_no_tbl["**/*.pdf"], "none")
 
     def test_strict_extra_args_allowlist_and_subcommand_rejection(self) -> None:
-        # Allowed Claude extra args
+        # Allowed Claude extra args (flags separated before single prompt)
         self.assertEqual(
             validate_extra_args("claude", ["--", "-n", "my-session", "--verbose", "--ax-screen-reader", "Summarize README.md"]),
             ("-n", "my-session", "--verbose", "--ax-screen-reader", "Summarize README.md"),
@@ -360,12 +360,49 @@ class SandboxCliDryRunAndPolicyTests(unittest.TestCase):
             validate_extra_args("claude", ["--", "--name=review-1", "Check app.py"]),
             ("--name=review-1", "Check app.py"),
         )
+        self.assertEqual(
+            validate_extra_args("claude", ["--", "Summarize README.md", "--verbose"]),
+            ("--verbose", "Summarize README.md"),
+        )
 
-        # Allowed Codex extra args
+        # Allowed Codex extra args (flags separated before single prompt)
         self.assertEqual(
             validate_extra_args("codex", ["--", "--no-alt-screen", "Summarize README.md"]),
             ("--no-alt-screen", "Summarize README.md"),
         )
+        self.assertEqual(
+            validate_extra_args("codex", ["--", "Summarize README.md", "--no-alt-screen"]),
+            ("--no-alt-screen", "Summarize README.md"),
+        )
+
+        # P0-R2-2: Reject empty/whitespace-only positionals, multi-positionals, and padded/mixed-case subcommands
+        for bad_pos in (
+            [""],
+            ["   "],
+            ["hello", "world"],
+            ["hello", "mcp"],
+            ["", "mcp"],
+            ["   ", "hello"],
+            ["  MCP  "],
+            ["Doctor"],
+        ):
+            with self.subTest(claude_bad_pos=bad_pos):
+                with self.assertRaises(SandboxCliSecurityError):
+                    validate_extra_args("claude", ["--"] + bad_pos)
+
+        for bad_pos in (
+            [""],
+            ["   "],
+            ["hello", "world"],
+            ["hello", "exec"],
+            ["", "exec"],
+            ["   ", "exec"],
+            ["  EXEC  "],
+            ["Review"],
+        ):
+            with self.subTest(codex_bad_pos=bad_pos):
+                with self.assertRaises(SandboxCliSecurityError):
+                    validate_extra_args("codex", ["--"] + bad_pos)
 
         # Disallowed Claude flags (P0-2)
         for bad_args in (
@@ -859,6 +896,208 @@ class CowEditStagingAndCleanupTests(unittest.TestCase):
                     runner=lambda *a, **kw: SimpleNamespace(returncode=0),
                     session_base_dir=session_base,
                 )
+
+    def test_claude_multi_mirror_add_dir_order_and_double_dash_prompt_separator(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            mirrors_root = tmp / "mirrors"
+            proposals_dir = tmp / "proposals"
+            audit_log = tmp / "state" / "audit.v2.jsonl"
+            settings_path = tmp / "state" / "control-center.json"
+            outside_dir = tmp / "outside_dir"
+            outside_dir.mkdir()
+
+            ControlCenterStore(path=settings_path).update({"default_engine": "frontier_masked"})
+            for pid in ("repo-a", "repo-b"):
+                src = tmp / f"src_{pid}"
+                src.mkdir()
+                (src / "README.md").write_text(f"# {pid}\n", encoding="utf-8")
+                onboard_project_mirror(
+                    src,
+                    mirrors_root=mirrors_root,
+                    project_id=pid,
+                    profile="code",
+                    verify_sandbox=False,
+                    encrypt_at_rest=False,
+                    seed_entities=False,
+                )
+            fake_sb = _make_fake_seatbelt(tmp)
+            fake_home = tmp / "fake_home"
+            fake_home.mkdir()
+
+            # P0-R2-1: With 2 mirrors + extra_args=("--", str(outside_dir)) and no --model/--effort,
+            # `--add-dir` MUST precede `--append-system-prompt`, and `"--"` MUST precede the prompt.
+            cfg_claude = SandboxCliConfig(
+                cli="claude",
+                allow_edits=False,
+                allow_exec=True,
+                dry_run=True,
+                settings_path=settings_path,
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+                audit_log_path=audit_log,
+                extra_args=("--", "-n", "two-mirror", str(outside_dir)),
+            )
+            plan_claude = build_sandbox_cli_plan(
+                cfg_claude,
+                platform_name="darwin",
+                sandbox_exec_path=str(fake_sb),
+                home_dir=fake_home,
+                which_fn=lambda name: f"/opt/homebrew/bin/{name}",
+            )
+            add_idx = plan_claude.argv.index("--add-dir")
+            sys_idx = plan_claude.argv.index("--append-system-prompt")
+            sep_idx = plan_claude.argv.index("--")
+            self.assertLess(add_idx, sys_idx)
+            self.assertLess(sys_idx, sep_idx)
+            self.assertEqual(plan_claude.argv[add_idx + 1 : sys_idx], (plan_claude.mounted_mirrors[1],))
+            self.assertEqual(plan_claude.argv[sep_idx - 2 : sep_idx], ("-n", "two-mirror"))
+            self.assertEqual(plan_claude.argv[sep_idx:], ("--", str(outside_dir)))
+
+            # P0-R2-2: Codex places allowed extra flags first, then `"--"`, then the single prompt.
+            cfg_codex = SandboxCliConfig(
+                cli="codex",
+                dry_run=True,
+                settings_path=settings_path,
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+                audit_log_path=audit_log,
+                extra_args=("--", "Summarize README.md", "--no-alt-screen"),
+            )
+            plan_codex = build_sandbox_cli_plan(
+                cfg_codex,
+                platform_name="darwin",
+                sandbox_exec_path=str(fake_sb),
+                home_dir=fake_home,
+                which_fn=lambda name: f"/opt/homebrew/bin/{name}",
+            )
+            self.assertEqual(plan_codex.argv[-3:], ("--no-alt-screen", "--", "Summarize README.md"))
+
+    def test_signal_reentrancy_and_interactive_sigint_preserve_session_dir(self) -> None:
+        from gateway.core import sandbox_cli as scli_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            fx = _create_onboarded_fixture(tmp)
+            fake_sb = _make_fake_seatbelt(tmp)
+            fake_home = tmp / "fake_home"
+            fake_home.mkdir()
+            session_base = tmp / "sig_sessions"
+            cfg = SandboxCliConfig(
+                cli="claude",
+                allow_edits=False,
+                dry_run=False,
+                settings_path=fx["settings_path"],
+                mirrors_root=fx["mirrors_root"],
+                proposals_dir=fx["proposals_dir"],
+                audit_log_path=fx["audit_log"],
+            )
+
+            # 1. Interactive SIGINT (runner=None): Popen inherits original SIGINT before parent
+            # ignores SIGINT, KeyboardInterrupt during wait() does NOT tear down session_dir while
+            # child is still running, and SIGINT handler is restored on exit.
+            prev_sigint = signal.getsignal(signal.SIGINT)
+            sigint_at_spawn: list[object] = []
+            session_dirs_seen: list[Path] = []
+
+            class _FakeInteractiveProc:
+                def __init__(self, argv, *, cwd, env, shell):
+                    self.returncode = None
+                    self._waits = 0
+                    sigint_at_spawn.append(signal.getsignal(signal.SIGINT))
+                    settings_file = Path(argv[argv.index("--settings") + 1])
+                    session_dirs_seen.append(settings_file.parent)
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    self._waits += 1
+                    if self._waits == 1:
+                        # Session dir and mirror_guard.py must still exist when Ctrl-C arrives
+                        self.assert_guard_alive = (session_dirs_seen[-1] / "mirror_guard.py").is_file()
+                        raise KeyboardInterrupt()
+                    self.assert_still_alive = (session_dirs_seen[-1] / "mirror_guard.py").is_file()
+                    self.returncode = 0
+                    return 0
+
+                def terminate(self):
+                    self.returncode = -15
+
+                def kill(self):
+                    self.returncode = -9
+
+            procs_created: list[_FakeInteractiveProc] = []
+
+            def _make_interactive_proc(*a, **kw):
+                p = _FakeInteractiveProc(*a, **kw)
+                procs_created.append(p)
+                return p
+
+            with mock.patch.object(scli_mod.subprocess, "Popen", side_effect=_make_interactive_proc):
+                res_int = launch_sandbox_cli(
+                    cfg,
+                    platform_name="darwin",
+                    sandbox_exec_path=str(fake_sb),
+                    home_dir=fake_home,
+                    which_fn=lambda name: f"/opt/homebrew/bin/{name}",
+                    runner=None,
+                    session_base_dir=session_base,
+                )
+            self.assertTrue(res_int.ok)
+            self.assertEqual(res_int.returncode, 0)
+            self.assertEqual(sigint_at_spawn, [prev_sigint])
+            self.assertEqual(signal.getsignal(signal.SIGINT), prev_sigint)
+            self.assertTrue(procs_created[0].assert_guard_alive)
+            self.assertTrue(procs_created[0].assert_still_alive)
+            self.assertFalse(session_dirs_seen[-1].exists())
+
+            # 2. Re-entrant SIGTERM: a second SIGTERM arriving during proc.wait(timeout=2.0)
+            # is ignored so proc.kill() runs cleanly after timeout and session_dir is cleaned up.
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            kill_called: list[bool] = []
+
+            class _StubbornProc:
+                def __init__(self, argv, *, cwd, env, shell):
+                    self.returncode = None
+                    self._wait_calls = 0
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    self._wait_calls += 1
+                    if self._wait_calls == 1:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        return 0
+                    if self._wait_calls == 2:
+                        # Second SIGTERM arrives while draining child — must be ignored, not re-raise!
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        raise subprocess.TimeoutExpired(["claude"], timeout or 2.0)
+                    self.returncode = -9
+                    return -9
+
+                def terminate(self):
+                    pass
+
+                def kill(self):
+                    kill_called.append(True)
+                    self.returncode = -9
+
+            with mock.patch.object(scli_mod.subprocess, "Popen", side_effect=_StubbornProc):
+                res_term = launch_sandbox_cli(
+                    cfg,
+                    platform_name="darwin",
+                    sandbox_exec_path=str(fake_sb),
+                    home_dir=fake_home,
+                    which_fn=lambda name: f"/opt/homebrew/bin/{name}",
+                    runner=None,
+                    session_base_dir=session_base,
+                )
+            self.assertFalse(res_term.ok)
+            self.assertEqual(res_term.returncode, 128 + int(signal.SIGTERM))
+            self.assertEqual(kill_called, [True])
+            self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sigterm)
 
 
 if __name__ == "__main__":

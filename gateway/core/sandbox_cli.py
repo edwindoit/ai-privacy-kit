@@ -560,18 +560,22 @@ def _validate_session_name_value(value: Any, *, flag_label: str) -> str:
     return value
 
 
-def validate_extra_args(cli: str, extra_args: Sequence[str]) -> tuple[str, ...]:
-    """Validate `-- <extra-args>` against a strict allowlist of safe flags and non-subcommand prompts."""
+def _parse_and_validate_extra_args(
+    cli: str,
+    extra_args: Sequence[str],
+) -> tuple[tuple[str, ...], str | None]:
+    """Validate `-- <extra-args>` and split into `(allowed_flags, optional_single_prompt)`."""
     if isinstance(extra_args, (str, bytes, bytearray)):
         raise SandboxCliSecurityError("extra_args must be a sequence of strings.")
     raw_list = list(extra_args)
     if raw_list and raw_list[0] == "--":
         raw_list = raw_list[1:]
 
-    cleaned: list[str] = []
-    seen_positional = False
+    flags: list[str] = []
+    prompt: str | None = None
     idx = 0
     total = len(raw_list)
+    subcommands = CLAUDE_SUBCOMMANDS if cli == "claude" else CODEX_SUBCOMMANDS
 
     while idx < total:
         item = raw_list[idx]
@@ -580,10 +584,10 @@ def validate_extra_args(cli: str, extra_args: Sequence[str]) -> tuple[str, ...]:
         if "\x00" in item or "\r" in item or "\n" in item:
             raise SandboxCliSecurityError("Control characters in extra_args are not permitted.")
 
-        if cli == "claude":
-            if item.startswith("-"):
+        if item.startswith("-"):
+            if cli == "claude":
                 if item in CLAUDE_ALLOWED_BOOL_EXTRA_FLAGS:
-                    cleaned.append(item)
+                    flags.append(item)
                     idx += 1
                     continue
                 if item in CLAUDE_ALLOWED_VALUE_EXTRA_FLAGS:
@@ -592,47 +596,55 @@ def validate_extra_args(cli: str, extra_args: Sequence[str]) -> tuple[str, ...]:
                             f"Missing required value after {item!r} in `privacy-kit claude` extra args."
                         )
                     val = _validate_session_name_value(raw_list[idx + 1], flag_label=item)
-                    cleaned.extend([item, val])
+                    flags.extend([item, val])
                     idx += 2
                     continue
                 if item.startswith("--name="):
                     val = item.split("=", 1)[1]
                     _validate_session_name_value(val, flag_label="--name")
-                    cleaned.append(item)
+                    flags.append(item)
                     idx += 1
                     continue
                 raise SandboxCliSecurityError(
                     f"Refusing security-flag override or non-allowlisted flag {item!r} "
                     "in `privacy-kit claude` extra args."
                 )
-            if not seen_positional:
-                if item.strip().lower() in CLAUDE_SUBCOMMANDS:
-                    raise SandboxCliSecurityError(
-                        f"Refusing Claude subcommand {item!r} in `privacy-kit claude` extra args."
-                    )
-                seen_positional = True
-            cleaned.append(item)
-            idx += 1
-        else:
-            if item.startswith("-"):
-                if item in CODEX_ALLOWED_EXTRA_FLAGS:
-                    cleaned.append(item)
-                    idx += 1
-                    continue
-                raise SandboxCliSecurityError(
-                    f"Refusing security-flag override or non-allowlisted flag {item!r} "
-                    "in `privacy-kit codex` extra args."
-                )
-            if not seen_positional:
-                if item.strip().lower() in CODEX_SUBCOMMANDS:
-                    raise SandboxCliSecurityError(
-                        f"Refusing Codex subcommand {item!r} in `privacy-kit codex` extra args."
-                    )
-                seen_positional = True
-            cleaned.append(item)
-            idx += 1
+            if item in CODEX_ALLOWED_EXTRA_FLAGS:
+                flags.append(item)
+                idx += 1
+                continue
+            raise SandboxCliSecurityError(
+                f"Refusing security-flag override or non-allowlisted flag {item!r} "
+                "in `privacy-kit codex` extra args."
+            )
 
-    return tuple(cleaned)
+        stripped = item.strip()
+        if not stripped:
+            raise SandboxCliSecurityError(
+                f"Refusing empty or whitespace-only positional argument in `privacy-kit {cli}` extra args."
+            )
+        if stripped.lower() in subcommands:
+            cli_label = "Claude" if cli == "claude" else "Codex"
+            raise SandboxCliSecurityError(
+                f"Refusing {cli_label} subcommand {item!r} in `privacy-kit {cli}` extra args."
+            )
+        if prompt is not None:
+            raise SandboxCliSecurityError(
+                f"Refusing multiple positional arguments in `privacy-kit {cli}` extra args "
+                "(pass at most one prompt string)."
+            )
+        prompt = item
+        idx += 1
+
+    return tuple(flags), prompt
+
+
+def validate_extra_args(cli: str, extra_args: Sequence[str]) -> tuple[str, ...]:
+    """Validate `-- <extra-args>` against a strict allowlist of safe flags and at most one prompt."""
+    flags, prompt = _parse_and_validate_extra_args(cli, extra_args)
+    if prompt is not None:
+        return (*flags, prompt)
+    return flags
 
 
 def is_seatbelt_available(
@@ -1655,17 +1667,24 @@ def _build_claude_argv(
         ",".join(builtin_tools),
         "--disallowedTools",
         ",".join(disallowed),
-        "--append-system-prompt",
-        boundary_prompt,
     ]
+    # Place variadic `--add-dir` BEFORE fixed-arity `--append-system-prompt` so a
+    # trailing positional prompt can never be consumed as an extra allowed directory.
     if len(mounted_mirrors) > 1:
         argv.append("--add-dir")
         argv.extend(mounted_mirrors[1:])
+    argv.extend([
+        "--append-system-prompt",
+        boundary_prompt,
+    ])
     if model:
         argv.extend(["--model", model])
     if effort:
         argv.extend(["--effort", effort])
-    argv.extend(extra_args)
+    extra_flags, extra_prompt = _parse_and_validate_extra_args("claude", extra_args)
+    argv.extend(extra_flags)
+    if extra_prompt is not None:
+        argv.extend(["--", extra_prompt])
     return tuple(argv)
 
 
@@ -1690,7 +1709,10 @@ def _build_codex_argv(
         argv.extend(["--disable", feat])
     if model:
         argv.extend(["-m", model])
-    argv.extend(extra_args)
+    extra_flags, extra_prompt = _parse_and_validate_extra_args("codex", extra_args)
+    argv.extend(extra_flags)
+    if extra_prompt is not None:
+        argv.extend(["--", extra_prompt])
     return tuple(argv)
 
 
@@ -1956,8 +1978,22 @@ def _run_child_with_signal_cleanup(
     active_proc: list[subprocess.Popen[Any] | None] = [None]
     prev_handlers: dict[int, Any] = {}
     can_install_signals = threading.current_thread() is threading.main_thread()
+    terminating = False
+    sigint_num = getattr(signal, "SIGINT", None)
 
     def _handle_term(signum: int, _frame: Any) -> None:
+        nonlocal terminating
+        if terminating:
+            return
+        terminating = True
+        # Ignore subsequent SIGTERM/SIGHUP while draining/killing the child so a
+        # second signal cannot interrupt proc.wait(timeout=2.0) before proc.kill().
+        for sig_num in list(prev_handlers):
+            if sig_num != sigint_num:
+                try:
+                    signal.signal(sig_num, signal.SIG_IGN)
+                except (OSError, ValueError):
+                    pass
         proc = active_proc[0]
         if proc is not None and proc.poll() is None:
             try:
@@ -1988,6 +2024,8 @@ def _run_child_with_signal_cleanup(
             )
             return int(getattr(proc_res, "returncode", 0))
 
+        # Spawn BEFORE ignoring SIGINT in the parent so the interactive child inherits
+        # the terminal's normal SIGINT disposition instead of SIG_IGN.
         proc = subprocess.Popen(
             list(argv),
             cwd=cwd,
@@ -1995,18 +2033,41 @@ def _run_child_with_signal_cleanup(
             shell=False,
         )
         active_proc[0] = proc
-        return int(proc.wait())
+        if can_install_signals and sigint_num is not None:
+            try:
+                prev_handlers[sigint_num] = signal.getsignal(sigint_num)
+                signal.signal(sigint_num, signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
+        while True:
+            try:
+                return int(proc.wait())
+            except KeyboardInterrupt:
+                if proc.poll() is not None:
+                    return int(proc.returncode or 0)
+                continue
     except _SandboxSignalTermination as exc:
         proc = active_proc[0]
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
-                proc.wait(timeout=2.0)
+                deadline = time.monotonic() + 2.0
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise subprocess.TimeoutExpired(list(argv), 2.0)
+                    try:
+                        proc.wait(timeout=remaining)
+                        break
+                    except KeyboardInterrupt:
+                        if proc.poll() is not None:
+                            break
+                        continue
             except subprocess.TimeoutExpired:
                 try:
                     proc.kill()
                     proc.wait(timeout=2.0)
-                except OSError:
+                except (OSError, KeyboardInterrupt):
                     pass
             except OSError:
                 pass

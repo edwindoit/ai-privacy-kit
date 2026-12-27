@@ -6945,28 +6945,33 @@ class TestVanillaTeeVisionWiring(unittest.TestCase):
             self._write_key(fake_home / ".config" / "tinfoil" / "api-key")
 
             with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
-                # 1. P0-5: Hard-locked secret attachment filename fails closed BEFORE vision reader
+                # 1. P0-5 + P2: Hard-locked secret attachment filenames (including dot-prefixed
+                # `.env.png` BEFORE `_sanitize_comms_attachment_display_name` rewrites them!)
+                # fail closed BEFORE vision reader.
                 seen_get_reader: list[bool] = []
                 s_tee = ControlCenterSettings(
                     default_engine="tee_or_zdr",
                     private_files_mode="tee_or_zdr",
                     tee_provider="tinfoil",
                     openweight_zdr_model="gemma4-31b",
+                    local_vision_model="qwen2.5vl:7b",
                     image_policy_mode="ask",
                 )
-                h_secret = PrivacyMcpHandlers(
-                    settings=s_tee,
-                    comms_attachment_fetcher_fn=lambda aid: (_TINY_PNG_BYTES, "credentials_backup.png"),
-                )
-                with mock.patch.object(
-                    h_secret,
-                    "_get_vision_reader",
-                    side_effect=lambda *a, **kw: seen_get_reader.append(True),
-                ):
-                    r_sec = h_secret.call_tool("read_image", {"attachment_id": "att_secret1"})
-                self.assertTrue(r_sec.is_error)
-                self.assertEqual(r_sec.error_code, "disabled_by_policy")
-                self.assertEqual(seen_get_reader, [])
+                for secret_fname in ("credentials_backup.png", ".env.png", ".env", "dir/.env.local.png"):
+                    with self.subTest(secret_attachment=secret_fname):
+                        h_secret = PrivacyMcpHandlers(
+                            settings=s_tee,
+                            comms_attachment_fetcher_fn=lambda aid, _fn=secret_fname: (_TINY_PNG_BYTES, _fn),
+                        )
+                        with mock.patch.object(
+                            h_secret,
+                            "_get_vision_reader",
+                            side_effect=lambda *a, **kw: seen_get_reader.append(True),
+                        ):
+                            r_sec = h_secret.call_tool("read_image", {"attachment_id": "att_secret1"})
+                        self.assertTrue(r_sec.is_error)
+                        self.assertEqual(r_sec.error_code, "disabled_by_policy")
+                        self.assertEqual(seen_get_reader, [])
 
                 # 2. P0-5: STRICT attachment or private_files_mode='local_only' passes is_strict_file=True -> no TEE!
                 s_mixed = ControlCenterSettings(
@@ -7039,27 +7044,46 @@ class TestVanillaTeeVisionWiring(unittest.TestCase):
                     h_pdf.call_tool("read_document", {"workspace": "docs", "path": "health_report.pdf"})
                 self.assertEqual(captured_vision_fns, [None])
 
-                # 4. P2-3: TEE vision emits accurate TEE summary instead of 'Read image locally on-device (0 raw pixels sent)'
+                # 4. P1-R2-1: Real LocalVisionReader output (`backend_used="tee_vision:tee-tinfoil"`)
+                # emits accurate TEE audit summary + TEE model label (NOT stale local_vision_model
+                # and NOT 'Read image locally on-device (0 raw pixels sent)').
                 ws_dir = fake_home / "img_ws"
                 ws_dir.mkdir()
                 (ws_dir / "diagram.png").write_bytes(_TINY_PNG_BYTES)
 
+                from gateway.core.vision_reader import (
+                    LocalVisionClient,
+                    LocalVisionReader,
+                    VisionEndpointConfig,
+                    VisionReaderConfig,
+                )
+
+                tee_ep = VisionEndpointConfig(
+                    name="tee-tinfoil",
+                    base_url="http://127.0.0.1:8080/v1",
+                    model="gemma4-31b",
+                    is_tee_proxy=True,
+                )
+                real_tee_client = LocalVisionClient(
+                    [tee_ep],
+                    post_fn=lambda url, payload, headers, timeout: {
+                        "choices": [{"message": {"content": "Architecture diagram by Clara Vance"}}]
+                    },
+                )
+                real_tee_reader = LocalVisionReader(
+                    VisionReaderConfig(endpoints=(tee_ep,), enable_ocr_fallback=False),
+                    vision_client=real_tee_client,
+                )
+                # Confirm real LocalVisionReader produces `tee_vision:tee-tinfoil`
+                probe_res = real_tee_reader.read_image(_TINY_PNG_BYTES, display_name="diagram.png")
+                self.assertEqual(probe_res.backend_used, "tee_vision:tee-tinfoil")
+
                 tee_events: list[dict[str, Any]] = []
                 tee_tool_events: list[dict[str, Any]] = []
-                stub_tee = mock.MagicMock()
-                stub_tee.read_image.return_value = ImageReadResult(
-                    display_name="diagram.png",
-                    mime_type="image/png",
-                    image_bytes_size=len(_TINY_PNG_BYTES),
-                    status="local_vision",
-                    backend_used="tee-tinfoil",
-                    extracted_text="Architecture diagram by Clara Vance",
-                    masked_text="Architecture diagram by Clara Vance",
-                )
                 h_tee_audit = PrivacyMcpHandlers(
                     settings=s_tee,
                     workspaces={"proj": {"source_root": ws_dir, "mirror_root": ws_dir}},
-                    vision_reader=stub_tee,
+                    vision_reader=real_tee_reader,
                     on_shield_event=tee_events.append,
                     on_tool_call_event=tee_tool_events.append,
                 )
@@ -7070,8 +7094,51 @@ class TestVanillaTeeVisionWiring(unittest.TestCase):
                     tee_tool_events[-1]["kept_local_summary"],
                     "Read image via Private Cloud AI (TEE)",
                 )
+                self.assertNotEqual(
+                    tee_tool_events[-1]["kept_local_summary"],
+                    "Read image locally on-device (0 raw pixels sent)",
+                )
+                self.assertEqual(tee_tool_events[-1]["model_used"], "gemma4-31b")
                 self.assertTrue(tee_events)
                 self.assertIn("Read image via Private Cloud AI (TEE)", tee_events[-1]["summary"])
+
+                # 5. P2: PDF page read via TEE sets collector.used_tee_vision so read_document
+                # audit summary reflects Private Cloud AI (TEE) and TEE model label.
+                (ws_dir / "scanned.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+                pdf_page_png = ws_dir / "page_1.png"
+                pdf_page_png.write_bytes(_TINY_PNG_BYTES)
+                pdf_tool_events: list[dict[str, Any]] = []
+                pdf_shield_events: list[dict[str, Any]] = []
+                h_pdf_tee = PrivacyMcpHandlers(
+                    settings=s_tee,
+                    workspaces={"proj": {"source_root": ws_dir, "mirror_root": ws_dir}},
+                    vision_reader=real_tee_reader,
+                    on_shield_event=pdf_shield_events.append,
+                    on_tool_call_event=pdf_tool_events.append,
+                )
+
+                def _fake_read_pdf_calling_vision(raw_bytes, name, **kwargs):
+                    from gateway.core.document_reader import DocumentReadResult
+                    page_fn = kwargs["vision_page_reader_fn"]
+                    assert page_fn is not None
+                    extracted = page_fn(pdf_page_png, 1)
+                    return DocumentReadResult(format="pdf", text=extracted, ocr_used=True)
+
+                with mock.patch.object(
+                    privacy_mcp_mod,
+                    "read_document_bytes",
+                    side_effect=_fake_read_pdf_calling_vision,
+                ):
+                    r_pdf_tee = h_pdf_tee.call_tool("read_document", {"workspace": "proj", "path": "scanned.pdf"})
+                self.assertFalse(r_pdf_tee.is_error)
+                self.assertTrue(pdf_tool_events)
+                self.assertEqual(
+                    pdf_tool_events[-1]["kept_local_summary"],
+                    "Read document via Private Cloud AI (TEE) (masked before cloud)",
+                )
+                self.assertEqual(pdf_tool_events[-1]["model_used"], "gemma4-31b")
+                self.assertTrue(pdf_shield_events)
+                self.assertIn("Private Cloud AI (TEE)", pdf_shield_events[-1]["summary"])
 
                 local_tool_events: list[dict[str, Any]] = []
                 stub_local = mock.MagicMock()
@@ -7080,7 +7147,7 @@ class TestVanillaTeeVisionWiring(unittest.TestCase):
                     mime_type="image/png",
                     image_bytes_size=len(_TINY_PNG_BYTES),
                     status="local_vision",
-                    backend_used="local-vision",
+                    backend_used="local_vision:local-vision",
                     extracted_text="Architecture diagram with box B",
                     masked_text="Architecture diagram with box B",
                 )
@@ -7097,6 +7164,7 @@ class TestVanillaTeeVisionWiring(unittest.TestCase):
                     local_tool_events[-1]["kept_local_summary"],
                     "Read image locally on-device (0 raw pixels sent)",
                 )
+                self.assertEqual(local_tool_events[-1]["model_used"], "qwen2.5vl:7b")
 
 
 if __name__ == "__main__":
