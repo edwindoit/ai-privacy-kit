@@ -6215,5 +6215,364 @@ class CompactMirrorMapTests(unittest.TestCase):
                 build_compact_mirror_map([c_cfg])
 
 
+class ParallelNewmeanAndSyncProgressTests(unittest.TestCase):
+    """Tests for 5x parallel `newmean_pii` pre-detection and `0600` `sync_progress.json`."""
+
+    def test_airlock_mask_precomputed_ner_spans_reuses_spans_and_fails_closed_on_mismatch(self) -> None:
+        from gateway.core.airlock import (
+            AirlockConfig,
+            AirlockSession,
+            CompositeEntityDetector,
+            EntitySpan,
+            HeuristicEntityDetector,
+            NewmeanPiiSpanDetector,
+        )
+
+        detect_calls = 0
+
+        class _FakeRedactor:
+            def detect(self, text: str) -> list[dict[str, Any]]:
+                nonlocal detect_calls
+                detect_calls += 1
+                needle = "Karel Vermeer"
+                idx = text.find(needle)
+                if idx == -1:
+                    return []
+                return [{"start": idx, "end": idx + len(needle), "label": "PERSON", "score": 0.99}]
+
+        nm = NewmeanPiiSpanDetector(redactor=_FakeRedactor())
+        det = CompositeEntityDetector([HeuristicEntityDetector(), nm])
+        text = "Met with Karel Vermeer about the roadmap."
+
+        # Precompute once on detector
+        pre_spans = nm.detect(text)
+        self.assertEqual(detect_calls, 1)
+        self.assertEqual(len(pre_spans), 1)
+
+        sess = AirlockSession("sess-precomp", config=AirlockConfig(newmean_pii_enabled=True), detector=det)
+        res = sess.mask(text, precomputed_ner_spans=pre_spans)
+        # Must NOT invoke newmean redactor a second time!
+        self.assertEqual(detect_calls, 1)
+        self.assertNotIn("Karel Vermeer", res.masked_text)
+        self.assertIn("<<PERSON_", res.masked_text)
+
+        # Mismatched span text MUST fail closed with ValueError.
+        bad_span = EntitySpan(start=0, end=3, label="PERSON", text="XXX", source="newmean_pii")
+        with self.assertRaises(ValueError):
+            sess.mask(text, precomputed_ner_spans=[bad_span])
+
+    def test_parallel_newmean_pre_detection_matches_sequential_identically_and_runs_concurrently(self) -> None:
+        import threading
+        import types
+        from unittest import mock
+        from gateway.core.airlock import TYPED_TOKEN_RE
+
+        active_lock = threading.Lock()
+        active_now = 0
+        max_concurrent = 0
+        detect_calls = 0
+
+        class _ConcurrentFakeRedactor:
+            def detect(self, text: str) -> list[dict[str, Any]]:
+                nonlocal active_now, max_concurrent, detect_calls
+                with active_lock:
+                    active_now += 1
+                    detect_calls += 1
+                    if active_now > max_concurrent:
+                        max_concurrent = active_now
+                try:
+                    # Sleep releases GIL just like native newmean_pii inference.
+                    time.sleep(0.015)
+                    spans: list[dict[str, Any]] = []
+                    for needle, label in (
+                        ("Karel Vermeer", "PERSON"),
+                        ("Nora Lindqvist", "PERSON"),
+                        ("Northbridge Holdings", "ORG"),
+                    ):
+                        pos = 0
+                        while True:
+                            idx = text.find(needle, pos)
+                            if idx == -1:
+                                break
+                            spans.append(
+                                {
+                                    "start": idx,
+                                    "end": idx + len(needle),
+                                    "label": label,
+                                    "score": 0.98,
+                                }
+                            )
+                            pos = idx + len(needle)
+                    return spans
+                finally:
+                    with active_lock:
+                        active_now -= 1
+
+        fake_mod = types.ModuleType("newmean_pii")
+        fake_mod.create_redactor = lambda **kwargs: _ConcurrentFakeRedactor()  # type: ignore[attr-defined]
+
+        def _normalize_tokens(text: str) -> str:
+            seen: dict[str, str] = {}
+
+            def _sub(m: re.Match[str]) -> str:
+                tok = m.group(0)
+                if tok not in seen:
+                    lbl = tok[2:].split("_", 1)[0]
+                    seen[tok] = f"<<{lbl}_NORM_{len(seen) + 1}>>"
+                return seen[tok]
+
+            return TYPED_TOKEN_RE.sub(_sub, text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "vault_src"
+            (src / "notes").mkdir(parents=True)
+            (src / "health").mkdir(parents=True)
+            # 46 normal files (crosses 40-file batch boundary!) + 2 STRICT files
+            for i in range(46):
+                (src / "notes" / f"note_{i:02d}.md").write_text(
+                    f"# Weekly Sync {i}\n"
+                    f"Met with Karel Vermeer and Nora Lindqvist from Northbridge Holdings.\n"
+                    f"Related link: [[note_{(i + 1) % 46:02d}|Karel Vermeer summary]]\n"
+                    f"Contact: karel.vermeer@northbridge.example\n"
+                    f"Local ref: ~/private/scratch_{i}.txt\n",
+                    encoding="utf-8",
+                )
+            (src / "health" / "blood_panel.md").write_text(
+                "Ferritin 45 ng/mL, HbA1c 5.2% for Karel Vermeer.\n",
+                encoding="utf-8",
+            )
+            (src / "secrets.env").write_text("API_KEY=sk-proj-abc1234567890abcdef123456\n", encoding="utf-8")
+
+            with mock.patch.dict(sys.modules, {"newmean_pii": fake_mod}):
+                # Sequential baseline (max_parallel_workers=1)
+                cfg_seq = ProjectMirrorConfig(
+                    project_id="equiv-seq",
+                    source_root=src,
+                    mirror_root=root / "mir_seq",
+                    state_dir=root / "st_seq",
+                    profile="vault",
+                    seed_entities=False,
+                )
+                detect_calls = 0
+                max_concurrent = 0
+                t0 = time.monotonic()
+                res_seq = sync_project_mirror(cfg_seq, max_parallel_workers=1)
+                seq_elapsed = time.monotonic() - t0
+                seq_calls = detect_calls
+
+                # Parallel run (max_parallel_workers=6)
+                cfg_par = ProjectMirrorConfig(
+                    project_id="equiv-par",
+                    source_root=src,
+                    mirror_root=root / "mir_par",
+                    state_dir=root / "st_par",
+                    profile="vault",
+                    seed_entities=False,
+                )
+                detect_calls = 0
+                max_concurrent = 0
+                t1 = time.monotonic()
+                res_par = sync_project_mirror(cfg_par, max_parallel_workers=6)
+                par_elapsed = time.monotonic() - t1
+                par_calls = detect_calls
+
+            # Must actually run across >= 2 concurrent threads and speed up significantly.
+            self.assertGreaterEqual(max_concurrent, 2)
+            self.assertLess(par_elapsed, seq_elapsed)
+            # Zero duplicate detect() calls vs sequential (even fewer thanks to unique path-segment dedup!).
+            self.assertLessEqual(par_calls, seq_calls)
+
+            # Counts, STRICT exclusions, blocked files, and masked outputs must be 100% identical.
+            self.assertEqual(res_par.scanned_files, res_seq.scanned_files)
+            self.assertEqual(res_par.synced_files, res_seq.synced_files)
+            self.assertEqual(res_par.strict_excluded_count, res_seq.strict_excluded_count)
+            self.assertGreaterEqual(res_par.strict_excluded_count, 2)
+            self.assertEqual(res_par.blocked_files, res_seq.blocked_files)
+            self.assertEqual(res_par.entities_masked_counts, res_seq.entities_masked_counts)
+            self.assertEqual(res_par.permanent_strip_counts, res_seq.permanent_strip_counts)
+
+            st_seq = ProjectPseudonymStore.load(cfg_seq.state_dir, "equiv-seq")
+            st_par = ProjectPseudonymStore.load(cfg_par.state_dir, "equiv-par")
+            self.assertEqual(set(st_par.real_to_mask.keys()), set(st_seq.real_to_mask.keys()))
+            self.assertEqual(st_par.strict_excluded_files(), st_seq.strict_excluded_files())
+
+            for rel, meta_seq in sorted(st_seq.file_manifest.items()):
+                meta_par = st_par.file_manifest[rel]
+                self.assertEqual(meta_par["excluded_strict"], meta_seq["excluded_strict"])
+                mir_seq_text = (cfg_seq.mirror_root / meta_seq["mirror_relpath"]).read_text(encoding="utf-8")
+                mir_par_text = (cfg_par.mirror_root / meta_par["mirror_relpath"]).read_text(encoding="utf-8")
+                self.assertEqual(_normalize_tokens(mir_par_text), _normalize_tokens(mir_seq_text))
+                self.assertNotIn("Karel Vermeer", mir_par_text)
+                self.assertNotIn("Nora Lindqvist", mir_par_text)
+                self.assertNotIn("Northbridge Holdings", mir_par_text)
+
+    def test_sync_progress_0600_privacy_symlink_refusal_stale_and_crash_cleanup(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+        from gateway.core.masked_mirror import (
+            MIRROR_SYNC_LOCK_FILENAME,
+            MIRROR_SYNC_PROGRESS_FILENAME,
+            MIRROR_SYNC_PROGRESS_MAX_BYTES,
+            MIRROR_SYNC_PROGRESS_SCHEMA_VERSION,
+            MirrorProjectRegistry,
+            build_mirror_sync_progress,
+            read_mirror_sync_progress,
+            write_mirror_sync_progress,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "secret_source_folder"
+            src.mkdir()
+            (src / "karel_vermeer_memo.md").write_text(
+                "Note for Karel Vermeer at Northbridge Holdings.\n",
+                encoding="utf-8",
+            )
+            cfg = ProjectMirrorConfig(
+                project_id="prog-vault",
+                source_root=src,
+                mirror_root=root / "mir",
+                state_dir=root / "state",
+                profile="vault",
+                seed_entities=False,
+            )
+
+            seen_events: list[dict[str, Any]] = []
+
+            def _cb(ev: dict[str, Any]) -> None:
+                seen_events.append(dict(ev))
+                if len(seen_events) == 1:
+                    raise RuntimeError("broken callback must not abort sync")
+
+            res = sync_project_mirror(cfg, progress_callback=_cb)
+            self.assertEqual(res.synced_files, 1)
+
+            # Callback saw scanning -> masking -> committing -> done
+            phases = [e["phase"] for e in seen_events]
+            self.assertIn("scanning", phases)
+            self.assertIn("masking", phases)
+            self.assertIn("committing", phases)
+            self.assertEqual(phases[-1], "done")
+            self.assertEqual(seen_events[-1]["state"], "idle")
+            self.assertEqual(seen_events[-1]["percent"], 100)
+
+            # Verify 0600 perms, exact schema keys, and ZERO filenames/paths/PII!
+            prog_path = cfg.state_dir / MIRROR_SYNC_PROGRESS_FILENAME
+            st_mode = stat.S_IMODE(os.lstat(prog_path).st_mode)
+            self.assertEqual(st_mode, 0o600)
+            raw_text = prog_path.read_text(encoding="utf-8")
+            for forbidden in (
+                "karel_vermeer_memo",
+                "Karel",
+                "Vermeer",
+                "Northbridge",
+                "secret_source_folder",
+                str(root),
+            ):
+                self.assertNotIn(forbidden, raw_text)
+            parsed = json.loads(raw_text)
+            self.assertEqual(
+                set(parsed.keys()),
+                {
+                    "schema_version",
+                    "state",
+                    "phase",
+                    "processed_files",
+                    "total_files",
+                    "percent",
+                    "started_at",
+                    "updated_at",
+                    "elapsed_s",
+                    "error_code",
+                },
+            )
+            self.assertEqual(parsed["schema_version"], MIRROR_SYNC_PROGRESS_SCHEMA_VERSION)
+            self.assertEqual(parsed["state"], "idle")
+            self.assertEqual(parsed["phase"], "done")
+            self.assertEqual(parsed["percent"], 100)
+            self.assertEqual(parsed["error_code"], "")
+
+            # MirrorProjectEntry.to_dict() includes sync_progress when present.
+            reg = MirrorProjectRegistry.load_or_create(root / "reg")
+            entry = reg.upsert(cfg, res)
+            self.assertIn("sync_progress", entry.to_dict())
+            self.assertEqual(entry.to_dict()["sync_progress"]["phase"], "done")
+
+            # Stale detection 1: old "syncing" timestamp (> 30 min) -> state="error", error_code="sync_stale"
+            old_ts = (datetime.now(timezone.utc) - timedelta(minutes=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            write_mirror_sync_progress(
+                cfg.state_dir,
+                build_mirror_sync_progress(
+                    state="syncing",
+                    phase="masking",
+                    processed_files=5,
+                    total_files=100,
+                    started_at=old_ts,
+                    updated_at=old_ts,
+                ),
+            )
+            stale_read = read_mirror_sync_progress(cfg.state_dir)
+            self.assertIsNotNone(stale_read)
+            assert stale_read is not None
+            self.assertEqual(stale_read["state"], "error")
+            self.assertEqual(stale_read["phase"], "error")
+            self.assertEqual(stale_read["error_code"], "sync_stale")
+
+            # Stale detection 2: recent "syncing"/"masking" with unlocked sync.lock -> sync_stale
+            now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            (cfg.state_dir / MIRROR_SYNC_LOCK_FILENAME).write_bytes(b"")
+            write_mirror_sync_progress(
+                cfg.state_dir,
+                build_mirror_sync_progress(
+                    state="syncing",
+                    phase="masking",
+                    processed_files=5,
+                    total_files=100,
+                    started_at=now_ts,
+                    updated_at=now_ts,
+                ),
+            )
+            crashed_lock_read = read_mirror_sync_progress(cfg.state_dir)
+            self.assertIsNotNone(crashed_lock_read)
+            assert crashed_lock_read is not None
+            self.assertEqual(crashed_lock_read["state"], "error")
+            self.assertEqual(crashed_lock_read["error_code"], "sync_stale")
+
+            # Crash cleanup: exception mid-sync writes state="error" with static error_code (no message/PII)
+            with mock.patch(
+                "gateway.core.masked_mirror._mask_content_for_mirror",
+                side_effect=RuntimeError("boom with /secret/path/Karel Vermeer"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    sync_project_mirror(cfg, force_full=True)
+            err_prog = read_mirror_sync_progress(cfg.state_dir)
+            self.assertIsNotNone(err_prog)
+            assert err_prog is not None
+            self.assertEqual(err_prog["state"], "error")
+            self.assertEqual(err_prog["phase"], "error")
+            self.assertEqual(err_prog["error_code"], "sync_failed")
+            self.assertNotIn("Karel", json.dumps(err_prog))
+            self.assertNotIn("/secret/path", json.dumps(err_prog))
+
+            # Oversized sync_progress.json (> 16 KiB) MUST fail closed with MirrorSecurityError
+            prog_path.write_bytes(b"{" + b" " * (MIRROR_SYNC_PROGRESS_MAX_BYTES + 10) + b"}")
+            with self.assertRaises(MirrorSecurityError):
+                read_mirror_sync_progress(cfg.state_dir)
+
+            # Symlink sync_progress.json MUST fail closed on read AND write
+            decoy = root / "decoy.json"
+            decoy.write_text('{"schema_version":"mirror_sync_progress.v1"}', encoding="utf-8")
+            prog_path.unlink()
+            os.symlink(decoy, prog_path)
+            with self.assertRaises(MirrorSecurityError):
+                read_mirror_sync_progress(cfg.state_dir)
+            with self.assertRaises(MirrorSecurityError):
+                write_mirror_sync_progress(
+                    cfg.state_dir,
+                    build_mirror_sync_progress(state="idle", phase="done"),
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

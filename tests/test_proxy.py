@@ -14688,5 +14688,241 @@ class CloudRetentionProxyTests(unittest.TestCase):
             self.assertEqual(st_other, 403)
 
 
+class BackgroundMirrorOnboardResyncAndProgressTests(unittest.TestCase):
+    """Tests for non-blocking background mirror onboard/resync (202), single-flight, live progress, and Funnel hygiene."""
+
+    def test_background_onboard_resync_single_flight_live_progress_and_funnel_hygiene(self) -> None:
+        import time
+        from gateway.core import masked_mirror as mm_mod
+        from gateway.core import proxy as proxy_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "bg_src_vault"
+            src.mkdir()
+            (src / "notes.md").write_text(
+                "Project sync notes for Nora Lindqvist at Northbridge Holdings.\n",
+                encoding="utf-8",
+            )
+            (src / "plan.md").write_text("Quarterly engineering plan.\n", encoding="utf-8")
+            mirrors_root = root / "mirrors"
+
+            ts_host = "box.demo.ts.net:8445"
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "bg_audit.jsonl",
+                control_settings_path=None,
+                mirrors_root=mirrors_root,
+                allowed_host_headers=(ts_host,),
+            )
+
+            entered_worker = threading.Event()
+            release_worker = threading.Event()
+            sync_invocations = 0
+            orig_sync = mm_mod.sync_project_mirror
+
+            def _gated_sync(m_cfg: Any, *args: Any, **kwargs: Any) -> Any:
+                nonlocal sync_invocations
+                sync_invocations += 1
+                cb = kwargs.get("progress_callback")
+                if callable(cb):
+                    cb(
+                        mm_mod.build_mirror_sync_progress(
+                            state="syncing",
+                            phase="masking",
+                            processed_files=1,
+                            total_files=2,
+                            percent=50,
+                        )
+                    )
+                entered_worker.set()
+                release_worker.wait(timeout=5.0)
+                return orig_sync(m_cfg, *args, **kwargs)
+
+            with PrivacyProxyServer(cfg) as srv:
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "Origin": f"http://127.0.0.1:{srv.port}",
+                }
+
+                # 1. Strict boolean validation for `background` on onboard, sync, and resync
+                for ep in (
+                    "/v1/control/mirrors/onboard",
+                    "/v1/control/mirrors/sync",
+                    "/v1/control/mirrors/resync",
+                ):
+                    st_bad, _, raw_bad = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        ep,
+                        headers=hdrs,
+                        body=json.dumps({"background": "true"}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_bad, 400, f"Expected 400 on {ep}")
+                    self.assertEqual(json.loads(raw_bad)["error"]["code"], "invalid_background_flag")
+
+                # 2. Fail-closed synchronous validation before accepting background jobs
+                st_missing, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/onboard",
+                    headers=hdrs,
+                    body=json.dumps(
+                        {"source_path": str(root / "missing_dir"), "background": True}
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_missing, 400)
+
+                st_notfound, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/resync",
+                    headers=hdrs,
+                    body=json.dumps({"project_id": "nonexistent", "background": True}).encode("utf-8"),
+                )
+                self.assertEqual(st_notfound, 404)
+
+                # 3. Non-blocking background onboard returns HTTP 202 immediately, enforces single-flight,
+                #    exposes live `sync_progress` on /mirrors & /state, and strips names on Funnel!
+                with mock.patch.object(proxy_mod, "sync_project_mirror", side_effect=_gated_sync):
+                    st_202, _, raw_202 = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/onboard",
+                        headers=hdrs,
+                        body=json.dumps(
+                            {
+                                "source_path": str(src),
+                                "project_id": "bg-vault",
+                                "profile": "vault",
+                                "background": True,
+                            }
+                        ).encode("utf-8"),
+                    )
+                    self.assertEqual(st_202, 202, raw_202.decode("utf-8"))
+                    p_202 = json.loads(raw_202)
+                    self.assertTrue(p_202["ok"])
+                    self.assertTrue(p_202["accepted"])
+                    self.assertEqual(p_202["project_id"], "bg-vault")
+                    self.assertEqual(p_202["sync_progress"]["state"], "syncing")
+
+                    self.assertTrue(entered_worker.wait(timeout=3.0))
+
+                    # Duplicate background onboard & resync for same project_id MUST dedup (single-flight)!
+                    st_dup1, _, raw_dup1 = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/onboard",
+                        headers=hdrs,
+                        body=json.dumps(
+                            {
+                                "source_path": str(src),
+                                "project_id": "bg-vault",
+                                "profile": "vault",
+                                "background": True,
+                            }
+                        ).encode("utf-8"),
+                    )
+                    self.assertEqual(st_dup1, 202)
+                    self.assertTrue(json.loads(raw_dup1).get("already_running"))
+
+                    st_dup2, _, raw_dup2 = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/resync",
+                        headers=hdrs,
+                        body=json.dumps({"project_id": "bg-vault", "background": True}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_dup2, 202)
+                    self.assertTrue(json.loads(raw_dup2).get("already_running"))
+                    self.assertEqual(sync_invocations, 1)
+
+                    # Remove while background sync is active -> HTTP 409 conflict
+                    st_rm_busy, _, raw_rm_busy = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/remove",
+                        headers=hdrs,
+                        body=json.dumps({"project_id": "bg-vault"}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_rm_busy, 409)
+                    self.assertEqual(json.loads(raw_rm_busy)["error"]["code"], "mirror_sync_in_progress")
+
+                    # GET /v1/control/mirrors shows live syncing progress without blocking
+                    st_m, _, raw_m = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    self.assertEqual(st_m, 200)
+                    m_obj = json.loads(raw_m)
+                    self.assertEqual(m_obj["project_count"], 1)
+                    mir_item = m_obj["mirrors"][0]
+                    self.assertEqual(mir_item["project_id"], "bg-vault")
+                    self.assertEqual(mir_item["status"], "syncing")
+                    self.assertEqual(mir_item["sync_progress"]["state"], "syncing")
+                    self.assertEqual(mir_item["sync_progress"]["percent"], 50)
+
+                    # GET /v1/control/state includes sync_progress on mirror_status.projects
+                    st_s, _, raw_s = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+                    self.assertEqual(st_s, 200)
+                    ms = json.loads(raw_s)["mirror_status"]
+                    self.assertEqual(ms["projects"][0]["project_id"], "bg-vault")
+                    self.assertEqual(ms["projects"][0]["sync_progress"]["state"], "syncing")
+                    self.assertEqual(ms["projects"][0]["sync_progress"]["percent"], 50)
+
+                    # Funnel dashboard request MUST NOT leak project_id or paths!
+                    st_fn, _, raw_fn = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        "/dashboard",
+                        host_header=ts_host,
+                        headers={"X-Forwarded-For": "100.64.10.20", "Tailscale-Funnel-Request": "?1"},
+                    )
+                    self.assertEqual(st_fn, 200)
+                    fn_text = raw_fn.decode("utf-8")
+                    self.assertNotIn("bg-vault", fn_text)
+                    self.assertNotIn("bg_src_vault", fn_text)
+
+                    # Release worker and wait for completion
+                    release_worker.set()
+
+                deadline = time.monotonic() + 5.0
+                final_mir: dict[str, Any] | None = None
+                while time.monotonic() < deadline:
+                    _, _, raw_poll = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    polled = json.loads(raw_poll)["mirrors"][0]
+                    sp = polled.get("sync_progress") or {}
+                    if sp.get("state") == "idle" and sp.get("phase") == "done":
+                        final_mir = polled
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(final_mir)
+                assert final_mir is not None
+                self.assertEqual(final_mir["status"], "ready")
+                self.assertEqual(final_mir["sync_progress"]["percent"], 100)
+                self.assertGreaterEqual(final_mir["tracked_files"], 2)
+
+                # 4. Background resync via POST /v1/control/mirrors/resync returns 202 and completes cleanly
+                st_resync, _, raw_resync = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/resync",
+                    headers=hdrs,
+                    body=json.dumps({"project_id": "bg-vault", "background": True}).encode("utf-8"),
+                )
+                self.assertEqual(st_resync, 202, raw_resync.decode("utf-8"))
+                self.assertEqual(json.loads(raw_resync)["project_id"], "bg-vault")
+
+            # Clean shutdown above must join background workers cleanly with zero errors/warnings.
+
+
 if __name__ == "__main__":
     unittest.main()

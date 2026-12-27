@@ -32,6 +32,7 @@ OS-sandboxed masked git mirror (`mirror-base`) and never touch raw private files
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import difflib
 import errno
@@ -58,7 +59,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 
 from .airlock import (
     AirlockConfig,
@@ -66,6 +67,7 @@ from .airlock import (
     AirlockSecurityError,
     AirlockSession,
     ENTITY_TYPES,
+    EntitySpan,
     MIRROR_AEAD_MAGIC,
     OptionalDependencyError,
     SessionVault,
@@ -168,6 +170,23 @@ MirrorMode = Literal["persistent", "ephemeral"]
 MIRROR_STORE_SCHEMA_VERSION = "masked_mirror_store.v1"
 MIRROR_MANIFEST_SCHEMA_VERSION = "masked_mirror_manifest.v1"
 MIRROR_REGISTRY_SCHEMA_VERSION = "masked_mirror_registry.v1"
+MIRROR_SYNC_PROGRESS_SCHEMA_VERSION = "mirror_sync_progress.v1"
+MIRROR_SYNC_PROGRESS_FILENAME = "sync_progress.json"
+MIRROR_SYNC_LOCK_FILENAME = "sync.lock"
+MIRROR_SYNC_PROGRESS_MAX_BYTES = 16 * 1024  # 16 KiB
+MIRROR_SYNC_PROGRESS_STALE_SECONDS = 30 * 60.0  # 30 minutes
+MIRROR_SYNC_PROGRESS_LOCK_GRACE_SECONDS = 15.0
+MIRROR_SYNC_PROGRESS_THROTTLE_SECONDS = 0.3
+MIRROR_PARALLEL_BATCH_SIZE = 40
+MIRROR_PARALLEL_MAX_WORKERS = 6
+_SYNC_PROGRESS_VALID_STATES: frozenset[str] = frozenset({"idle", "syncing", "error"})
+_SYNC_PROGRESS_VALID_PHASES: frozenset[str] = frozenset(
+    {"idle", "scanning", "masking", "committing", "done", "error"}
+)
+_SYNC_PROGRESS_ERROR_CODE_RE = re.compile(r"^[a-z0-9_]{0,64}$")
+_SYNC_PROGRESS_ISO_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
+)
 STAGED_PROPOSAL_SCHEMA_VERSION = "staged_proposal.v1"
 MIRROR_POLICY_FINGERPRINT_VERSION = 2
 MIRROR_CODE_SYNTAX_POLICY_VERSION = 2
@@ -3704,6 +3723,37 @@ def _clamp_filename_bytes(stem: str, suffix: str, *, seed: str, max_bytes: int =
     return f"{trimmed}{tail}"
 
 
+def _prepare_vault_relpath_seg_text(
+    stem: str,
+    *,
+    custom_strip_terms: Sequence[str],
+) -> str:
+    seg_text, _ = hard_redact_mirror_text(stem, preserve_code_syntax=False)
+    seg_text, _ = _apply_custom_strip_terms(seg_text, custom_strip_terms)
+    return seg_text
+
+
+def _build_vault_relpath_seg_session(session: AirlockSession) -> AirlockSession:
+    seg_disabled = tuple(sorted(set(session.config.disabled_mask_labels) | {"DATE", "AMOUNT"}))
+    seg_cfg = AirlockConfig(
+        mode=session.mode,
+        strict_outbound_leak_check=False,
+        hard_redact_secrets=True,
+        disabled_mask_labels=seg_disabled,
+        permanent_strip_labels=session.config.permanent_strip_labels,
+        extra_known_names=session.config.extra_known_names,
+        extra_known_orgs=session.config.extra_known_orgs,
+        newmean_pii_enabled=session.config.newmean_pii_enabled,
+    )
+    return AirlockSession(
+        session.session_id,
+        mode=session.mode,
+        config=seg_cfg,
+        detector=session.detector,
+        vault=session.vault,
+    )
+
+
 def _mask_vault_relpath(
     real_relpath: str,
     session: AirlockSession,
@@ -3711,10 +3761,13 @@ def _mask_vault_relpath(
     known_entities: Sequence[tuple[str, str]],
     custom_strip_terms: Sequence[str],
     used_mirror_relpaths: set[str],
+    seg_session: AirlockSession | None = None,
+    precomputed_seg_spans: Mapping[str, Sequence[EntitySpan]] | None = None,
 ) -> str:
     """Compute a consistent, collision-free, filesystem-safe masked mirror relpath for `vault` profile."""
     parts = real_relpath.split("/")
     masked_parts: list[str] = []
+    eff_seg_session = seg_session if seg_session is not None else _build_vault_relpath_seg_session(session)
 
     for idx, part in enumerate(parts):
         is_leaf = idx == len(parts) - 1
@@ -3727,28 +3780,19 @@ def _mask_vault_relpath(
             suffix = ""
 
         # Apply Hard Safety Floor + custom strip terms + Airlock entity masking on segment stem.
-        seg_text, _ = hard_redact_mirror_text(stem, preserve_code_syntax=False)
-        seg_text, _ = _apply_custom_strip_terms(seg_text, custom_strip_terms)
+        seg_text = _prepare_vault_relpath_seg_text(stem, custom_strip_terms=custom_strip_terms)
 
         # Mask entities in segment without masking date prefixes or amounts in filenames.
-        seg_disabled = tuple(sorted(set(session.config.disabled_mask_labels) | {"DATE", "AMOUNT"}))
-        seg_cfg = AirlockConfig(
-            mode=session.mode,
-            strict_outbound_leak_check=False,
-            hard_redact_secrets=True,
-            disabled_mask_labels=seg_disabled,
-            permanent_strip_labels=session.config.permanent_strip_labels,
-            extra_known_names=session.config.extra_known_names,
-            extra_known_orgs=session.config.extra_known_orgs,
+        pre_spans = (
+            precomputed_seg_spans.get(seg_text)
+            if precomputed_seg_spans is not None and seg_text in precomputed_seg_spans
+            else None
         )
-        seg_session = AirlockSession(
-            session.session_id,
-            mode=session.mode,
-            config=seg_cfg,
-            detector=session.detector,
-            vault=session.vault,
+        res = eff_seg_session.mask(
+            seg_text,
+            known_entities=known_entities,
+            precomputed_ner_spans=pre_spans,
         )
-        res = seg_session.mask(seg_text, known_entities=known_entities)
         masked_stem = res.masked_text
 
         # If masking changed the stem, make it filename-safe. Otherwise keep exact original segment.
@@ -3776,17 +3820,53 @@ def _mask_vault_relpath(
         counter += 1
 
 
-def _rewrite_wikilinks_for_mirror(
-    text: str,
+def _extract_wikilink_sentinels(text: str) -> tuple[str, list[tuple[str, str, str]]]:
+    """Purely extract `[[wikilinks]]` outside code fences into deterministic `\\x00WL_<idx>\\x00` sentinels."""
+    raw_matches: list[tuple[str, str, str]] = []
+    out_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line in text.splitlines(keepends=True):
+        fm = _FENCE_RE.match(line)
+        if fm:
+            marker = fm.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len:
+                in_fence = False
+            out_lines.append(line)
+            continue
+
+        if in_fence:
+            out_lines.append(line)
+            continue
+
+        def _repl(m: re.Match[str]) -> str:
+            sentinel = f"\x00WL_{len(raw_matches)}\x00"
+            raw_matches.append((sentinel, m.group(1), m.group(2)))
+            return sentinel
+
+        out_lines.append(_WIKILINK_RE.sub(_repl, line))
+
+    return "".join(out_lines), raw_matches
+
+
+def _resolve_extracted_wikilinks(
+    raw_matches: Sequence[tuple[str, str, str]],
     *,
     session: AirlockSession,
     real_relpath_to_mirror_relpath: Mapping[str, str],
     real_stem_to_mirror_stem: Mapping[str, str],
     known_entities: Sequence[tuple[str, str]],
     custom_strip_terms: Sequence[str],
-) -> tuple[str, list[tuple[str, str]]]:
-    """Extract `[[wikilinks]]` outside code fences into inert sentinels and compute masked replacements."""
-    # Case-insensitive lookup tables for Obsidian link resolution.
+) -> list[tuple[str, str]]:
+    """Sequentially mask extracted wikilink targets/aliases using `session` and mirror path maps."""
+    if not raw_matches:
+        return []
     rel_ci: dict[str, str] = {k.lower(): v for k, v in real_relpath_to_mirror_relpath.items()}
     rel_noext_ci: dict[str, str] = {}
     for rk, mv in real_relpath_to_mirror_relpath.items():
@@ -3794,12 +3874,6 @@ def _rewrite_wikilinks_for_mirror(
         m_noext = mv[:-3] if mv.lower().endswith(".md") else mv
         rel_noext_ci[r_noext.lower()] = m_noext
     stem_ci: dict[str, str] = {k.lower(): v for k, v in real_stem_to_mirror_stem.items()}
-
-    replacements: list[tuple[str, str]] = []
-    out_lines: list[str] = []
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
 
     def _mask_inline_fragment(frag: str) -> str:
         if not frag:
@@ -3813,7 +3887,6 @@ def _rewrite_wikilinks_for_mirror(
         t = target_part.strip()
         if not t:
             return target_part
-        # Separate optional `#heading`
         if "#" in t:
             path_part, heading_part = t.split("#", 1)
             heading_masked = _mask_inline_fragment(heading_part)
@@ -3837,47 +3910,45 @@ def _rewrite_wikilinks_for_mirror(
         elif p_low in stem_ci:
             mapped_path = stem_ci[p_low]
         else:
-            # Unmapped target: mask any embedded sensitive entities safely so broken links never leak PII.
             masked_raw = _mask_inline_fragment(p_norm)
             mapped_path = _mask_to_filename_safe(masked_raw) if masked_raw != p_norm else p_norm
 
         return f"{mapped_path}{heading_suffix}"
 
-    for line in text.splitlines(keepends=True):
-        fm = _FENCE_RE.match(line)
-        if fm:
-            marker = fm.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-            elif marker[0] == fence_char and len(marker) >= fence_len:
-                in_fence = False
-            out_lines.append(line)
-            continue
+    replacements: list[tuple[str, str]] = []
+    for sentinel, bang, inner in raw_matches:
+        if "|" in inner:
+            target_raw, alias_raw = inner.split("|", 1)
+            masked_target = _mask_link_target(target_raw)
+            masked_alias = _mask_inline_fragment(alias_raw)
+            rebuilt = f"{bang}[[{masked_target}|{masked_alias}]]"
+        else:
+            masked_target = _mask_link_target(inner)
+            rebuilt = f"{bang}[[{masked_target}]]"
+        replacements.append((sentinel, rebuilt))
+    return replacements
 
-        if in_fence:
-            out_lines.append(line)
-            continue
 
-        def _repl(m: re.Match[str]) -> str:
-            bang = m.group(1)
-            inner = m.group(2)
-            if "|" in inner:
-                target_raw, alias_raw = inner.split("|", 1)
-                masked_target = _mask_link_target(target_raw)
-                masked_alias = _mask_inline_fragment(alias_raw)
-                rebuilt = f"{bang}[[{masked_target}|{masked_alias}]]"
-            else:
-                masked_target = _mask_link_target(inner)
-                rebuilt = f"{bang}[[{masked_target}]]"
-            sentinel = f"\x00WL_{len(replacements)}\x00"
-            replacements.append((sentinel, rebuilt))
-            return sentinel
-
-        out_lines.append(_WIKILINK_RE.sub(_repl, line))
-
-    return "".join(out_lines), replacements
+def _rewrite_wikilinks_for_mirror(
+    text: str,
+    *,
+    session: AirlockSession,
+    real_relpath_to_mirror_relpath: Mapping[str, str],
+    real_stem_to_mirror_stem: Mapping[str, str],
+    known_entities: Sequence[tuple[str, str]],
+    custom_strip_terms: Sequence[str],
+) -> tuple[str, list[tuple[str, str]]]:
+    """Extract `[[wikilinks]]` outside code fences into inert sentinels and compute masked replacements."""
+    stage3, raw_matches = _extract_wikilink_sentinels(text)
+    replacements = _resolve_extracted_wikilinks(
+        raw_matches,
+        session=session,
+        real_relpath_to_mirror_relpath=real_relpath_to_mirror_relpath,
+        real_stem_to_mirror_stem=real_stem_to_mirror_stem,
+        known_entities=known_entities,
+        custom_strip_terms=custom_strip_terms,
+    )
+    return stage3, replacements
 
 
 def _restore_wikilinks_from_mirror(
@@ -4058,16 +4129,25 @@ def _isolate_redaction_markers(text: str) -> tuple[str, list[tuple[str, str]]]:
     return _HARD_REDACT_MARKER_RE.sub(_repl, text), repls
 
 
-def _mask_content_for_mirror(
+@dataclass(frozen=True)
+class _PreparedMirrorMaskInput:
+    """Pure, thread-safe pre-Airlock prepared content for one mirror file."""
+
+    stage3_safe: str
+    perm_counts: dict[str, int]
+    raw_wikilinks: tuple[tuple[str, str, str], ...]
+    marker_repls: tuple[tuple[str, str], ...]
+    is_code: bool
+    is_source_code: bool
+
+
+def _prepare_mirror_mask_input(
     raw_text: str,
     *,
     config: ProjectMirrorConfig,
-    session: AirlockSession,
-    store: ProjectPseudonymStore,
-    known_entities: Sequence[tuple[str, str]],
     relpath: str | None = None,
-) -> tuple[str, dict[str, int], dict[str, int]]:
-    """Mask one file's text and enforce fail-closed outbound leak verification before write."""
+) -> _PreparedMirrorMaskInput:
+    """Run pure stages 1..3b so `stage3_safe` can be pre-scanned by `newmean_pii` across threads."""
     is_code = config.profile == "code"
     is_source_code = is_code and _is_source_code_syntax_path(relpath)
 
@@ -4079,28 +4159,64 @@ def _mask_content_for_mirror(
     if custom_hits:
         perm_counts["CUSTOM_STRIP"] = perm_counts.get("CUSTOM_STRIP", 0) + custom_hits
 
-    # 3. Isolate wikilinks (`vault` profile only) before Airlock masking.
-    wikilink_repls: list[tuple[str, str]] = []
+    # 3. Extract wikilinks (`vault` profile only) into inert sentinels purely (no session mutation).
+    raw_wikilinks: list[tuple[str, str, str]] = []
     if not is_code:
-        stage3, wikilink_repls = _rewrite_wikilinks_for_mirror(
-            stage2,
+        stage3, raw_wikilinks = _extract_wikilink_sentinels(stage2)
+    else:
+        stage3 = stage2
+
+    # 3b. Isolate already-minted `[..._REDACTED]` markers so Airlock never re-triggers on them.
+    stage3_safe, marker_repls = _isolate_redaction_markers(stage3)
+    return _PreparedMirrorMaskInput(
+        stage3_safe=stage3_safe,
+        perm_counts=perm_counts,
+        raw_wikilinks=tuple(raw_wikilinks),
+        marker_repls=tuple(marker_repls),
+        is_code=is_code,
+        is_source_code=is_source_code,
+    )
+
+
+def _mask_content_for_mirror(
+    raw_text: str,
+    *,
+    config: ProjectMirrorConfig,
+    session: AirlockSession,
+    store: ProjectPseudonymStore,
+    known_entities: Sequence[tuple[str, str]],
+    relpath: str | None = None,
+    prepared: _PreparedMirrorMaskInput | None = None,
+    precomputed_ner_spans: Sequence[EntitySpan] | None = None,
+) -> tuple[str, dict[str, int], dict[str, int]]:
+    """Mask one file's text and enforce fail-closed outbound leak verification before write."""
+    prep = (
+        prepared
+        if prepared is not None
+        else _prepare_mirror_mask_input(raw_text, config=config, relpath=relpath)
+    )
+    is_code = prep.is_code
+    is_source_code = prep.is_source_code
+    perm_counts = dict(prep.perm_counts)
+
+    # 3. Sequentially resolve extracted wikilinks (`vault` profile only) in deterministic order.
+    wikilink_repls: list[tuple[str, str]] = []
+    if not is_code and prep.raw_wikilinks:
+        wikilink_repls = _resolve_extracted_wikilinks(
+            prep.raw_wikilinks,
             session=session,
             real_relpath_to_mirror_relpath=store.real_relpath_to_mirror_relpath,
             real_stem_to_mirror_stem=store.real_stem_to_mirror_stem,
             known_entities=known_entities,
             custom_strip_terms=config.custom_strip_terms,
         )
-    else:
-        stage3 = stage2
-
-    # 3b. Isolate already-minted `[..._REDACTED]` markers so Airlock never re-triggers on them.
-    stage3_safe, marker_repls = _isolate_redaction_markers(stage3)
 
     # 4. Mask through persistent AirlockSession (raises AirlockSecurityError on leak).
     mask_res = session.mask(
-        stage3_safe,
+        prep.stage3_safe,
         known_entities=known_entities if not is_code else None,
         preserve_code_syntax=is_source_code,
+        precomputed_ner_spans=precomputed_ner_spans,
     )
     masked_text = mask_res.masked_text
 
@@ -4110,8 +4226,8 @@ def _mask_content_for_mirror(
     # 5. Re-inject isolated redaction markers and masked wikilinks.
     #    Pass wikilink aliases/headings through `session.mask_known_only` so any entity
     #    newly discovered in the current file cannot leak back inside a wikilink alias.
-    if marker_repls:
-        for sentinel, marker in marker_repls:
+    if prep.marker_repls:
+        for sentinel, marker in prep.marker_repls:
             masked_text = masked_text.replace(sentinel, marker, 1)
     if wikilink_repls:
         for sentinel, rebuilt in wikilink_repls:
@@ -4155,6 +4271,371 @@ def _mask_content_for_mirror(
         raise AirlockSecurityError("Outbound leak check failed: surviving custom strip term detected.")
 
     return masked_text, dict(mask_res.entity_counts), perm_counts
+
+
+# ---------------------------------------------------------------------------
+# Metadata-Only `0600` Mirror Sync Progress (`sync_progress.json`) & Lock Helpers
+# ---------------------------------------------------------------------------
+
+
+def _parse_progress_iso_dt(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 40 or not _SYNC_PROGRESS_ISO_RE.fullmatch(cleaned):
+        return None
+    iso_for_parse = re.sub(r"(\.\d{6})\d+", r"\1", cleaned)
+    try:
+        dt = datetime.fromisoformat(iso_for_parse)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _sanitize_progress_iso(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if _parse_progress_iso_dt(cleaned) is None:
+        return ""
+    return cleaned
+
+
+def _sanitize_progress_error_code(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return ""
+    if _SYNC_PROGRESS_ERROR_CODE_RE.fullmatch(cleaned):
+        return cleaned
+    return "sync_failed"
+
+
+def _classify_sync_error_code(exc: BaseException) -> str:
+    if isinstance(exc, KeyboardInterrupt):
+        return "sync_interrupted"
+    if isinstance(exc, MirrorSecurityError):
+        return "mirror_security_error"
+    if isinstance(exc, AirlockSecurityError):
+        return "outbound_leak_blocked"
+    if isinstance(exc, MirrorConflictError):
+        return "mirror_conflict"
+    if isinstance(exc, ContractValidationError):
+        return "invalid_config"
+    if isinstance(exc, OptionalDependencyError):
+        return "missing_dependency"
+    if isinstance(exc, KeyStoreError):
+        return "keystore_unavailable"
+    if isinstance(exc, OSError):
+        return "io_error"
+    return "sync_failed"
+
+
+def build_mirror_sync_progress(
+    *,
+    state: str,
+    phase: str,
+    processed_files: int = 0,
+    total_files: int = 0,
+    percent: int | None = None,
+    started_at: str = "",
+    updated_at: str = "",
+    elapsed_s: float = 0.0,
+    error_code: str = "",
+) -> dict[str, Any]:
+    """Build a strictly metadata-only `mirror_sync_progress.v1` payload (zero filenames/paths/PII)."""
+    norm_state = str(state or "").strip().lower()
+    if norm_state not in _SYNC_PROGRESS_VALID_STATES:
+        norm_state = "error"
+    norm_phase = str(phase or "").strip().lower()
+    if norm_phase not in _SYNC_PROGRESS_VALID_PHASES:
+        norm_phase = "error" if norm_state == "error" else ("done" if norm_state == "idle" else "scanning")
+
+    proc_i = processed_files if (isinstance(processed_files, int) and not isinstance(processed_files, bool) and processed_files >= 0) else 0
+    tot_i = total_files if (isinstance(total_files, int) and not isinstance(total_files, bool) and total_files >= 0) else 0
+    if tot_i > 0 and proc_i > tot_i:
+        proc_i = tot_i
+
+    if percent is not None and isinstance(percent, int) and not isinstance(percent, bool):
+        pct_i = max(0, min(100, percent))
+    elif norm_state == "idle" and norm_phase == "done":
+        pct_i = 100
+    elif tot_i > 0:
+        pct_i = min(99, max(0, int((proc_i * 100) // tot_i)))
+    else:
+        pct_i = 0
+
+    now_iso = utc_now_iso()
+    norm_started = _sanitize_progress_iso(started_at) or now_iso
+    norm_updated = _sanitize_progress_iso(updated_at) or now_iso
+
+    try:
+        el_f = float(elapsed_s) if not isinstance(elapsed_s, bool) else 0.0
+    except (TypeError, ValueError):
+        el_f = 0.0
+    if not math.isfinite(el_f) or el_f < 0.0:
+        el_f = 0.0
+
+    return {
+        "schema_version": MIRROR_SYNC_PROGRESS_SCHEMA_VERSION,
+        "state": norm_state,
+        "phase": norm_phase,
+        "processed_files": proc_i,
+        "total_files": tot_i,
+        "percent": pct_i,
+        "started_at": norm_started,
+        "updated_at": norm_updated,
+        "elapsed_s": round(el_f, 1),
+        "error_code": _sanitize_progress_error_code(error_code),
+    }
+
+
+def write_mirror_sync_progress(
+    state_dir: Path | str,
+    progress: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Atomically persist `0600` metadata-only `sync_progress.json` via `O_NOFOLLOW` + `fchmod`."""
+    sdir = Path(state_dir).expanduser()
+    normalized = build_mirror_sync_progress(
+        state=str(progress.get("state") or "syncing"),
+        phase=str(progress.get("phase") or "scanning"),
+        processed_files=progress.get("processed_files", 0),  # type: ignore[arg-type]
+        total_files=progress.get("total_files", 0),  # type: ignore[arg-type]
+        percent=progress.get("percent"),  # type: ignore[arg-type]
+        started_at=str(progress.get("started_at") or ""),
+        updated_at=str(progress.get("updated_at") or ""),
+        elapsed_s=progress.get("elapsed_s", 0.0),  # type: ignore[arg-type]
+        error_code=str(progress.get("error_code") or ""),
+    )
+    raw = (json.dumps(normalized, ensure_ascii=False, indent=2, sort_keys=False) + "\n").encode("utf-8")
+    _atomic_write_nofollow(
+        sdir / MIRROR_SYNC_PROGRESS_FILENAME,
+        raw,
+        file_mode=0o600,
+        dir_mode=0o700,
+        label="sync_progress.json",
+    )
+    return normalized
+
+
+def _acquire_mirror_sync_lock(state_dir: Path) -> int | None:
+    """Acquire an advisory `flock` on `state_dir/sync.lock` (`O_NOFOLLOW`, `0600` descriptor `fchmod`)."""
+    if fcntl is None:
+        return None
+    lock_path = state_dir / MIRROR_SYNC_LOCK_FILENAME
+    parent_fd, leaf_name = open_parent_dir_nofollow(
+        lock_path,
+        create_missing=True,
+        error_cls=MirrorSecurityError,
+        label="sync.lock",
+    )
+    fd: int | None = None
+    try:
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(leaf_name, flags, 0o600, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                raise MirrorSecurityError(f"Refusing symlink sync.lock: {lock_path}") from exc
+            raise
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MirrorSecurityError(f"Refusing non-regular sync.lock: {lock_path}")
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        acquired = fd
+        fd = None
+        return acquired
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        os.close(parent_fd)
+
+
+def _release_mirror_sync_lock(lock_fd: int | None) -> None:
+    if lock_fd is None:
+        return
+    try:
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def _probe_mirror_sync_lock_held(state_dir: Path) -> bool | None:
+    """Return True if `sync.lock` is held, False if present and unlocked, None if absent/unsupported."""
+    if fcntl is None:
+        return None
+    lock_path = state_dir / MIRROR_SYNC_LOCK_FILENAME
+    try:
+        parent_fd, leaf_name = open_parent_dir_nofollow(
+            lock_path,
+            create_missing=False,
+            error_cls=MirrorSecurityError,
+            label="sync.lock",
+        )
+    except (FileNotFoundError, NotADirectoryError, MirrorSecurityError, OSError):
+        return None
+    fd: int | None = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+        except OSError:
+            return None
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return True
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        os.close(parent_fd)
+
+
+def read_mirror_sync_progress(
+    state_dir: Path | str,
+    *,
+    stale_after_s: float = MIRROR_SYNC_PROGRESS_STALE_SECONDS,
+    lock_grace_s: float = MIRROR_SYNC_PROGRESS_LOCK_GRACE_SECONDS,
+) -> dict[str, Any] | None:
+    """Read `state_dir/sync_progress.json` safely (`O_NOFOLLOW | O_NONBLOCK`, <= 16 KiB).
+
+    Refuses symlinks, non-regular files, and oversized files with `MirrorSecurityError`.
+    Detects stale/crashed `"syncing"` entries (older than `stale_after_s` or unlocked `sync.lock`).
+    """
+    sdir = Path(state_dir).expanduser()
+    target = sdir / MIRROR_SYNC_PROGRESS_FILENAME
+    try:
+        parent_fd, leaf_name = open_parent_dir_nofollow(
+            target,
+            create_missing=False,
+            error_cls=MirrorSecurityError,
+            label="sync_progress.json",
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+    fd: int | None = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                raise MirrorSecurityError(f"Refusing symlink sync_progress.json: {target}") from exc
+            if exc.errno in (errno.ENXIO, errno.EAGAIN, errno.EWOULDBLOCK):
+                raise MirrorSecurityError(f"Refusing non-regular sync_progress.json: {target}") from exc
+            raise
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MirrorSecurityError(f"Refusing non-regular sync_progress.json: {target}")
+        if st.st_size > MIRROR_SYNC_PROGRESS_MAX_BYTES:
+            raise MirrorSecurityError(
+                f"sync_progress.json exceeds {MIRROR_SYNC_PROGRESS_MAX_BYTES} bytes."
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(4096, MIRROR_SYNC_PROGRESS_MAX_BYTES - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MIRROR_SYNC_PROGRESS_MAX_BYTES:
+                raise MirrorSecurityError(
+                    f"sync_progress.json exceeds {MIRROR_SYNC_PROGRESS_MAX_BYTES} bytes."
+                )
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        os.close(parent_fd)
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    if parsed.get("schema_version") != MIRROR_SYNC_PROGRESS_SCHEMA_VERSION:
+        return None
+
+    raw_state = str(parsed.get("state") or "").strip().lower()
+    raw_phase = str(parsed.get("phase") or "").strip().lower()
+    if raw_state not in _SYNC_PROGRESS_VALID_STATES or raw_phase not in _SYNC_PROGRESS_VALID_PHASES:
+        return None
+
+    started_iso = _sanitize_progress_iso(parsed.get("started_at"))
+    updated_iso = _sanitize_progress_iso(parsed.get("updated_at"))
+    out = build_mirror_sync_progress(
+        state=raw_state,
+        phase=raw_phase,
+        processed_files=parsed.get("processed_files", 0),  # type: ignore[arg-type]
+        total_files=parsed.get("total_files", 0),  # type: ignore[arg-type]
+        percent=parsed.get("percent"),  # type: ignore[arg-type]
+        started_at=started_iso,
+        updated_at=updated_iso,
+        elapsed_s=parsed.get("elapsed_s", 0.0),  # type: ignore[arg-type]
+        error_code=str(parsed.get("error_code") or ""),
+    )
+    out["started_at"] = started_iso
+    out["updated_at"] = updated_iso
+
+    if out["state"] == "syncing":
+        ref_dt = _parse_progress_iso_dt(updated_iso) or _parse_progress_iso_dt(started_iso)
+        is_stale = False
+        if ref_dt is None:
+            is_stale = True
+        else:
+            age_s = (datetime.now(timezone.utc) - ref_dt).total_seconds()
+            if age_s > float(stale_after_s):
+                is_stale = True
+            else:
+                lock_held = _probe_mirror_sync_lock_held(sdir)
+                if lock_held is False and (
+                    out["phase"] in ("masking", "committing") or age_s > float(lock_grace_s)
+                ):
+                    is_stale = True
+        if is_stale:
+            out["state"] = "error"
+            out["phase"] = "error"
+            out["error_code"] = "sync_stale"
+
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -4244,11 +4725,117 @@ def sync_project_mirror(
     seed_entities: bool | None = None,
     extra_known_names: Iterable[str] = (),
     extra_known_orgs: Iterable[str] = (),
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    max_parallel_workers: int | None = None,
 ) -> MirrorSyncResult:
     """Synchronize `source_root -> mirror_root` incrementally with persistent pseudonymization."""
     started = time.monotonic()
+    started_at_iso = utc_now_iso()
     _validate_config_roots(config, require_source_exists=True)
     _ensure_dir_nofollow(config.state_dir, mode=0o700, label="state_dir")
+
+    progress_state: dict[str, Any] = {
+        "processed": 0,
+        "total": 0,
+        "last_write_mono": 0.0,
+    }
+
+    def _emit_progress(
+        state: str,
+        phase: str,
+        processed: int,
+        total: int,
+        *,
+        error_code: str = "",
+        force: bool = False,
+    ) -> None:
+        progress_state["processed"] = processed
+        progress_state["total"] = total
+        now_m = time.monotonic()
+        if (
+            not force
+            and (now_m - float(progress_state["last_write_mono"])) < MIRROR_SYNC_PROGRESS_THROTTLE_SECONDS
+        ):
+            return
+        prog = build_mirror_sync_progress(
+            state=state,
+            phase=phase,
+            processed_files=processed,
+            total_files=total,
+            percent=100 if (state == "idle" and phase == "done") else None,
+            started_at=started_at_iso,
+            updated_at=utc_now_iso(),
+            elapsed_s=max(0.0, now_m - started),
+            error_code=error_code,
+        )
+        write_mirror_sync_progress(config.state_dir, prog)
+        progress_state["last_write_mono"] = now_m
+        if progress_callback is not None:
+            try:
+                progress_callback(dict(prog))
+            except Exception:
+                pass
+
+    lock_fd = _acquire_mirror_sync_lock(config.state_dir)
+    sync_succeeded = False
+    sync_error_code = ""
+    try:
+        _emit_progress("syncing", "scanning", 0, 0, force=True)
+        res = _sync_project_mirror_locked(
+            config,
+            started=started,
+            force_full=force_full,
+            force_full_rebuild=force_full_rebuild,
+            prune_orphaned=prune_orphaned,
+            live_files=live_files,
+            encrypt_at_rest=encrypt_at_rest,
+            keystore=keystore,
+            aead_cls=aead_cls,
+            seed_entities=seed_entities,
+            extra_known_names=extra_known_names,
+            extra_known_orgs=extra_known_orgs,
+            emit_progress=_emit_progress,
+            max_parallel_workers=max_parallel_workers,
+        )
+        sync_succeeded = True
+        _emit_progress("idle", "done", res.scanned_files, res.scanned_files, force=True)
+        return res
+    except BaseException as exc:
+        sync_error_code = _classify_sync_error_code(exc)
+        raise
+    finally:
+        if not sync_succeeded:
+            try:
+                _emit_progress(
+                    "error",
+                    "error",
+                    int(progress_state["processed"]),
+                    int(progress_state["total"]),
+                    error_code=sync_error_code or "sync_failed",
+                    force=True,
+                )
+            except Exception:
+                pass
+        _release_mirror_sync_lock(lock_fd)
+
+
+def _sync_project_mirror_locked(
+    config: ProjectMirrorConfig,
+    *,
+    started: float,
+    force_full: bool,
+    force_full_rebuild: bool,
+    prune_orphaned: bool,
+    live_files: Mapping[str, str] | None,
+    encrypt_at_rest: bool,
+    keystore: MirrorKeyStore | None,
+    aead_cls: Any | None,
+    seed_entities: bool | None,
+    extra_known_names: Iterable[str],
+    extra_known_orgs: Iterable[str],
+    emit_progress: Callable[..., None],
+    max_parallel_workers: int | None,
+) -> MirrorSyncResult:
     git_dir = config.mirror_root / ".git"
     try:
         st_git = os.lstat(git_dir)
@@ -4281,6 +4868,7 @@ def sync_project_mirror(
     scanned_files = len(discovered)
     discovered_relpaths = [rel for rel, _, _ in discovered]
     discovered_set = set(discovered_relpaths)
+    emit_progress("syncing", "masking", 0, scanned_files, force=True)
 
     # 1b. Optional deterministic local entity seeding (git + markdown) with cached fingerprints.
     # Run BEFORE computing `cur_policy_fp` so newly seeded entities or `seed_entities=False`
@@ -4398,87 +4986,283 @@ def sync_project_mirror(
         extra_known_orgs=merged_orgs,
     )
 
-    # 2. Pre-build folder entity hints and consistent mirror filename/stem maps (`vault` profile).
-    known_entities: list[tuple[str, str]] = (
-        _extract_folder_entity_hints(discovered_relpaths) if config.profile == "vault" else []
-    )
-    used_mirror_relpaths: set[str] = set()
-    if not effective_force:
+    default_workers = min(MIRROR_PARALLEL_MAX_WORKERS, max(1, os.cpu_count() or 4))
+    if max_parallel_workers is None:
+        eff_workers = default_workers
+    else:
+        eff_workers = max(1, min(MIRROR_PARALLEL_MAX_WORKERS, int(max_parallel_workers)))
+
+    newmean_detector = session.get_newmean_detector() if eff_workers >= 2 else None
+    allow_dates = "DATE" not in session.config.disabled_mask_labels
+    allow_amounts = "AMOUNT" not in session.config.disabled_mask_labels
+    parallel_pool: ThreadPoolExecutor | None = None
+    if newmean_detector is not None and scanned_files >= 2:
+        # Warm up the redactor once on the main thread before spinning up worker threads.
+        newmean_detector._ensure_redactor()
+        parallel_pool = ThreadPoolExecutor(
+            max_workers=eff_workers,
+            thread_name_prefix="mirror-ner",
+        )
+
+    try:
+        # 2. Pre-build folder entity hints and consistent mirror filename/stem maps (`vault` profile).
+        known_entities: list[tuple[str, str]] = (
+            _extract_folder_entity_hints(discovered_relpaths) if config.profile == "vault" else []
+        )
+        used_mirror_relpaths: set[str] = set()
+        if not effective_force:
+            for rel in discovered_relpaths:
+                existing_mir = store.real_relpath_to_mirror_relpath.get(rel)
+                if existing_mir is not None:
+                    used_mirror_relpaths.add(existing_mir)
+
+        vault_seg_session = (
+            _build_vault_relpath_seg_session(session) if config.profile == "vault" else None
+        )
+        precomputed_seg_spans: dict[str, list[EntitySpan]] | None = None
+        if config.profile == "vault" and parallel_pool is not None and newmean_detector is not None:
+            unique_seg_texts: list[str] = []
+            seen_seg_texts: set[str] = set()
+            for rel in discovered_relpaths:
+                existing_mir = None if effective_force else store.real_relpath_to_mirror_relpath.get(rel)
+                if existing_mir is not None:
+                    continue
+                parts = rel.split("/")
+                for idx, part in enumerate(parts):
+                    stem = Path(part).stem if idx == len(parts) - 1 else part
+                    seg_text = _prepare_vault_relpath_seg_text(
+                        stem,
+                        custom_strip_terms=config.custom_strip_terms,
+                    )
+                    if seg_text not in seen_seg_texts:
+                        seen_seg_texts.add(seg_text)
+                        unique_seg_texts.append(seg_text)
+            if len(unique_seg_texts) >= 2:
+                def _detect_seg(seg_in: str) -> list[EntitySpan]:
+                    return newmean_detector.detect(
+                        seg_in,
+                        enable_date_detection=False,
+                        enable_amount_detection=False,
+                    )
+
+                seg_results = list(parallel_pool.map(_detect_seg, unique_seg_texts))
+                precomputed_seg_spans = dict(zip(unique_seg_texts, seg_results))
+
+        planned_mirror_relpath: dict[str, str] = {}
         for rel in discovered_relpaths:
-            existing_mir = store.real_relpath_to_mirror_relpath.get(rel)
-            if existing_mir is not None:
-                used_mirror_relpaths.add(existing_mir)
-
-    planned_mirror_relpath: dict[str, str] = {}
-    for rel in discovered_relpaths:
-        if config.profile == "code":
-            mir_rel = rel
-            used_mirror_relpaths.add(mir_rel)
-        else:
-            existing_mir = None if effective_force else store.real_relpath_to_mirror_relpath.get(rel)
-            if existing_mir is not None:
-                mir_rel = existing_mir
+            if config.profile == "code":
+                mir_rel = rel
+                used_mirror_relpaths.add(mir_rel)
             else:
-                mir_rel = _mask_vault_relpath(
-                    rel,
-                    session,
-                    known_entities=known_entities,
-                    custom_strip_terms=config.custom_strip_terms,
-                    used_mirror_relpaths=used_mirror_relpaths,
+                existing_mir = None if effective_force else store.real_relpath_to_mirror_relpath.get(rel)
+                if existing_mir is not None:
+                    mir_rel = existing_mir
+                else:
+                    mir_rel = _mask_vault_relpath(
+                        rel,
+                        session,
+                        known_entities=known_entities,
+                        custom_strip_terms=config.custom_strip_terms,
+                        used_mirror_relpaths=used_mirror_relpaths,
+                        seg_session=vault_seg_session,
+                        precomputed_seg_spans=precomputed_seg_spans,
+                    )
+            planned_mirror_relpath[rel] = mir_rel
+            store.real_relpath_to_mirror_relpath[rel] = mir_rel
+            store.mirror_relpath_to_real_relpath[mir_rel] = rel
+
+            real_stem = Path(rel).stem
+            mir_stem = Path(mir_rel).stem
+            if config.profile == "vault" and real_stem and mir_stem and real_stem != mir_stem:
+                store.real_stem_to_mirror_stem[real_stem] = mir_stem
+                store.mirror_stem_to_real_stem[mir_stem] = real_stem
+
+        # 3. Incremental sync of discovered files in bounded batches with optional parallel
+        #    `newmean_pii` pre-detection and 100% deterministic sequential vault/manifest/disk updates.
+        synced_files = 0
+        unchanged_files = 0
+        strict_excluded_count = 0
+        blocked_files: list[str] = []
+        entities_masked_counts: dict[str, int] = {}
+        permanent_strip_counts: dict[str, int] = {}
+        active_mirror_paths: set[str] = set()
+        processed_files = 0
+
+        for batch_start in range(0, scanned_files, MIRROR_PARALLEL_BATCH_SIZE):
+            batch = discovered[batch_start : batch_start + MIRROR_PARALLEL_BATCH_SIZE]
+            # Phase A: sequential stat-fast check, safe O_NOFOLLOW read, STRICT classification,
+            # and pure pre-Airlock text preparation (zero vault/store mutations).
+            batch_items: list[tuple[str, Any]] = []
+            mask_indices: list[int] = []
+            mask_texts: list[str] = []
+
+            for rel, src_path, st in batch:
+                mir_rel = planned_mirror_relpath[rel]
+                mir_path = config.mirror_root / mir_rel
+                prev = store.file_manifest.get(rel)
+                expected_mirror_mode = _mirror_file_mode_from_source(st.st_mode)
+
+                # Stat-fast unchanged check when not forcing a full rebuild.
+                # Self-heal legacy manifests whose `excluded_strict` entry lacks a valid `strict_reason`.
+                if (
+                    not effective_force
+                    and prev is not None
+                    and prev.get("mtime_ns") == st.st_mtime_ns
+                    and prev.get("size") == st.st_size
+                    and prev.get("mirror_relpath") == mir_rel
+                    and mir_rel not in dirty_mirror_paths
+                ):
+                    was_strict = bool(prev.get("excluded_strict", False))
+                    has_valid_reason = (
+                        not was_strict
+                        or (
+                            isinstance(prev.get("strict_reason"), str)
+                            and prev.get("strict_reason") in VALID_SENSITIVE_REASONS
+                        )
+                    )
+                    if has_valid_reason:
+                        if was_strict and not config.strict_stub_text:
+                            batch_items.append(("unchanged_strict_nostub", None))
+                            continue
+                        cur_mir_mode = _lstat_regular_file_mode_nofollow(
+                            mir_path,
+                            label=f"mirror file {mir_rel}",
+                        )
+                        if cur_mir_mode is not None:
+                            batch_items.append(
+                                (
+                                    "unchanged_existing",
+                                    (mir_rel, mir_path, was_strict, cur_mir_mode, expected_mirror_mode),
+                                )
+                            )
+                            continue
+
+                # Read source file safely (`O_NOFOLLOW`), skip binary files.
+                try:
+                    raw_bytes = _read_regular_file_nofollow(
+                        src_path,
+                        max_bytes=config.max_file_bytes,
+                        label=f"source file {rel}",
+                    )
+                except MirrorSecurityError:
+                    batch_items.append(("skip", None))
+                    continue
+
+                if b"\x00" in raw_bytes:
+                    batch_items.append(("skip", None))
+                    continue
+                try:
+                    raw_text = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    batch_items.append(("skip", None))
+                    continue
+
+                raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+                # Vault profile sensitivity classification & STRICT exclusion handling.
+                # Check hard-locked secret/credential files AND Hard-Floor content (secrets, IBANs,
+                # BSNs/SSNs, payment cards) UNCONDITIONALLY before sensitivity or allowlist checks
+                # so Hard-Floor files can NEVER be copied into a regular Frontier mirror.
+                is_hard_locked = False
+                has_hard_floor_content = False
+                strict_reason = ""
+                manual_override: Literal["sensitive", "normal", "none"] = "none"
+                if config.profile == "vault":
+                    is_hard_locked = _is_hard_locked_secret_file(
+                        rel,
+                        raw_text,
+                        src_path=src_path,
+                        source_root=config.source_root,
+                    )
+                    has_hard_floor_content = _has_hard_floor_secret_or_id(raw_text)
+                    if has_hard_floor_content:
+                        sensitivity = SensitivityLevel.STRICT
+                        strict_reason = "hard_floor_secret_blocked"
+                    elif is_hard_locked:
+                        sensitivity = SensitivityLevel.STRICT
+                        strict_reason = "hard_secret"
+                    else:
+                        sensitivity, strict_reason = classify_note_sensitivity_with_reason(rel, raw_text)
+                        manual_override = resolve_strict_override(
+                            rel,
+                            strict_allowlist=config.strict_allowlist,
+                            strict_additions=config.strict_additions,
+                        )
+                        if manual_override == "sensitive":
+                            if sensitivity != SensitivityLevel.STRICT:
+                                sensitivity = SensitivityLevel.STRICT
+                                strict_reason = "manual_sensitive"
+                            elif not strict_reason:
+                                strict_reason = "manual_sensitive"
+                else:
+                    sensitivity = SensitivityLevel.MEDIUM
+
+                is_strict_allowlisted = False
+                if config.profile == "vault" and (
+                    is_hard_locked or has_hard_floor_content or sensitivity == SensitivityLevel.STRICT
+                ):
+                    eligible_for_soft_override = (
+                        not is_hard_locked
+                        and not has_hard_floor_content
+                        and (manual_override == "normal" or not config.exclude_strict)
+                    )
+                    if eligible_for_soft_override:
+                        is_strict_allowlisted = manual_override == "normal"
+                    else:
+                        eff_strict_reason = (
+                            strict_reason if strict_reason in VALID_SENSITIVE_REASONS else "sensitive_content"
+                        )
+                        batch_items.append(
+                            (
+                                "strict_exclude",
+                                (rel, mir_rel, mir_path, st, raw_sha256, sensitivity, eff_strict_reason),
+                            )
+                        )
+                        continue
+
+                prepared = _prepare_mirror_mask_input(raw_text, config=config, relpath=rel)
+                item_idx = len(batch_items)
+                batch_items.append(
+                    (
+                        "mask",
+                        (
+                            rel,
+                            mir_rel,
+                            mir_path,
+                            st,
+                            raw_text,
+                            raw_sha256,
+                            expected_mirror_mode,
+                            sensitivity,
+                            is_strict_allowlisted,
+                            prepared,
+                        ),
+                    )
                 )
-        planned_mirror_relpath[rel] = mir_rel
-        store.real_relpath_to_mirror_relpath[rel] = mir_rel
-        store.mirror_relpath_to_real_relpath[mir_rel] = rel
+                mask_indices.append(item_idx)
+                mask_texts.append(prepared.stage3_safe)
 
-        real_stem = Path(rel).stem
-        mir_stem = Path(mir_rel).stem
-        if config.profile == "vault" and real_stem and mir_stem and real_stem != mir_stem:
-            store.real_stem_to_mirror_stem[real_stem] = mir_stem
-            store.mirror_stem_to_real_stem[mir_stem] = real_stem
+            # Phase B: parallel `newmean_pii` pre-detection for the non-STRICT text files in this batch.
+            precomputed_by_item_idx: dict[int, list[EntitySpan]] = {}
+            if parallel_pool is not None and newmean_detector is not None and len(mask_texts) >= 2:
+                def _detect_one(text_in: str) -> list[EntitySpan]:
+                    return newmean_detector.detect(
+                        text_in,
+                        enable_date_detection=allow_dates,
+                        enable_amount_detection=allow_amounts,
+                    )
 
-    # 3. Incremental sync of each discovered file.
-    synced_files = 0
-    unchanged_files = 0
-    strict_excluded_count = 0
-    blocked_files: list[str] = []
-    entities_masked_counts: dict[str, int] = {}
-    permanent_strip_counts: dict[str, int] = {}
-    active_mirror_paths: set[str] = set()
+                detected_results = list(parallel_pool.map(_detect_one, mask_texts))
+                for idx_pos, spans in zip(mask_indices, detected_results):
+                    precomputed_by_item_idx[idx_pos] = spans
 
-    for rel, src_path, st in discovered:
-        mir_rel = planned_mirror_relpath[rel]
-        mir_path = config.mirror_root / mir_rel
-        prev = store.file_manifest.get(rel)
-        expected_mirror_mode = _mirror_file_mode_from_source(st.st_mode)
-
-        # Stat-fast unchanged check when not forcing a full rebuild.
-        # Self-heal legacy manifests whose `excluded_strict` entry lacks a valid `strict_reason`.
-        if (
-            not effective_force
-            and prev is not None
-            and prev.get("mtime_ns") == st.st_mtime_ns
-            and prev.get("size") == st.st_size
-            and prev.get("mirror_relpath") == mir_rel
-            and mir_rel not in dirty_mirror_paths
-        ):
-            was_strict = bool(prev.get("excluded_strict", False))
-            has_valid_reason = (
-                not was_strict
-                or (
-                    isinstance(prev.get("strict_reason"), str)
-                    and prev.get("strict_reason") in VALID_SENSITIVE_REASONS
-                )
-            )
-            if has_valid_reason:
-                if was_strict and not config.strict_stub_text:
+            # Phase C: 100% deterministic sequential vault updates, leak guards, atomic writes & manifest.
+            for item_idx, (kind, payload_item) in enumerate(batch_items):
+                if kind == "unchanged_strict_nostub":
                     unchanged_files += 1
                     strict_excluded_count += 1
-                    continue
-                cur_mir_mode = _lstat_regular_file_mode_nofollow(
-                    mir_path,
-                    label=f"mirror file {mir_rel}",
-                )
-                if cur_mir_mode is not None:
+                elif kind == "unchanged_existing":
+                    mir_rel, mir_path, was_strict, cur_mir_mode, expected_mirror_mode = payload_item
                     if was_strict:
                         unchanged_files += 1
                         strict_excluded_count += 1
@@ -4492,145 +5276,106 @@ def sync_project_mirror(
                     else:
                         unchanged_files += 1
                     active_mirror_paths.add(mir_rel)
-                    continue
+                elif kind == "skip":
+                    skipped_files += 1
+                elif kind == "strict_exclude":
+                    rel, mir_rel, mir_path, st, raw_sha256, sensitivity, eff_strict_reason = payload_item
+                    strict_excluded_count += 1
+                    if config.strict_stub_text:
+                        _atomic_write_nofollow(
+                            mir_path,
+                            config.strict_stub_text.encode("utf-8"),
+                            file_mode=0o600,
+                            label=f"mirror stub {mir_rel}",
+                        )
+                        active_mirror_paths.add(mir_rel)
+                    else:
+                        _unlink_regular_file_nofollow(
+                            mir_path,
+                            stop_prune_at=config.mirror_root,
+                            label="strict mirror file",
+                        )
+                    store.file_manifest[rel] = {
+                        "mtime_ns": st.st_mtime_ns,
+                        "size": st.st_size,
+                        "sha256": raw_sha256,
+                        "mirror_relpath": mir_rel,
+                        "sensitivity": sensitivity.value,
+                        "excluded_strict": True,
+                        "strict_allowlisted": False,
+                        "strict_reason": eff_strict_reason,
+                    }
+                    synced_files += 1
+                elif kind == "mask":
+                    (
+                        rel,
+                        mir_rel,
+                        mir_path,
+                        st,
+                        raw_text,
+                        raw_sha256,
+                        expected_mirror_mode,
+                        sensitivity,
+                        is_strict_allowlisted,
+                        prepared,
+                    ) = payload_item
+                    # Mask and run fail-closed outbound leak check BEFORE writing to mirror_root.
+                    try:
+                        masked_text, ent_counts, perm_counts = _mask_content_for_mirror(
+                            raw_text,
+                            config=config,
+                            session=session,
+                            store=store,
+                            known_entities=known_entities,
+                            relpath=rel,
+                            prepared=prepared,
+                            precomputed_ner_spans=precomputed_by_item_idx.get(item_idx),
+                        )
+                    except AirlockSecurityError as exc:
+                        blocked_files.append(rel)
+                        warnings.append(
+                            f"Blocked file due to outbound leak guard: {sanitize_audit_text(str(exc), max_length=160)}"
+                        )
+                        processed_files += 1
+                        continue
 
-        # Read source file safely (`O_NOFOLLOW`), skip binary files.
-        try:
-            raw_bytes = _read_regular_file_nofollow(
-                src_path,
-                max_bytes=config.max_file_bytes,
-                label=f"source file {rel}",
-            )
-        except MirrorSecurityError:
-            skipped_files += 1
-            continue
-
-        if b"\x00" in raw_bytes:
-            skipped_files += 1
-            continue
-        try:
-            raw_text = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            skipped_files += 1
-            continue
-
-        raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-
-        # Vault profile sensitivity classification & STRICT exclusion handling.
-        # Check hard-locked secret/credential files AND Hard-Floor content (secrets, IBANs,
-        # BSNs/SSNs, payment cards) UNCONDITIONALLY before sensitivity or allowlist checks
-        # so Hard-Floor files can NEVER be copied into a regular Frontier mirror.
-        is_hard_locked = False
-        has_hard_floor_content = False
-        strict_reason = ""
-        manual_override: Literal["sensitive", "normal", "none"] = "none"
-        if config.profile == "vault":
-            is_hard_locked = _is_hard_locked_secret_file(
-                rel,
-                raw_text,
-                src_path=src_path,
-                source_root=config.source_root,
-            )
-            has_hard_floor_content = _has_hard_floor_secret_or_id(raw_text)
-            if has_hard_floor_content:
-                sensitivity = SensitivityLevel.STRICT
-                strict_reason = "hard_floor_secret_blocked"
-            elif is_hard_locked:
-                sensitivity = SensitivityLevel.STRICT
-                strict_reason = "hard_secret"
-            else:
-                sensitivity, strict_reason = classify_note_sensitivity_with_reason(rel, raw_text)
-                manual_override = resolve_strict_override(
-                    rel,
-                    strict_allowlist=config.strict_allowlist,
-                    strict_additions=config.strict_additions,
-                )
-                if manual_override == "sensitive":
-                    if sensitivity != SensitivityLevel.STRICT:
-                        sensitivity = SensitivityLevel.STRICT
-                        strict_reason = "manual_sensitive"
-                    elif not strict_reason:
-                        strict_reason = "manual_sensitive"
-        else:
-            sensitivity = SensitivityLevel.MEDIUM
-
-        is_strict_allowlisted = False
-        if config.profile == "vault" and (
-            is_hard_locked or has_hard_floor_content or sensitivity == SensitivityLevel.STRICT
-        ):
-            eligible_for_soft_override = (
-                not is_hard_locked
-                and not has_hard_floor_content
-                and (manual_override == "normal" or not config.exclude_strict)
-            )
-            if eligible_for_soft_override:
-                is_strict_allowlisted = manual_override == "normal"
-            else:
-                strict_excluded_count += 1
-                if config.strict_stub_text:
                     _atomic_write_nofollow(
                         mir_path,
-                        config.strict_stub_text.encode("utf-8"),
-                        file_mode=0o600,
-                        label=f"mirror stub {mir_rel}",
+                        masked_text.encode("utf-8"),
+                        file_mode=expected_mirror_mode,
+                        preserve_mtime_ns=st.st_mtime_ns,
+                        label=f"mirror file {mir_rel}",
                     )
                     active_mirror_paths.add(mir_rel)
-                else:
-                    _unlink_regular_file_nofollow(mir_path, stop_prune_at=config.mirror_root, label="strict mirror file")
-                eff_strict_reason = (
-                    strict_reason if strict_reason in VALID_SENSITIVE_REASONS else "sensitive_content"
-                )
-                store.file_manifest[rel] = {
-                    "mtime_ns": st.st_mtime_ns,
-                    "size": st.st_size,
-                    "sha256": raw_sha256,
-                    "mirror_relpath": mir_rel,
-                    "sensitivity": sensitivity.value,
-                    "excluded_strict": True,
-                    "strict_allowlisted": False,
-                    "strict_reason": eff_strict_reason,
-                }
-                synced_files += 1
-                continue
+                    synced_files += 1
+                    for k, v in ent_counts.items():
+                        entities_masked_counts[k] = entities_masked_counts.get(k, 0) + v
+                    for k, v in perm_counts.items():
+                        permanent_strip_counts[k] = permanent_strip_counts.get(k, 0) + v
 
-        # Mask and run fail-closed outbound leak check BEFORE writing to mirror_root.
-        try:
-            masked_text, ent_counts, perm_counts = _mask_content_for_mirror(
-                raw_text,
-                config=config,
-                session=session,
-                store=store,
-                known_entities=known_entities,
-                relpath=rel,
+                    store.file_manifest[rel] = {
+                        "mtime_ns": st.st_mtime_ns,
+                        "size": st.st_size,
+                        "sha256": raw_sha256,
+                        "mirror_relpath": mir_rel,
+                        "sensitivity": sensitivity.value,
+                        "excluded_strict": False,
+                        "strict_allowlisted": is_strict_allowlisted,
+                    }
+
+                processed_files += 1
+
+            # Persist batch progress (force after each batch when multi-batch, or throttled >= 0.3s).
+            emit_progress(
+                "syncing",
+                "masking",
+                processed_files,
+                scanned_files,
+                force=(scanned_files > MIRROR_PARALLEL_BATCH_SIZE),
             )
-        except AirlockSecurityError as exc:
-            blocked_files.append(rel)
-            warnings.append(f"Blocked file due to outbound leak guard: {sanitize_audit_text(str(exc), max_length=160)}")
-            continue
-
-        _atomic_write_nofollow(
-            mir_path,
-            masked_text.encode("utf-8"),
-            file_mode=expected_mirror_mode,
-            preserve_mtime_ns=st.st_mtime_ns,
-            label=f"mirror file {mir_rel}",
-        )
-        active_mirror_paths.add(mir_rel)
-        synced_files += 1
-        for k, v in ent_counts.items():
-            entities_masked_counts[k] = entities_masked_counts.get(k, 0) + v
-        for k, v in perm_counts.items():
-            permanent_strip_counts[k] = permanent_strip_counts.get(k, 0) + v
-
-        store.file_manifest[rel] = {
-            "mtime_ns": st.st_mtime_ns,
-            "size": st.st_size,
-            "sha256": raw_sha256,
-            "mirror_relpath": mir_rel,
-            "sensitivity": sensitivity.value,
-            "excluded_strict": False,
-            "strict_allowlisted": is_strict_allowlisted,
-        }
+    finally:
+        if parallel_pool is not None:
+            parallel_pool.shutdown(wait=True, cancel_futures=True)
 
     # 4. Delete mirror files whose source files were removed.
     deleted_files = 0
@@ -4714,6 +5459,7 @@ def sync_project_mirror(
     # right before committing so the unborn-HEAD window is minimized, any mid-sync failure
     # leaves the prior valid HEAD intact, and stale lockfiles / stray refs / non-standard
     # unborn branches are completely cleared before creating the fresh `mirror-base` commit.
+    emit_progress("syncing", "committing", scanned_files, scanned_files, force=True)
     if purge_git_history or (unborn_head and had_existing_git_dir):
         _reset_mirror_git_history(config.mirror_root)
         store.base_commit_sha = None
@@ -6237,7 +6983,7 @@ class MirrorProjectEntry:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "project_id": self.project_id,
             "source_root": self.source_root,
             "mirror_root": self.mirror_root,
@@ -6255,6 +7001,14 @@ class MirrorProjectEntry:
             "strict_excluded_count": self.strict_excluded_count,
             "blocked_files_count": self.blocked_files_count,
         }
+        if self.state_dir:
+            try:
+                sp = read_mirror_sync_progress(Path(self.state_dir))
+            except (MirrorSecurityError, OSError):
+                sp = None
+            if sp is not None:
+                out["sync_progress"] = sp
+        return out
 
 
 class MirrorProjectRegistry:
@@ -6471,6 +7225,7 @@ def onboard_project_mirror(
     seed_entities: bool = True,
     extra_known_names: Iterable[str] = (),
     extra_known_orgs: Iterable[str] = (),
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> MirrorOnboardReport:
     """Standard one-step onboarding routine to wrap any local repo or Obsidian vault in a masked mirror."""
     src_path = Path(source_root).expanduser()
@@ -6512,6 +7267,7 @@ def onboard_project_mirror(
         seed_entities=bool(seed_entities),
         extra_known_names=extra_known_names,
         extra_known_orgs=extra_known_orgs,
+        progress_callback=progress_callback,
     )
 
     sandbox_verified = False
@@ -8773,8 +9529,15 @@ __all__ = [
     "LocalStrictFallbackFn",
     "MIRROR_BRANCH_NAME",
     "MIRROR_MANIFEST_SCHEMA_VERSION",
+    "MIRROR_PARALLEL_BATCH_SIZE",
+    "MIRROR_PARALLEL_MAX_WORKERS",
     "MIRROR_REGISTRY_SCHEMA_VERSION",
     "MIRROR_STORE_SCHEMA_VERSION",
+    "MIRROR_SYNC_LOCK_FILENAME",
+    "MIRROR_SYNC_PROGRESS_FILENAME",
+    "MIRROR_SYNC_PROGRESS_MAX_BYTES",
+    "MIRROR_SYNC_PROGRESS_SCHEMA_VERSION",
+    "MIRROR_SYNC_PROGRESS_STALE_SECONDS",
     "MirrorApplyResult",
     "MirrorConflictError",
     "MirrorDiffReport",
@@ -8812,6 +9575,7 @@ __all__ = [
     "apply_mirror_diff",
     "apply_staged_proposal",
     "build_compact_mirror_map",
+    "build_mirror_sync_progress",
     "build_seatbelt_sandbox_profile",
     "classify_note_sensitivity",
     "classify_note_sensitivity_with_reason",
@@ -8828,10 +9592,12 @@ __all__ = [
     "inspect_mirror_diff",
     "migrate_pseudonym_store_encryption",
     "onboard_project_mirror",
+    "read_mirror_sync_progress",
     "reoverlay_staged_proposal",
     "resolve_strict_override",
     "run_in_masked_sandbox",
     "stage_mirror_diff_as_proposal",
     "stage_mirror_proposal",
     "sync_project_mirror",
+    "write_mirror_sync_progress",
 ]

@@ -512,7 +512,7 @@ def build_mirror_status_provider(
     root = Path(mirrors_root).expanduser() if mirrors_root is not None else default_mirrors_root()
 
     def _provider() -> dict[str, Any]:
-        from .core.masked_mirror import MirrorProjectRegistry  # noqa: PLC0415
+        from .core.masked_mirror import MirrorProjectRegistry, read_mirror_sync_progress  # noqa: PLC0415
 
         empty: dict[str, Any] = {"projects": [], "last_sync_at": "", "project_count": 0}
         registry_path = root / MirrorProjectRegistry.FILENAME
@@ -528,17 +528,27 @@ def build_mirror_status_provider(
             return empty
         projects: list[dict[str, Any]] = []
         for entry in reg.list_entries():
+            try:
+                sp = read_mirror_sync_progress(Path(entry.state_dir))
+            except Exception:
+                sp = None
+            eff_status = (
+                "syncing"
+                if (sp is not None and sp.get("state") == "syncing")
+                else ("ready" if entry.last_sync_at else "onboarded")
+            )
             projects.append(
                 {
                     "name": entry.project_id,
                     "project_id": entry.project_id,
                     "profile": entry.profile,
                     "mode": entry.mode,
-                    "status": "ready" if entry.last_sync_at else "onboarded",
+                    "status": eff_status,
                     "files": int(entry.files_synced),
                     "strict_excluded_count": int(entry.strict_excluded_count),
                     "blocked_files_count": int(entry.blocked_files_count),
                     "last_sync_at": entry.last_sync_at,
+                    "sync_progress": sp,
                 }
             )
         last_sync_at = max((str(p["last_sync_at"]) for p in projects if p["last_sync_at"]), default="")
@@ -1595,6 +1605,11 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
             mp.add_argument("--no-verify-sandbox", action="store_true", help="Skip live OS Seatbelt verification probe.")
             mp.add_argument("--no-seed", action="store_true", help="Disable automatic local entity seeding from git history and markdown files.")
             mp.add_argument(
+                "--background",
+                action="store_true",
+                help="Validate and pre-register the project, then run initial sync in a detached background process.",
+            )
+            mp.add_argument(
                 "--key-dir",
                 default=None,
                 help="Optional separated 0700 directory for KeyFileKeyStore on headless servers.",
@@ -2455,20 +2470,78 @@ def _run_dashboard(args: argparse.Namespace) -> int:
     return 0
 
 
+def _make_cli_mirror_progress_callback(
+    project_id: str,
+    *,
+    stream: Any | None = None,
+    min_total_files: int = 20,
+    throttle_s: float = 0.3,
+) -> Callable[[dict[str, Any]], None]:
+    """Return a progress callback that prints clean throttled updates strictly to `sys.stderr`."""
+    state: dict[str, Any] = {"last_mono": 0.0, "last_phase": ""}
+
+    def _on_progress(prog: dict[str, Any]) -> None:
+        out_stream = sys.stderr if stream is None else stream
+        total = int(prog.get("total_files", 0) or 0)
+        if total < min_total_files:
+            return
+        phase = str(prog.get("phase") or "")
+        processed = int(prog.get("processed_files", 0) or 0)
+        percent = int(prog.get("percent", 0) or 0)
+        elapsed_s = float(prog.get("elapsed_s", 0.0) or 0.0)
+        now = time.monotonic()
+
+        if phase == "masking":
+            if (
+                state["last_phase"] == "masking"
+                and processed < total
+                and (now - float(state["last_mono"])) < throttle_s
+            ):
+                return
+            line = f"Masking {project_id}: {processed:,} / {total:,} files ({percent}%, {elapsed_s:.1f}s)..."
+        elif phase == "committing":
+            if state["last_phase"] == "committing":
+                return
+            line = f"Committing {project_id}: {processed:,} / {total:,} files ({percent}%, {elapsed_s:.1f}s)..."
+        elif phase == "done":
+            if state["last_phase"] == "done":
+                return
+            line = f"Synced {project_id}: {total:,} / {total:,} files (100%, {elapsed_s:.1f}s)."
+        else:
+            return
+
+        state["last_mono"] = now
+        state["last_phase"] = phase
+        try:
+            print(line, file=out_stream, flush=True)
+        except OSError:
+            pass
+
+    return _on_progress
+
+
 def _run_mirror(args: argparse.Namespace) -> int:
     from .core.keystore import resolve_default_keystore  # noqa: PLC0415
     from .core.masked_mirror import (  # noqa: PLC0415
         MirrorProjectRegistry,
+        MirrorSecurityError,
         ProjectMirrorConfig,
         ProjectPseudonymStore,
+        _ensure_dir_nofollow,
+        _validate_config_roots,
         apply_mirror_diff,
+        build_mirror_sync_progress,
         count_mirror_git_pending_changes,
+        derive_safe_project_id,
+        detect_mirror_profile,
         has_plaintext_pseudonym_maps,
         inspect_mirror_diff,
         migrate_pseudonym_store_encryption,
         onboard_project_mirror,
+        read_mirror_sync_progress,
         run_in_masked_sandbox,
         sync_project_mirror,
+        write_mirror_sync_progress,
     )
 
     def _is_reg_nosym(p: Path) -> bool:
@@ -2560,6 +2633,109 @@ def _run_mirror(args: argparse.Namespace) -> int:
             if want_encrypt
             else None
         )
+        src_path = Path(args.target_path).expanduser()
+        reject_symlinks(src_path, error_cls=MirrorSecurityError, label="source_root")
+        if not src_path.is_dir():
+            raise ContractValidationError(f"source_root is not an existing directory: {src_path}")
+        reject_symlinks(mirrors_root, error_cls=MirrorSecurityError, label="mirrors_root")
+        eff_pid = (
+            args.project_id.strip()
+            if isinstance(args.project_id, str) and args.project_id.strip()
+            else derive_safe_project_id(src_path)
+        )
+
+        if bool(getattr(args, "background", False)):
+            auto_detected = args.profile == "auto"
+            resolved_profile = detect_mirror_profile(src_path) if auto_detected else args.profile
+            bg_cfg = ProjectMirrorConfig(
+                project_id=eff_pid,
+                source_root=src_path.resolve(),
+                mirror_root=mirrors_root / "worktrees" / eff_pid,
+                state_dir=mirrors_root / "state" / eff_pid,
+                profile=resolved_profile,
+                exclude_strict=exclude_strict,
+                strict_allowlist=strict_allowlist,
+                strict_additions=strict_additions,
+                custom_strip_terms=merged_strip,
+                seed_entities=not bool(getattr(args, "no_seed", False)),
+            )
+            _validate_config_roots(bg_cfg, require_source_exists=True)
+            _ensure_dir_nofollow(bg_cfg.state_dir, mode=0o700, label="state_dir")
+            reg_bg = MirrorProjectRegistry.load_or_create(mirrors_root)
+            entry_bg = reg_bg.upsert(bg_cfg, None)
+            reg_path_bg = reg_bg.save()
+            initial_progress = write_mirror_sync_progress(
+                bg_cfg.state_dir,
+                build_mirror_sync_progress(
+                    state="syncing",
+                    phase="scanning",
+                    processed_files=0,
+                    total_files=0,
+                ),
+            )
+            child_cmd: list[str] = [
+                sys.executable,
+                "-m",
+                "gateway.v2_cli",
+                "mirror",
+                "sync",
+                "--project",
+                bg_cfg.project_id,
+                "--mirrors-root",
+                str(mirrors_root),
+            ]
+            raw_settings_arg = getattr(args, "settings_path", None)
+            if raw_settings_arg is not None and str(raw_settings_arg).strip():
+                child_cmd.extend(["--settings-path", str(raw_settings_arg).strip()])
+            if key_dir_arg is not None:
+                child_cmd.extend(["--key-dir", str(key_dir_arg)])
+            if bool(args.include_strict):
+                child_cmd.append("--include-strict")
+            if bool(getattr(args, "no_seed", False)):
+                child_cmd.append("--no-seed")
+            try:
+                proc = subprocess.Popen(
+                    child_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            except OSError:
+                try:
+                    write_mirror_sync_progress(
+                        bg_cfg.state_dir,
+                        build_mirror_sync_progress(
+                            state="error",
+                            phase="error",
+                            processed_files=0,
+                            total_files=0,
+                            error_code="spawn_failed",
+                        ),
+                    )
+                except Exception:
+                    pass
+                raise
+            bg_out = {
+                "ok": True,
+                "accepted": True,
+                "background": True,
+                "pid": int(proc.pid),
+                "project": entry_bg.to_dict(),
+                "profile_auto_detected": auto_detected,
+                "registry_path": str(reg_path_bg),
+                "sync_progress": initial_progress,
+            }
+            if args.json:
+                print(json.dumps(bg_out, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"Started background mirror sync for `{bg_cfg.project_id}` ({bg_cfg.profile}, pid={proc.pid}). "
+                    f"Track live progress in the Dashboard or via `privacy-kit mirror status --project {bg_cfg.project_id}`."
+                )
+            return 0
+
         rep = onboard_project_mirror(
             args.target_path,
             mirrors_root=mirrors_root,
@@ -2573,6 +2749,7 @@ def _run_mirror(args: argparse.Namespace) -> int:
             encrypt_at_rest=want_encrypt,
             keystore=onboard_ks,
             seed_entities=not bool(getattr(args, "no_seed", False)),
+            progress_callback=_make_cli_mirror_progress_callback(eff_pid),
         )
         print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2) if args.json else rep.format_markdown())
         return 0
@@ -2602,11 +2779,23 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 include_strict_flag=bool(args.include_strict),
             )
             ks = _lazy_keystore_for(cfg.state_dir)
+            want_enc_sync = ks is not None
+            if (
+                not want_enc_sync
+                and not _is_reg_nosym(cfg.state_dir / ProjectPseudonymStore.FILENAME)
+                and not _is_reg_nosym(cfg.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME)
+                and cc_settings is not None
+                and cc_settings.encrypt_pseudonym_maps
+            ):
+                ks = resolve_default_keystore(key_file_dir=key_dir_arg, state_dir=cfg.state_dir)
+                want_enc_sync = True
             res = sync_project_mirror(
                 cfg,
                 force_full=bool(args.force),
+                encrypt_at_rest=want_enc_sync,
                 keystore=ks,
                 seed_entities=False if no_seed_flag else cfg.seed_entities,
+                progress_callback=_make_cli_mirror_progress_callback(cfg.project_id),
             )
             reg.upsert(cfg, res)
             results.append(res.to_dict())
@@ -2761,12 +2950,24 @@ def _run_mirror(args: argparse.Namespace) -> int:
             include_strict_flag=bool(args.include_strict),
         )
         ks = _lazy_keystore_for(sync_cfg.state_dir)
+        want_enc_sync = ks is not None
+        if (
+            not want_enc_sync
+            and not _is_reg_nosym(sync_cfg.state_dir / ProjectPseudonymStore.FILENAME)
+            and not _is_reg_nosym(sync_cfg.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME)
+            and cc_settings is not None
+            and cc_settings.encrypt_pseudonym_maps
+        ):
+            ks = resolve_default_keystore(key_file_dir=key_dir_arg, state_dir=sync_cfg.state_dir)
+            want_enc_sync = True
         no_seed_flag = bool(getattr(args, "no_seed", False))
         res = sync_project_mirror(
             sync_cfg,
             force_full=bool(args.force),
+            encrypt_at_rest=want_enc_sync,
             keystore=ks,
             seed_entities=False if no_seed_flag else sync_cfg.seed_entities,
+            progress_callback=_make_cli_mirror_progress_callback(sync_cfg.project_id),
         )
         reg.upsert(sync_cfg, res)
         reg.save()
@@ -2774,9 +2975,15 @@ def _run_mirror(args: argparse.Namespace) -> int:
         return 0
     if action == "status":
         try:
+            sp_status = read_mirror_sync_progress(cfg.state_dir)
+        except (MirrorSecurityError, OSError):
+            sp_status = None
+        try:
             manifest = ProjectPseudonymStore.load_manifest(cfg.state_dir, cfg.project_id)
         except FileNotFoundError:
             data: dict[str, Any] = {"project_id": cfg.project_id, "initialized": False}
+            if sp_status is not None:
+                data["sync_progress"] = sp_status
         else:
             is_encrypted = bool(manifest.get("encrypted", False))
             pending_diffs: int | None
@@ -2796,6 +3003,8 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 "pending_diff_files": pending_diffs,
                 "mirror_root": str(cfg.mirror_root),
             }
+            if sp_status is not None:
+                data["sync_progress"] = sp_status
         print(json.dumps(data, ensure_ascii=False, indent=2) if args.json else f"Mirror {data['project_id']}: initialized={data['initialized']} encrypted={data.get('encrypted', False)} tracked={data.get('tracked_files', 0)} pending_diffs={data.get('pending_diff_files', 'unknown')}")
         return 0
     if action == "diff":

@@ -4702,5 +4702,166 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                 self.assertEqual(rc_svc_empty, 2)
 
 
+class MirrorProgressAndBackgroundCliTests(unittest.TestCase):
+    """Tests for CLI foreground stderr progress and `--background` mirror onboarding."""
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        import contextlib
+        from gateway.v2_cli import main
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = main(argv)
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_foreground_onboard_and_sync_emit_stderr_progress_without_stdout_json_pollution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "code_repo"
+            src.mkdir()
+            # 24 files (>= 20 threshold) so stderr progress activates.
+            for i in range(24):
+                (src / f"mod_{i:02d}.py").write_text(
+                    f"def fn_{i}():\n    return {i}\n",
+                    encoding="utf-8",
+                )
+            mirrors_root = root / "mirrors"
+
+            rc_onb, out_onb, err_onb = self._run_cli([
+                "mirror", "onboard", str(src),
+                "--mirrors-root", str(mirrors_root),
+                "--settings-path", ":memory:",
+                "--project-id", "cli-prog",
+                "--profile", "code",
+                "--no-verify-sandbox",
+                "--no-seed",
+                "--json",
+            ])
+            self.assertEqual(rc_onb, 0, err_onb)
+            # stdout MUST remain pure JSON (zero progress bar pollution!)
+            parsed_onb = json.loads(out_onb)
+            self.assertEqual(parsed_onb["project"]["project_id"], "cli-prog")
+            self.assertEqual(parsed_onb["sync"]["scanned_files"], 24)
+            # stderr MUST contain clean progress updates
+            self.assertIn("cli-prog", err_onb)
+            self.assertIn("24 / 24", err_onb)
+
+            rc_sync, out_sync, err_sync = self._run_cli([
+                "mirror", "sync",
+                "--project", "cli-prog",
+                "--mirrors-root", str(mirrors_root),
+                "--settings-path", ":memory:",
+                "--force",
+                "--no-seed",
+                "--json",
+            ])
+            self.assertEqual(rc_sync, 0, err_sync)
+            parsed_sync = json.loads(out_sync)
+            self.assertEqual(parsed_sync["project_id"], "cli-prog")
+            self.assertEqual(parsed_sync["scanned_files"], 24)
+            self.assertIn("cli-prog", err_sync)
+            self.assertIn("24 / 24", err_sync)
+
+    def test_onboard_background_validates_fail_closed_preregisters_and_spawns_detached(self) -> None:
+        import subprocess
+        from gateway.core.masked_mirror import (
+            MIRROR_SYNC_PROGRESS_FILENAME,
+            MirrorProjectRegistry,
+            read_mirror_sync_progress,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "bg_repo"
+            src.mkdir()
+            (src / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            mirrors_root = root / "mirrors"
+
+            # 1. Fail-closed synchronous validation: missing source dir MUST NOT spawn subprocess!
+            with mock.patch("gateway.v2_cli.subprocess.Popen") as popen_bad:
+                rc_bad, _, _ = self._run_cli([
+                    "mirror", "onboard", str(root / "does_not_exist"),
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", ":memory:",
+                    "--background",
+                ])
+                self.assertEqual(rc_bad, 2)
+                popen_bad.assert_not_called()
+
+            # 2. Invalid project_id MUST fail closed synchronously before spawning!
+            with mock.patch("gateway.v2_cli.subprocess.Popen") as popen_bad_pid:
+                rc_bad_pid, _, _ = self._run_cli([
+                    "mirror", "onboard", str(src),
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", ":memory:",
+                    "--project-id", "../escape",
+                    "--background",
+                ])
+                self.assertEqual(rc_bad_pid, 2)
+                popen_bad_pid.assert_not_called()
+
+            # 3. Valid --background onboard pre-registers, writes 0600 sync_progress.json, spawns detached!
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 42424
+            with mock.patch("gateway.v2_cli.subprocess.Popen", return_value=fake_proc) as popen_ok:
+                rc_ok, out_ok, err_ok = self._run_cli([
+                    "mirror", "onboard", str(src),
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", ":memory:",
+                    "--project-id", "bg-demo",
+                    "--profile", "code",
+                    "--no-seed",
+                    "--background",
+                    "--json",
+                ])
+                self.assertEqual(rc_ok, 0, err_ok)
+                popen_ok.assert_called_once()
+                call_args, call_kwargs = popen_ok.call_args
+                argv_spawned = call_args[0]
+                self.assertEqual(argv_spawned[:6], [sys.executable, "-m", "gateway.v2_cli", "mirror", "sync", "--project"])
+                self.assertIn("bg-demo", argv_spawned)
+                self.assertIn("--mirrors-root", argv_spawned)
+                self.assertIn("--no-seed", argv_spawned)
+                self.assertNotIn("shell", call_kwargs)
+                self.assertTrue(call_kwargs.get("start_new_session"))
+                self.assertEqual(call_kwargs.get("stdin"), subprocess.DEVNULL)
+                self.assertEqual(call_kwargs.get("stdout"), subprocess.DEVNULL)
+                self.assertEqual(call_kwargs.get("stderr"), subprocess.DEVNULL)
+
+            payload = json.loads(out_ok)
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["accepted"])
+            self.assertTrue(payload["background"])
+            self.assertEqual(payload["pid"], 42424)
+            self.assertEqual(payload["sync_progress"]["state"], "syncing")
+            self.assertEqual(payload["sync_progress"]["phase"], "scanning")
+
+            # Verify pre-registration in projects.json + 0600 sync_progress.json on disk
+            reg = MirrorProjectRegistry.load_or_create(mirrors_root)
+            entry = reg.get("bg-demo")
+            self.assertIsNotNone(entry)
+            assert entry is not None
+            prog_file = Path(entry.state_dir) / MIRROR_SYNC_PROGRESS_FILENAME
+            self.assertEqual(stat.S_IMODE(os.lstat(prog_file).st_mode), 0o600)
+            sp = read_mirror_sync_progress(Path(entry.state_dir))
+            self.assertIsNotNone(sp)
+            assert sp is not None
+            self.assertEqual(sp["state"], "syncing")
+
+            # Verify `mirror status --json` exposes sync_progress cleanly
+            rc_st, out_st, err_st = self._run_cli([
+                "mirror", "status",
+                "--project", "bg-demo",
+                "--mirrors-root", str(mirrors_root),
+                "--settings-path", ":memory:",
+                "--json",
+            ])
+            self.assertEqual(rc_st, 0, err_st)
+            st_obj = json.loads(out_st)
+            self.assertEqual(st_obj["project_id"], "bg-demo")
+            self.assertEqual(st_obj["sync_progress"]["state"], "syncing")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2162,43 +2162,47 @@ class NewmeanPiiSpanDetector:
         }
         self._redactor = redactor
         self._redactor_factory = redactor_factory
+        self._init_lock = threading.Lock()
 
     def _ensure_redactor(self) -> Any:
         if self._redactor is not None:
             return self._redactor
-        if self._redactor_factory is not None:
-            self._redactor = self._redactor_factory()
-            return self._redactor
-        try:
-            import newmean_pii  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise OptionalDependencyError(
-                "Optional dependency 'newmean_pii' is required for NewmeanPiiSpanDetector. "
-                "Install it explicitly (e.g., `pip install newmean-pii`) or use HeuristicEntityDetector."
-            ) from exc
+        with self._init_lock:
+            if self._redactor is not None:
+                return self._redactor
+            if self._redactor_factory is not None:
+                self._redactor = self._redactor_factory()
+                return self._redactor
+            try:
+                import newmean_pii  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise OptionalDependencyError(
+                    "Optional dependency 'newmean_pii' is required for NewmeanPiiSpanDetector. "
+                    "Install it explicitly (e.g., `pip install newmean-pii`) or use HeuristicEntityDetector."
+                ) from exc
 
-        create_fn = getattr(newmean_pii, "create_redactor", None)
-        if not callable(create_fn):
-            raise OptionalDependencyError(
-                "Installed 'newmean_pii' package does not expose callable 'create_redactor'."
-            )
-        kwargs: dict[str, Any] = {
-            "size": self.size,
-            "sensitivity": self.sensitivity,
-        }
-        try:
-            sig = inspect.signature(create_fn)
-            params = sig.parameters
-        except (TypeError, ValueError):
-            params = {}
-        if "include_level2" in params:
-            kwargs["include_level2"] = self.include_level2
-        elif not self.include_level2:
-            level1_labels = getattr(newmean_pii, "LEVEL1_LABELS", None)
-            if level1_labels is not None and "labels" in params:
-                kwargs["labels"] = level1_labels
-        self._redactor = create_fn(**kwargs)
-        return self._redactor
+            create_fn = getattr(newmean_pii, "create_redactor", None)
+            if not callable(create_fn):
+                raise OptionalDependencyError(
+                    "Installed 'newmean_pii' package does not expose callable 'create_redactor'."
+                )
+            kwargs: dict[str, Any] = {
+                "size": self.size,
+                "sensitivity": self.sensitivity,
+            }
+            try:
+                sig = inspect.signature(create_fn)
+                params = sig.parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "include_level2" in params:
+                kwargs["include_level2"] = self.include_level2
+            elif not self.include_level2:
+                level1_labels = getattr(newmean_pii, "LEVEL1_LABELS", None)
+                if level1_labels is not None and "labels" in params:
+                    kwargs["labels"] = level1_labels
+            self._redactor = create_fn(**kwargs)
+            return self._redactor
 
     @staticmethod
     def _extract_span_fields(raw_item: Any) -> tuple[int, int, str, float] | None:
@@ -2318,6 +2322,56 @@ class NewmeanPiiSpanDetector:
         return _resolve_overlapping_spans(spans)
 
 
+def _validate_precomputed_ner_spans(
+    text: str,
+    precomputed_ner_spans: Sequence[EntitySpan],
+) -> list[EntitySpan]:
+    """Fail-closed validation that precomputed NER spans match the exact input text."""
+    text_len = len(text)
+    validated: list[EntitySpan] = []
+    for sp in precomputed_ner_spans:
+        if not isinstance(sp, EntitySpan):
+            raise ValueError("precomputed_ner_spans entries must be EntitySpan instances.")
+        if sp.start < 0 or sp.end <= sp.start or sp.end > text_len:
+            raise ValueError(
+                f"precomputed_ner_spans bounds ({sp.start}, {sp.end}) out of range for text of length {text_len}."
+            )
+        if text[sp.start : sp.end] != sp.text:
+            raise ValueError("precomputed_ner_spans text does not match the exact input text.")
+        validated.append(sp)
+    return validated
+
+
+def _filter_precomputed_ner_spans(
+    spans: Sequence[EntitySpan],
+    *,
+    enable_date_detection: bool,
+    enable_amount_detection: bool,
+    enable_person_detection: bool,
+) -> list[EntitySpan]:
+    filtered: list[EntitySpan] = []
+    for sp in spans:
+        if sp.label == "DATE" and not enable_date_detection:
+            continue
+        if sp.label == "AMOUNT" and not enable_amount_detection:
+            continue
+        if sp.label == "PERSON" and not enable_person_detection:
+            continue
+        filtered.append(sp)
+    return filtered
+
+
+def _find_newmean_detector(detector: EntityDetector) -> NewmeanPiiSpanDetector | None:
+    if isinstance(detector, NewmeanPiiSpanDetector):
+        return detector
+    if isinstance(detector, CompositeEntityDetector):
+        for child in detector.detectors:
+            found = _find_newmean_detector(child)
+            if found is not None:
+                return found
+    return None
+
+
 class CompositeEntityDetector:
     """Combines multiple ``EntityDetector`` implementations deterministically.
 
@@ -2343,12 +2397,35 @@ class CompositeEntityDetector:
         extra_known_orgs: Iterable[str] = (),
         enable_encoded_scanner: bool = True,
         enable_newmean_pii: bool = True,
+        precomputed_ner_spans: Sequence[EntitySpan] | None = None,
     ) -> list[EntitySpan]:
+        validated_precomputed = (
+            _validate_precomputed_ner_spans(text, precomputed_ner_spans)
+            if precomputed_ner_spans is not None
+            else None
+        )
         all_spans: list[EntitySpan] = []
+        used_precomputed = False
         for det in self.detectors:
-            if not enable_newmean_pii and isinstance(det, NewmeanPiiSpanDetector):
-                continue
+            if isinstance(det, NewmeanPiiSpanDetector):
+                if not enable_newmean_pii:
+                    continue
+                if validated_precomputed is not None:
+                    if not used_precomputed:
+                        all_spans.extend(
+                            _filter_precomputed_ner_spans(
+                                validated_precomputed,
+                                enable_date_detection=enable_date_detection,
+                                enable_amount_detection=enable_amount_detection,
+                                enable_person_detection=enable_person_detection,
+                            )
+                        )
+                        used_precomputed = True
+                    continue
             if isinstance(det, CompositeEntityDetector):
+                pass_pre = validated_precomputed if (validated_precomputed is not None and not used_precomputed) else None
+                if pass_pre is not None and _find_newmean_detector(det) is not None:
+                    used_precomputed = True
                 all_spans.extend(
                     det.detect(
                         text,
@@ -2361,6 +2438,7 @@ class CompositeEntityDetector:
                         extra_known_orgs=extra_known_orgs,
                         enable_encoded_scanner=enable_encoded_scanner,
                         enable_newmean_pii=enable_newmean_pii,
+                        precomputed_ner_spans=pass_pre,
                     )
                 )
             elif isinstance(det, HeuristicEntityDetector):
@@ -2387,6 +2465,15 @@ class CompositeEntityDetector:
                 if not enable_person_detection:
                     sub_spans = [sp for sp in sub_spans if sp.label != "PERSON"]
                 all_spans.extend(sub_spans)
+        if validated_precomputed is not None and enable_newmean_pii and not used_precomputed:
+            all_spans.extend(
+                _filter_precomputed_ner_spans(
+                    validated_precomputed,
+                    enable_date_detection=enable_date_detection,
+                    enable_amount_detection=enable_amount_detection,
+                    enable_person_detection=enable_person_detection,
+                )
+            )
         return _resolve_overlapping_spans(all_spans)
 
 
@@ -4473,6 +4560,20 @@ class AirlockSession:
             return base_index
         return KnownPiiIndex._from_ranked(tuple(overlay), base=base_index)
 
+    def get_newmean_detector(self) -> NewmeanPiiSpanDetector | None:
+        """Return the active `NewmeanPiiSpanDetector` for this session when enabled and available."""
+        if not self.config.newmean_pii_enabled:
+            return None
+        if (
+            not self._custom_detector
+            and isinstance(self.detector, HeuristicEntityDetector)
+            and _is_newmean_pii_available()
+        ):
+            self.detector = CompositeEntityDetector(
+                [self._heuristic_detector, NewmeanPiiSpanDetector()]
+            )
+        return _find_newmean_detector(self.detector)
+
     def mask(
         self,
         text: str,
@@ -4480,6 +4581,7 @@ class AirlockSession:
         known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
         domain: str | None = None,
         preserve_code_syntax: bool | None = None,
+        precomputed_ner_spans: Sequence[EntitySpan] | None = None,
     ) -> MaskResult:
         """Mask outbound text into session-scoped typed tokens."""
         del domain
@@ -4487,6 +4589,12 @@ class AirlockSession:
         disabled_labels = set(self.config.disabled_mask_labels)
         allow_dates = "DATE" not in disabled_labels
         allow_amounts = "AMOUNT" not in disabled_labels
+        allow_persons = "PERSON" not in disabled_labels
+        validated_precomputed = (
+            _validate_precomputed_ner_spans(text, precomputed_ner_spans)
+            if precomputed_ner_spans is not None
+            else None
+        )
 
         if (
             not self._custom_detector
@@ -4505,11 +4613,14 @@ class AirlockSession:
                 enable_date_detection=allow_dates,
                 enable_amount_detection=allow_amounts,
                 preserve_code_syntax=eff_code,
-                enable_person_detection=("PERSON" not in disabled_labels),
+                enable_person_detection=allow_persons,
                 extra_known_names=self.config.extra_known_names,
                 extra_known_orgs=self.config.extra_known_orgs,
                 enable_encoded_scanner=False,
                 enable_newmean_pii=self.config.newmean_pii_enabled,
+                precomputed_ner_spans=(
+                    validated_precomputed if self.config.newmean_pii_enabled else None
+                ),
             )
         elif isinstance(self.detector, HeuristicEntityDetector):
             detected = self.detector.detect(
@@ -4518,11 +4629,23 @@ class AirlockSession:
                 enable_date_detection=allow_dates,
                 enable_amount_detection=allow_amounts,
                 preserve_code_syntax=eff_code,
-                enable_person_detection=("PERSON" not in disabled_labels),
+                enable_person_detection=allow_persons,
                 extra_known_names=self.config.extra_known_names,
                 extra_known_orgs=self.config.extra_known_orgs,
                 enable_encoded_scanner=False,
             )
+            if validated_precomputed is not None and self.config.newmean_pii_enabled:
+                detected = _resolve_overlapping_spans(
+                    [
+                        *detected,
+                        *_filter_precomputed_ner_spans(
+                            validated_precomputed,
+                            enable_date_detection=allow_dates,
+                            enable_amount_detection=allow_amounts,
+                            enable_person_detection=allow_persons,
+                        ),
+                    ]
+                )
         elif isinstance(self.detector, NewmeanPiiSpanDetector) and not self.config.newmean_pii_enabled:
             detected = self._heuristic_detector.detect(
                 text,
@@ -4530,10 +4653,19 @@ class AirlockSession:
                 enable_date_detection=allow_dates,
                 enable_amount_detection=allow_amounts,
                 preserve_code_syntax=eff_code,
-                enable_person_detection=("PERSON" not in disabled_labels),
+                enable_person_detection=allow_persons,
                 extra_known_names=self.config.extra_known_names,
                 extra_known_orgs=self.config.extra_known_orgs,
                 enable_encoded_scanner=False,
+            )
+        elif isinstance(self.detector, NewmeanPiiSpanDetector) and validated_precomputed is not None:
+            detected = _resolve_overlapping_spans(
+                _filter_precomputed_ner_spans(
+                    validated_precomputed,
+                    enable_date_detection=allow_dates,
+                    enable_amount_detection=allow_amounts,
+                    enable_person_detection=allow_persons,
+                )
             )
         else:
             detected = self.detector.detect(
@@ -4542,6 +4674,18 @@ class AirlockSession:
                 enable_date_detection=allow_dates,
                 enable_amount_detection=allow_amounts,
             )
+            if validated_precomputed is not None:
+                detected = _resolve_overlapping_spans(
+                    [
+                        *detected,
+                        *_filter_precomputed_ner_spans(
+                            validated_precomputed,
+                            enable_date_detection=allow_dates,
+                            enable_amount_detection=allow_amounts,
+                            enable_person_detection=allow_persons,
+                        ),
+                    ]
+                )
         vault_spans = self._find_known_vault_spans(text)
         merged = _resolve_overlapping_spans([*detected, *vault_spans])
 
