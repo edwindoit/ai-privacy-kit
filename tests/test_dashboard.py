@@ -591,6 +591,9 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         )
         self.assertRegex(_DASHBOARD_CSS, r"\.num \{[^}]*background: var\(--accent-soft\); color: var\(--accent\);")
         self.assertRegex(_DASHBOARD_CSS, r"\.num\.now,[^{]*\{ background: var\(--accent\); color: var\(--accent-ink\); \}")
+        # In the stage bar the active stage is a solid pill, so its number is inverted.
+        self.assertIn('.stage-nav a[aria-current="true"] { background: var(--accent); color: var(--accent-ink); }', _DASHBOARD_CSS)
+        self.assertIn('.stage-nav a[aria-current="true"] .num { background: var(--accent-ink); color: var(--accent); }', _DASHBOARD_CSS)
 
     def test_palette_is_readable_in_both_themes_and_each_hue_has_one_meaning(self) -> None:
         def tokens(selector: str) -> dict[str, str]:
@@ -609,18 +612,21 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
         light = tokens(":root")
         dark = {**light, **tokens(':root[data-theme="dark"]')}
-        self.assertEqual((light["--accent"], light["--good"], light["--info"], light["--ask"]), ("#58489c", "#17996a", "#5e658a", "#8a5b1c"))
-        self.assertEqual((dark["--accent"], dark["--good"], dark["--info"], dark["--ask"]), ("#b8adf2", "#45c08a", "#9fa6c9", "#d9ae74"))
+        self.assertEqual((light["--accent"], light["--good"], light["--info"], light["--ask"]), ("#3b1782", "#085e40", "#2f2b52", "#653803"))
+        self.assertEqual((dark["--accent"], dark["--good"], dark["--info"], dark["--ask"]), ("#d1bcff", "#5ee6a9", "#d0cce3", "#ffd08a"))
         for theme in (light, dark):
             pairs = [(ink, paper) for ink in ("--text", "--muted", "--accent") for paper in ("--bg", "--surface", "--surface-2", "--accent-soft")]
             pairs += [(ink, paper) for ink in ("--good-ink", "--info", "--ask", "--danger") for paper in ("--bg", "--surface")]
-            pairs += [("--good-ink", "--good-soft"), ("--info", "--info-soft"), ("--info", "--surface-2"), ("--ask", "--ask-soft"), ("--ask", "--surface-2"), ("--accent-ink", "--accent"), ("--surface", "--danger"), ("--tape-ink", "--tape")]
+            pairs += [("--info", "--info-soft"), ("--info", "--surface-2"), ("--ask", "--ask-soft"), ("--ask", "--surface-2"), ("--accent-ink", "--accent"), ("--accent-ink", "--accent-hover"), ("--surface", "--danger"), ("--tape-ink", "--tape")]
             for ink, paper in pairs:
-                self.assertGreaterEqual(contrast(rgb(theme[ink]), rgb(theme[paper])), 4.5, f"{theme[ink]} {ink} on {paper}")
-            for mark in ("--good", "--off"):  # Dots, icons and switches are not text.
+                self.assertGreaterEqual(contrast(rgb(theme[ink]), rgb(theme[paper])), 7.0, f"{theme[ink]} {ink} on {paper}")  # AAA
+            self.assertGreaterEqual(contrast(rgb(theme["--good-ink"]), rgb(theme["--good-soft"])), 4.5)  # A green badge is AA.
+            self.assertGreaterEqual(contrast(rgb(theme["--knob"]), rgb(theme["--off"])), 3.0)
+            self.assertGreaterEqual(contrast(rgb(theme["--knob"]), rgb(theme["--accent"])), 3.0)
+            for mark in ("--good", "--off", "--edge", "--wire", "--frame"):  # Dots, icons, switches and map lines are not text.
                 self.assertGreaterEqual(contrast(rgb(theme[mark]), rgb(theme["--surface"])), 3.0, mark)
             tint = [0.1 * d + 0.9 * s for d, s in zip(rgb(theme["--danger"]), rgb(theme["--surface"]))]  # `.b-bad`
-            self.assertGreaterEqual(contrast(rgb(theme["--danger"]), tint), 4.5)
+            self.assertGreaterEqual(contrast(rgb(theme["--danger"]), tint), 7.0)
         # Red is only for a failed check and a button that you cannot undo. Green text always uses the readable green.
         rules = re.findall(r"([^{}]+)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", _DASHBOARD_CSS, flags=re.S))
         self.assertEqual({s.strip() for s, body in rules if "var(--danger)" in body}, {".b-bad", ".checks .bad .i", ".btn-danger, .btn-danger:hover"})
