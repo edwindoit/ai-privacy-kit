@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -6760,6 +6761,181 @@ class PrivacyMcpReadDocumentAndExtendedTableTests(unittest.TestCase):
                 r_pg = handlers.call_tool("read_document", bad_args)
                 self.assertTrue(r_pg.is_error)
                 self.assertEqual(r_pg.error_code, "invalid_params")
+
+
+class TestVanillaTeeVisionWiring(unittest.TestCase):
+    """Verify Verified E2EE TEE vision wiring in PrivacyMcpHandlers._get_vision_reader()."""
+
+    def _write_key(self, path: Path, content: str = "synthetic-tee-key-12345") -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (content + "\n").encode("utf-8"))
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        return path
+
+    def test_tinfoil_maple_and_custom_tee_prepended_before_local_vision(self) -> None:
+        from gateway.core.privacy_mcp import is_tee_vision_allowed
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td).resolve()
+            tinfoil_key = self._write_key(fake_home / ".config" / "tinfoil" / "api-key")
+            maple_key = self._write_key(fake_home / ".config" / "maple" / "api-key")
+
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                # 1. Tinfoil default (vanilla llms-install.md config)
+                s_tf = ControlCenterSettings(
+                    default_engine="frontier_masked",
+                    private_files_mode="tee_or_zdr",
+                    tee_provider="tinfoil",
+                    openweight_zdr_model="gemma4-31b",
+                    image_policy_mode="ask",
+                    enable_ocr_fallback=True,
+                )
+                self.assertTrue(is_tee_vision_allowed(s_tf))
+                handlers = PrivacyMcpHandlers(settings=s_tf)
+                reader = handlers._get_vision_reader(s_tf)
+                eps = reader.config.endpoints
+                self.assertEqual(len(eps), 2)
+                self.assertEqual(eps[0].name, "tee-tinfoil")
+                self.assertEqual(eps[0].base_url, "http://127.0.0.1:3301/v1")
+                self.assertEqual(eps[0].model, "gemma4-31b")
+                self.assertEqual(eps[0].api_key_file, tinfoil_key)
+                self.assertTrue(eps[0].is_tee_proxy)
+                self.assertFalse(eps[0].allow_tailscale)
+                self.assertEqual(eps[1].name, "local-vision")
+                self.assertTrue(reader.config.enable_ocr_fallback)
+
+                # 2. Maple default
+                s_mp = ControlCenterSettings(
+                    private_files_mode="tee_or_zdr",
+                    tee_provider="maple",
+                    openweight_zdr_model="deepseek-v4-1-flash",
+                )
+                self.assertTrue(is_tee_vision_allowed(s_mp))
+                eps_mp = PrivacyMcpHandlers(settings=s_mp)._get_vision_reader(s_mp).config.endpoints
+                self.assertEqual(eps_mp[0].name, "tee-maple")
+                self.assertEqual(eps_mp[0].base_url, "http://127.0.0.1:8080/v1")
+                self.assertEqual(eps_mp[0].api_key_file, maple_key)
+                self.assertTrue(eps_mp[0].is_tee_proxy)
+                self.assertFalse(eps_mp[0].allow_tailscale)
+                self.assertEqual(eps_mp[1].name, "local-vision")
+
+                # 3. Custom local loopback TEE proxy (no key file required)
+                s_cu = ControlCenterSettings(
+                    private_files_mode="tee_or_zdr",
+                    tee_provider="custom_tee_proxy",
+                    tee_proxy_url="http://127.0.0.1:3399/v1",
+                    openweight_zdr_model="gemma4-31b",
+                )
+                self.assertTrue(is_tee_vision_allowed(s_cu))
+                eps_cu = PrivacyMcpHandlers(settings=s_cu)._get_vision_reader(s_cu).config.endpoints
+                self.assertEqual(eps_cu[0].name, "tee-custom_tee_proxy")
+                self.assertEqual(eps_cu[0].base_url, "http://127.0.0.1:3399/v1")
+                self.assertIsNone(eps_cu[0].api_key_file)
+                self.assertTrue(eps_cu[0].is_tee_proxy)
+                self.assertEqual(eps_cu[1].name, "local-vision")
+
+    def test_tee_vision_blocked_fail_closed_and_missing_key_fallback(self) -> None:
+        from types import SimpleNamespace
+        from gateway.core.privacy_mcp import is_tee_vision_allowed
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td).resolve()
+            self._write_key(fake_home / ".config" / "tinfoil" / "api-key")
+
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                blocked_cases = [
+                    (
+                        "lockdown",
+                        ControlCenterSettings(lockdown=True, private_files_mode="tee_or_zdr", tee_provider="tinfoil"),
+                    ),
+                    (
+                        "default_engine_local_only",
+                        ControlCenterSettings(default_engine="local_only", private_files_mode="tee_or_zdr", tee_provider="tinfoil"),
+                    ),
+                    (
+                        "image_policy_local_only",
+                        ControlCenterSettings(image_policy_mode="local_only", private_files_mode="tee_or_zdr", tee_provider="tinfoil"),
+                    ),
+                    (
+                        "openrouter_not_verified_e2ee",
+                        ControlCenterSettings(private_files_mode="tee_or_zdr", tee_provider="openrouter_tee"),
+                    ),
+                    (
+                        "tailscale_non_loopback_rejected",
+                        ControlCenterSettings(
+                            private_files_mode="tee_or_zdr",
+                            tee_provider="custom_tee_proxy",
+                            tee_proxy_url="http://100.64.0.1:3301/v1",
+                        ),
+                    ),
+                    (
+                        "strict_file_policy_local_only",
+                        SimpleNamespace(
+                            lockdown=False,
+                            default_engine="frontier_masked",
+                            private_files_mode="local_only",
+                            strict_file_policy="local_only",
+                            openweight_zdr_enabled=False,
+                            image_policy_mode="ask",
+                            tee_provider="tinfoil",
+                            tee_proxy_url="",
+                            openweight_zdr_model="gemma4-31b",
+                            local_vision_url="http://127.0.0.1:8788",
+                            local_vision_model="local-vision",
+                            enable_ocr_fallback=True,
+                        ),
+                    ),
+                    (
+                        "strict_file_policy_block",
+                        SimpleNamespace(
+                            lockdown=False,
+                            default_engine="tee_or_zdr",
+                            private_files_mode="local_only",
+                            strict_file_policy="block",
+                            openweight_zdr_enabled=True,
+                            image_policy_mode="ask",
+                            tee_provider="tinfoil",
+                            tee_proxy_url="",
+                            openweight_zdr_model="gemma4-31b",
+                            local_vision_url="http://127.0.0.1:8788",
+                            local_vision_model="local-vision",
+                            enable_ocr_fallback=True,
+                        ),
+                    ),
+                ]
+                for label, st in blocked_cases:
+                    with self.subTest(case=label):
+                        self.assertFalse(is_tee_vision_allowed(st))
+                        reader = PrivacyMcpHandlers(settings=ControlCenterSettings())._get_vision_reader(st)  # type: ignore[arg-type]
+                        self.assertEqual([e.name for e in reader.config.endpoints], ["local-vision"])
+
+                # STRICT file with default_engine=tee_or_zdr but private_files_mode=local_only -> TEE blocked for STRICT!
+                s_mixed = ControlCenterSettings(
+                    default_engine="tee_or_zdr",
+                    private_files_mode="local_only",
+                    tee_provider="tinfoil",
+                )
+                self.assertTrue(is_tee_vision_allowed(s_mixed, is_strict_file=False))
+                self.assertFalse(is_tee_vision_allowed(s_mixed, is_strict_file=True))
+                reader_strict = PrivacyMcpHandlers(settings=s_mixed)._get_vision_reader(s_mixed, is_strict_file=True)
+                self.assertEqual([e.name for e in reader_strict.config.endpoints], ["local-vision"])
+
+            # Missing Tinfoil key file -> cleanly falls back to local-vision + OCR without error
+            empty_home = fake_home / "no_keys"
+            empty_home.mkdir()
+            with mock.patch.dict(os.environ, {"HOME": str(empty_home)}):
+                s_tf = ControlCenterSettings(
+                    private_files_mode="tee_or_zdr",
+                    tee_provider="tinfoil",
+                    openweight_zdr_model="gemma4-31b",
+                )
+                reader_fb = PrivacyMcpHandlers(settings=s_tf)._get_vision_reader(s_tf)
+                self.assertEqual([e.name for e in reader_fb.config.endpoints], ["local-vision"])
+                self.assertTrue(reader_fb.config.enable_ocr_fallback)
 
 
 if __name__ == "__main__":

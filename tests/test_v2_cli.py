@@ -2922,9 +2922,11 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
             ServiceStatusResult,
         )
 
-        # 1. Proxy-only agent wrappers and atlas subcommand are removed
-        for removed_cmd in ("run", "claude", "codex", "opencode", "agy", "atlas"):
+        # 1. Removed proxy-only wrappers and atlas subcommand stay absent; Full-Seatbelt launchers exist
+        for removed_cmd in ("run", "opencode", "agy", "atlas"):
             self.assertNotIn(removed_cmd, v2_cli.V2_COMMANDS)
+        for sandbox_cmd in ("claude", "codex"):
+            self.assertIn(sandbox_cmd, v2_cli.V2_COMMANDS)
 
         # 2. `service install --dry-run` (human + json) touches nothing and emits plist/unit
         rc_dry, out_dry, err_dry = self._run_cli(["service", "install", "--dry-run", "--port", "8787"])
@@ -5188,6 +5190,72 @@ class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
                 self.assertTrue(res_json["ok"])
                 self.assertTrue(res_json["opened_settings"])
                 self.assertEqual(calls, ["screen_recording"])
+
+    def test_sandbox_cli_claude_and_codex_subcommands_dry_run_and_proposals_review_alias(self) -> None:
+        from gateway.core.masked_mirror import onboard_project_mirror
+
+        self.assertIn("claude", v2_cli.V2_COMMANDS)
+        self.assertIn("codex", v2_cli.V2_COMMANDS)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            src = tmp / "sample_repo"
+            src.mkdir()
+            (src / "README.md").write_text("# Sample\nHello world.\n", encoding="utf-8")
+            mirrors_root = tmp / "mirrors"
+            proposals_dir = tmp / "proposals"
+            settings_path = tmp / "control-center.json"
+            audit_path = tmp / "audit.v2.jsonl"
+
+            onboard_project_mirror(
+                src,
+                mirrors_root=mirrors_root,
+                project_id="sample-repo",
+                profile="code",
+                verify_sandbox=False,
+                encrypt_at_rest=False,
+                seed_entities=False,
+            )
+
+            for cli_name in ("claude", "codex"):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = v2_cli.main([
+                        cli_name,
+                        "--project", "sample-repo",
+                        "--settings-path", str(settings_path),
+                        "--mirrors-root", str(mirrors_root),
+                        "--proposals-dir", str(proposals_dir),
+                        "--audit-log-path", str(audit_path),
+                        "--dry-run",
+                        "--json",
+                    ])
+                self.assertEqual(rc, 0)
+                data = json.loads(buf.getvalue())
+                self.assertTrue(data["ok"])
+                self.assertTrue(data["dry_run"])
+                self.assertEqual(data["plan"]["cli"], cli_name)
+                self.assertEqual(data["plan"]["projects"], ["sample-repo"])
+
+            # Forbidden security flag override fails closed with exit code 2
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc_bad = v2_cli.main([
+                    "claude",
+                    "--settings-path", str(settings_path),
+                    "--mirrors-root", str(mirrors_root),
+                    "--dry-run",
+                    "--",
+                    "--dangerously-skip-permissions",
+                ])
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("Refusing security-flag override", err_buf.getvalue())
+
+            # `proposals review` alias parses identically to `proposals show`
+            parser = v2_cli.build_v2_parser()
+            parsed = parser.parse_args(["proposals", "review", "prop_deadbeef"])
+            self.assertEqual(parsed.proposals_action, "review")
+            self.assertEqual(parsed.proposal_id, "prop_deadbeef")
 
 
 if __name__ == "__main__":

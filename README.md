@@ -125,10 +125,14 @@ privacy-kit service status
 # 3. Onboard a local repo or Obsidian vault into a Masked Mirror (Wall 1)
 privacy-kit mirror onboard /path/to/your-repo-or-vault
 
-# 4. Run Safe Tools MCP (Wall 2 + Wall 3) — in T3 Code register via `t3_mcp_server_update`
+# 4. Launch a 1-command Full-Seatbelt sandboxed chat (macOS; read-only by default, --allow-edits stages proposals)
+privacy-kit claude
+privacy-kit codex --allow-edits
+
+# 5. Or run Safe Tools MCP directly (Wall 2 + Wall 3) — in T3 Code register via `t3_mcp_server_update`
 privacy-kit mcp
 
-# 5. Review and apply staged edits locally
+# 6. Review and apply staged edits locally
 privacy-kit proposals list
 privacy-kit proposals show <proposal_id>
 privacy-kit proposals apply <proposal_id>
