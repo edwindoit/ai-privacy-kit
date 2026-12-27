@@ -48,6 +48,7 @@ from gateway.core import proxy as proxy_module  # noqa: E402
 from gateway.core.dashboard import (  # noqa: E402
     DASHBOARD_SCHEMA_VERSION,
     SYNTHETIC_DEMO_CAPABILITIES,
+    SYNTHETIC_DEMO_CLOUD_RETENTION,
     _DASHBOARD_JS,
     _is_loopback_url,
     _resolve_repo_url,
@@ -61,6 +62,7 @@ from gateway.core.dashboard import (  # noqa: E402
     render_dashboard_html,
 )
 from gateway.core.desktop_agent import DesktopAgentConfig  # noqa: E402
+from gateway.core.diagnostics import CLOUD_RETENTION_PROVIDERS, detect_cloud_retention_status  # noqa: E402
 from gateway.core.privacy_mcp import PRIVACY_MCP_SERVER_NAME  # noqa: E402
 from gateway.core.proxy import (  # noqa: E402
     PrivacyProxyServer,
@@ -274,7 +276,6 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     # Settings that the page does not offer. You change them with `privacy-kit config set`.
     CLI_ONLY_SETTINGS = {
-        "cloud_retention_checked_providers",
         "default_engine",
         "default_cloud_target",
         "execution_lane",
@@ -405,15 +406,15 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         # A page on a public link gets the gateway path but no token, so it is a preview too.
         self.assertIn(">Preview</span>", render_dashboard_html([], live_api_path="/v1/audit/recent", control_api_base="/v1/control"))
 
-    def test_setup_dialog_has_five_steps_in_two_columns(self) -> None:
+    def test_setup_dialog_has_six_steps_in_two_columns(self) -> None:
         self.assertIn('id="setup" role="dialog" aria-modal="true" aria-labelledby="setup-title"', self.demo)
         self.assertIn('<h2 id="setup-title" tabindex="-1">Set up Privacy Shield</h2><button type="button" class="btn-agent" data-act="agentprompt">', self.demo)
         self._views(
             self.demo,
             "const html = clean('setup', setupRows());",
             "const titles = [...html.matchAll(/<h3 id=\"sr-(\\d)\">([^<]+)</g)].map(m => m[2]);",
-            "assert.deepStrictEqual(titles, ['Smart Name Masking', 'Folders &amp; Private File Handling', 'Safe Tools', 'Safety Checks', 'Connect your agent']);",
-            "assert.strictEqual(html.split('class=\"sr-l\"').length, 6); assert.strictEqual(html.split('class=\"sr-r\"').length, 6);",
+            "assert.deepStrictEqual(titles, ['Smart Name Masking', 'Folders &amp; Private File Handling', 'Safe Tools', 'Safety Checks', 'Connect your agent', 'Minimal Cloud Data Retention']);",
+            "assert.strictEqual(html.split('class=\"sr-l\"').length, 7); assert.strictEqual(html.split('class=\"sr-r\"').length, 7);",
             # One step is the next one. Safe Tools is one decision, not five switches.
             "assert.strictEqual(html.split('Do this next').length, 2);",
             "const three = html.slice(html.indexOf('data-step=\"3\"'), html.indexOf('data-step=\"4\"'));",
@@ -845,6 +846,133 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         for route in ('DIAG + "/" + id, {}', 'DIAG + "/bug-report", {}'):
             self.assertIn(route, _DASHBOARD_JS)
 
+    # ---- Minimal Cloud Data Retention ----
+
+    def _retention(self, checked: tuple[str, ...] = (), *, connected: bool = True) -> dict:
+        """The real detector on an empty home folder, or on one with Claude, Codex and Gemini and an OpenRouter key."""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve()
+            if connected:
+                for name in (".claude", ".codex", ".gemini"):
+                    (home / name).mkdir()
+            env = {"OPENROUTER_API_KEY": "sk-or-synthetic"} if connected else {}
+            return detect_cloud_retention_status(home_dir=home, env=env, checked_providers=checked, which_fn=lambda _: None)
+
+    def _live_retention(self, checked: tuple[str, ...] = (), **kwargs: bool) -> str:
+        state = {"settings": {"cloud_retention_checked_providers": list(checked)}, "cloud_retention": self._retention(checked, **kwargs)}
+        return render_dashboard_html([], **self.LIVE, control_state=state)
+
+    def test_demo_retention_texts_match_the_real_catalog(self) -> None:
+        catalog = {p["id"]: p for p in CLOUD_RETENTION_PROVIDERS}
+        demo = SYNTHETIC_DEMO_CLOUD_RETENTION
+        for shown in demo["providers"]:
+            real = catalog[shown["id"]]
+            for key in ("name", "auto_enforced", "impact_level", "default_retention_summary", "recommended_summary"):
+                self.assertEqual(shown[key], real[key], (shown["id"], key))
+            for key in ("links", "steps", "proxy_auto_enforced"):
+                self.assertEqual(shown[key], list(real[key]), (shown["id"], key))
+        mine = [p for p in demo["providers"] if p["connected"]]
+        fix = [p for p in mine if p["cli_check"]["can_auto_fix"] and p["cli_check"]["status"] == "needs_fix"]
+        self.assertEqual(demo["connected_provider_ids"], [p["id"] for p in mine])
+        self.assertEqual(demo["summary"], {"connected_total": len(mine), "connected_done": sum(p["checked"] for p in mine), "cli_needs_fix_count": len(fix)})
+        self.assertEqual(set(demo), set(self._retention()))
+
+    def test_retention_shows_connected_providers_and_folds_the_others(self) -> None:
+        self._views(
+            self._live_retention(("openrouter",)),
+            "const setup = clean('setup', setupRows()), six = setup.slice(setup.indexOf('data-step=\"6\"')), page = clean('config', config()), card = page.slice(page.indexOf('id=\"retention\"'));",
+            # The same list in both places. The card starts folded, below the five stages.
+            "assert.ok(page.indexOf('id=\"stage-5\"') < page.indexOf('id=\"retention\"') && page.includes('<details class=\"card more-card ret-card\" id=\"retention\"><summary>'));",
+            "for (const part of [six, card]) {",
+            " const cut = part.indexOf('class=\"ret-more\"'), ids = s => [...s.matchAll(/data-key=\"ret-(\\w+)\"/g)].map(m => m[1]).filter(x => x !== 'more');",
+            " assert.deepStrictEqual(ids(part.slice(0, cut)), ['claude', 'openai', 'google', 'openrouter']); assert.deepStrictEqual(ids(part.slice(cut)), ['cursor', 'grok']);",
+            " assert.ok(part.includes('Show 2 other providers') && !/<details[^>]* open/.test(part) && part.includes('1 / 4 done'));",
+            " assert.ok(part.includes('Auto-fix local CLI telemetry (2)') && part.includes('data-act=\"retfix\" data-v=\"all_connected\"'));",
+            " assert.ok(part.includes('Most providers still keep short-term safety and abuse logs.'));",
+            " assert.ok(!/ disabled/.test(part), 'everything works in the live page');",
+            "}",
+            "const of = id => card.slice(card.indexOf('data-key=\"ret-' + id + '\"')).split('data-key=')[1];",
+            "assert.ok(of('claude').includes('>High retention impact<') && of('claude').includes('data-act=\"retfix\" data-v=\"claude\">Fix automatically<') && of('claude').includes('data-act=\"retcheck\">Check<'));",
+            "assert.ok(of('claude').includes('aria-pressed=\"false\"') && of('claude').includes('>Mark done<') && !of('claude').includes('Automatic<'));",
+            "assert.strictEqual(of('claude').split('<li>').length, 4);",
+            "assert.ok(of('openai').includes('</svg>Verified locally<') && of('openai').includes('</svg>Automatic<') && !of('openai').includes('Fix automatically'));",
+            # A provider that is done folds its steps. It has no local tool, so it has no check.
+            "assert.ok(of('openrouter').includes('aria-pressed=\"true\"') && of('openrouter').includes('After these steps:') && of('openrouter').includes('<details class=\"ret-d\"><summary>Show the steps') && of('openrouter').includes('</svg>Automatic<') && !of('openrouter').includes('retcheck'));",
+            # Settings pages open in a new tab, and an address in a step is a short link.
+            "assert.ok(of('claude').includes('<a class=\"btn sm go\" href=\"https://claude.ai/settings/data-privacy-controls\" target=\"_blank\" rel=\"noopener noreferrer\">Open Claude Data Privacy Controls \u2197</a>'));",
+            "assert.ok(of('claude').includes('>claude.ai/settings/data-privacy-controls</a>') && of('claude').includes('>console.anthropic.com</a> \u203a Settings \u203a Privacy Controls;'));",
+            "for (const a of (six + card).match(/<a [^>]*>/g).filter(a => !a.includes('data-act'))) assert.ok(/href=\"https:/.test(a) && a.includes('target=\"_blank\" rel=\"noopener noreferrer\"'), a);",
+            # The step is done when each provider is done and no local tool needs a fix.
+            "const ids = ['claude', 'openai', 'google', 'openrouter']; C.settings.cloud_retention_checked_providers = ids; assert.ok(!stepsDone()[5] && retentionCard().includes('4 / 4 done'));",
+            "C.cloud_retention.summary.cli_needs_fix_count = 0; assert.ok(stepsDone()[5] && !retentionCard().includes('Auto-fix local'));",
+        )
+
+    def test_retention_without_providers_and_with_other_tool_states(self) -> None:
+        self._views(
+            self._live_retention(connected=False),
+            "const html = retentionCard(); assert.ok(html.includes('class=\"note good gap\"') && html.includes('No cloud AI providers found on this Mac. Nothing to set up.') && html.includes('Show 6 other providers') && stepsDone()[5]);",
+            # A failed look is not the same as a clean result.
+            "C.cloud_retention = { providers: [], summary: { connected_total: 0 } }; const none = retentionCard(); assert.ok(none.includes('could not look for your AI providers') && none.includes('data-act=\"retcheck\"') && !none.includes('Nothing to set up') && !stepsDone()[5]);",
+            "delete C.cloud_retention; assert.strictEqual(retentionCard(), none);",
+            "const tool = check => retTool({ id: 'x', cli_check: Object.assign({ supported: true, can_auto_fix: false, summary: 'Reason' }, check) });",
+            "assert.strictEqual(tool({ supported: false }), '');",
+            "for (const status of ['needs_review', 'invalid_config', 'needs_fix', 'toString']) assert.ok(tool({ status }).includes('Change it yourself') && !tool({ status }).includes('retfix') && tool({ status }).includes('Reason'), status);",
+            "assert.ok(tool({ status: 'not_installed' }).includes('Not installed'));",
+            # Only a clean https address becomes a link.
+            "for (const url of ['http://example.com', 'javascript:alert(1)', 'data:text/html,x', 't3-thread://env/id', 'https://me:pw@example.com', '//example.com', '', null, undefined, 7]) assert.strictEqual(webLink(url, 'x'), '', String(url));",
+            "assert.ok(webLink('https://example.com/a', 'x').startsWith('<a ')); assert.ok(!retStep('See http://example.com and javascript:alert(1)').includes('<a '));",
+            "assert.strictEqual(retStep('A <b> & https://example.com/x).'), 'A &#60;b&#62; &#38; ' + link('https://example.com/x', 'example.com/x') + ').');",
+        )
+
+    def test_retention_buttons_save_check_and_fix_through_the_gateway(self) -> None:
+        fixed = self._retention()
+        for provider in fixed["providers"]:
+            if provider["cli_check"]["status"] == "needs_fix":
+                provider["cli_check"].update(status="verified", can_auto_fix=False)
+        fixed["summary"]["cli_needs_fix_count"] = 0
+        self._actions(
+            self._live_retention(("google",)),
+            f"const fixed = {json.dumps(fixed)}, last = () => sent[sent.length - 1], ids = () => C.settings.cloud_retention_checked_providers;",
+            # Two quick clicks keep both marks. A second click on one provider removes only that mark.
+            "ACTS.retdone('claude'); ACTS.retdone('openai'); assert.strictEqual(retention().done, 3); await settled();",
+            "assert.deepStrictEqual(sent.map(s => [s.path, s.body]), [['/v1/control/settings', { cloud_retention_checked_providers: ['google', 'claude'] }], ['/v1/control/settings', { cloud_retention_checked_providers: ['google', 'claude', 'openai'] }]]);",
+            "ACTS.retdone('google'); await settled(); assert.deepStrictEqual(ids(), ['claude', 'openai']);",
+            "answer = () => ({ refuse: 'Not allowed' }); ACTS.retdone('grok'); await settled(); assert.deepStrictEqual(ids(), ['claude', 'openai']); assert.ok(retentionCard().includes('Not allowed'));",
+            # Check and fix. The buttons wait while one of them runs.
+            "answer = () => ({ body: Object.assign({ ok: true }, C.cloud_retention) }); ACTS.retcheck(); assert.ok(retentionCard().includes('Checking\u2026') && / disabled/.test(retTool(retention().mine[0]))); await settled();",
+            "assert.deepStrictEqual(last(), { path: '/v1/control/retention', body: null, ok: true }); assert.ok(!retentionCard().includes('Not allowed') && retention().fix === 2);",
+            "answer = () => ({ refuse: 'Refusing to overwrite corrupt JSON' }); ACTS.retfix('claude'); await settled(); assert.deepStrictEqual(last().body, { provider_id: 'claude' }); assert.ok(retentionCard().includes('Refusing to overwrite corrupt JSON') && retention().fix === 2);",
+            "answer = () => ({ body: { ok: true, applied: [{}, {}], updated_status: fixed } }); ACTS.retfix('all_connected'); await settled();",
+            "assert.deepStrictEqual([last().path, last().body], ['/v1/control/retention/apply-cli', { provider_id: 'all_connected' }]); assert.ok(/off in 2 local tools/.test(said.pop()));",
+            "assert.ok(retention().fix === 0 && !retentionCard().includes('Auto-fix local') && !retentionCard().includes('Refusing') && !Object.keys(U.busy).length);",
+            # An answer without a status never empties the list.
+            "answer = () => ({ body: { ok: true, applied: [], updated_status: {} } }); ACTS.retfix('claude'); await settled(); assert.strictEqual(retention().mine.length, 4); assert.strictEqual(said.pop(), 'Nothing to fix');",
+        )
+
+    def test_retention_is_read_only_in_a_preview_and_private_in_a_shared_copy(self) -> None:
+        self._actions(
+            self.demo,
+            "for (const html of [setupRows().split('data-step=\"6\"')[1], retentionCard()]) {",
+            " const buttons = html.match(/<button[^>]*data-act=\"ret[^>]*>/g); assert.ok(buttons.length > 6);",
+            " for (const b of buttons) assert.ok(/ disabled>/.test(b), b); assert.ok(html.includes('1 / 3 done') && html.includes('This is an example.')); }",
+            "ACTS.retdone('claude'); ACTS.retcheck(); ACTS.retfix('all_connected'); await settled(); assert.deepStrictEqual([sent, said], [[], []]); assert.ok(retentionCard().includes('1 / 3 done'));",
+        )
+        state = {"settings": {"cloud_retention_checked_providers": ["claude"]}, "cloud_retention": self._retention(("claude",)), "nested": {"Cloud_Retention": self._retention()}}
+        self.assertEqual(_page_payload(render_dashboard_html([], **self.LIVE, control_state=state))["control_state"], state)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td).resolve() / "export.html"
+            export_dashboard_html([], out, control_state=state, control_api_base="/v1/control", control_token="t" * 32)
+            public = render_dashboard_html([], live_api_path="/v1/audit/recent", control_api_base="/v1/control", control_state=state)
+            for page in (out.read_text(encoding="utf-8"), public):
+                shown = _page_payload(page)["control_state"]
+                self.assertEqual(shown["settings"]["cloud_retention_checked_providers"], [])
+                for status in (shown["cloud_retention"], shown["nested"]["Cloud_Retention"]):
+                    self.assertEqual((status["connected_provider_ids"], status["providers"], set(status["summary"].values())), ([], [], {0}))
+                self.assertNotIn("local_cli_dir", page)
+                self._views(page, "for (const html of [setupRows(), retentionCard()]) assert.ok(html.includes('A shared copy does not show which AI providers you use.') && !/data-act=\"ret|Nothing to set up| done</.test(html));")
+        # A demo that starts from a real state shows only the made-up providers.
+        self.assertEqual(_page_payload(render_dashboard_html([], control_state=state, is_demo=True))["control_state"]["cloud_retention"], SYNTHETIC_DEMO_CLOUD_RETENTION)
+
     # ---- Gateway, safety and data ----
 
     def test_one_request_function_sends_the_token_every_time(self) -> None:
@@ -910,6 +1038,18 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
                 "gliner_learner": {"installed": True, "last_run_at": bad, "learned_count": bad, "can_run_now": True},
                 "pseudonym_security": {"encryption_available": True, "keystore_backend": bad},
             },
+            "cloud_retention": {
+                "providers": [
+                    {
+                        "id": bad + str(n), "name": bad, "connected": n < 3, "impact_level": level, "default_retention_summary": bad, "recommended_summary": bad,
+                        "links": [{"label": bad, "url": "https://example.com/" + bad}, {"label": bad, "url": "https://example.com/ok"}, bad, None],
+                        "steps": [bad, "Open https://example.com/" + bad, None, 7], "proxy_auto_enforced": [bad, None],
+                        "cli_check": {"supported": True, "status": status, "can_auto_fix": True, "summary": bad},
+                    }
+                    for n, (level, status) in enumerate((("high", "needs_fix"), (bad, bad), ("toString", "verified"), ("low", "invalid_config")))
+                ] + [None, bad, {"id": 7}],
+                "summary": {"cli_needs_fix_count": bad},
+            },
         }
         self._views(
             render_dashboard_html([], control_state=state, **self.LIVE),
@@ -917,7 +1057,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "folders = { state: 'error', error: bad, items: [{ project_id: bad, tracked_files: bad, strict_excluded_count: 1, strict_excluded_files: [bad], strict_reasons: { [bad]: bad }, last_sync_at: bad }] };",
             "files[bad] = { show: 'all', q: bad, state: 'ready', files: [{ path: bad + '2', is_sensitive: true, reason: bad }] };",
             "feed = { state: 'error', error: bad, threads: [{ thread_key: bad, label: bad, last_at: bad, products: [bad], permanently_removed: { [bad]: 2 }, thread_url: 'https://example.com/' + bad, tool_calls: [{ tool_name: bad, blocked: true, kept_local_summary: bad }], events: [{ hidden_items: [{ label: bad, placeholder: bad, action: bad }] }] }] };",
-            "for (const k of ['folder', 'gliner', 'encrypt', 'endpoints', 'selftest', 'doctor', 'bug', 'tee', 'local_chat', 'local_vision', 'custom_strip_terms', 'folder:' + bad]) U.errors[k] = bad;",
+            "for (const k of ['folder', 'gliner', 'encrypt', 'endpoints', 'selftest', 'doctor', 'bug', 'tee', 'local_chat', 'local_vision', 'custom_strip_terms', 'retention', 'folder:' + bad]) U.errors[k] = bad;",
             "U.bug = { markdown: bad, url: 'https://example.com/' + bad }; diags.doctor = { passed: bad, failed: 1, checks: [{ status: bad, summary: bad }] };",
             "let n = 0; for (const g of ['', 'chat|s2', 'tee|setup', 'vision|s3-image', 'browser|s3-browser', 'perm|s3-desktop', 'newmean|s1', 'chat|adv']) for (const a of ['', 'dash', 'modal']) {",
             " U.guide = g; U.adding = a; U.tools = true; const html = every(); n += 1;",
