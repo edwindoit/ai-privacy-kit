@@ -20,9 +20,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from gateway.core import masked_mirror
+from gateway.core import build_compact_mirror_map as core_build_compact_mirror_map, masked_mirror
 from gateway.core.airlock import AirlockSecurityError, AirlockSession
 from gateway.core.contracts import ContractValidationError, SensitivityLevel
+from gateway.core.keystore import InMemoryKeyStore
 from gateway.core.masked_mirror import (
     HARD_SAFETY_FLOOR_LABELS,
     MIRROR_BRANCH_NAME,
@@ -40,6 +41,7 @@ from gateway.core.masked_mirror import (
     VALID_SENSITIVE_REASONS,
     apply_mirror_diff,
     apply_staged_proposal,
+    build_compact_mirror_map,
     build_seatbelt_sandbox_profile,
     classify_note_sensitivity,
     classify_note_sensitivity_with_reason,
@@ -5870,6 +5872,222 @@ class UnbornHeadRecoveryAndDeferredPurgeTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(MirrorSecurityError, r"Refusing symlink \.git"):
                 sync_project_mirror(cfg_sym)
+
+
+class CompactMirrorMapTests(unittest.TestCase):
+    """Test `build_compact_mirror_map` Turn-1 masked layout helper and leak guards."""
+
+    def test_exported_in_core_and_excludes_strict_and_real_names(self) -> None:
+        self.assertIs(core_build_compact_mirror_map, build_compact_mirror_map)
+        self.assertEqual(build_compact_mirror_map([]), "")
+
+        with tempfile.TemporaryDirectory(prefix="mirror_map_") as tmp:
+            root = Path(tmp)
+            vault_src = root / "vault_src"
+            vault_mir = root / "vault_mir"
+            vault_state = root / "vault_state"
+            (vault_src / "people").mkdir(parents=True)
+            (vault_src / "notes").mkdir(parents=True)
+            (vault_src / "health").mkdir(parents=True)
+            (vault_src / "README.md").write_text("# Workspace Index\n", encoding="utf-8")
+            (vault_src / "people" / "Clara Mercer.md").write_text(
+                "Met Clara Mercer at Northbridge Holdings.\n", encoding="utf-8"
+            )
+            (vault_src / "notes" / "roadmap.md").write_text("Q4 milestones.\n", encoding="utf-8")
+            (vault_src / "health" / "blood_panel.md").write_text(
+                "Ferritin 45, HbA1c 5.2, medical diagnosis report.\n", encoding="utf-8"
+            )
+
+            code_src = root / "code_src"
+            code_mir = root / "code_mir"
+            code_state = root / "code_state"
+            (code_src / "src").mkdir(parents=True)
+            (code_src / "tests").mkdir(parents=True)
+            (code_src / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+            (code_src / "src" / "main.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+            (code_src / "tests" / "test_main.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+
+            unsynced_cfg = ProjectMirrorConfig(
+                project_id="pending-proj",
+                source_root=root / "pending_src",
+                mirror_root=root / "pending_mir",
+                state_dir=root / "pending_state",
+                profile="code",
+            )
+            vault_cfg = ProjectMirrorConfig(
+                project_id="vault-demo",
+                source_root=vault_src,
+                mirror_root=vault_mir,
+                state_dir=vault_state,
+                profile="vault",
+                exclude_strict=True,
+                seed_entities=False,
+            )
+            code_cfg = ProjectMirrorConfig(
+                project_id="code-demo",
+                source_root=code_src,
+                mirror_root=code_mir,
+                state_dir=code_state,
+                profile="code",
+                seed_entities=False,
+            )
+
+            sync_project_mirror(vault_cfg)
+            sync_project_mirror(code_cfg)
+
+            # Also mark one synthetic manifest entry as blocked to verify blocked exclusion.
+            v_store = ProjectPseudonymStore.load(vault_state, project_id="vault-demo")
+            v_store.file_manifest["secret_blocked/leak_doc.md"] = {
+                "mirror_relpath": "secret_blocked/leak_doc.md",
+                "excluded_strict": False,
+                "blocked": True,
+            }
+            v_store.save()
+
+            out1 = build_compact_mirror_map([vault_cfg, code_cfg, unsynced_cfg])
+            out2 = build_compact_mirror_map([vault_cfg, code_cfg, unsynced_cfg])
+            self.assertEqual(out1, out2, "Mirror map must be strictly deterministic")
+
+            self.assertIn("Workspace 'vault-demo' (vault, 3 files):", out1)
+            self.assertIn("Workspace 'code-demo' (code, 3 files):", out1)
+            self.assertIn("Workspace 'pending-proj' (code, 0 files — not synced)", out1)
+            self.assertIn("README.md", out1)
+            self.assertIn("people/ (1 file): PERSON_", out1)
+            self.assertIn("notes/ (1 file): roadmap.md", out1)
+            self.assertIn("src/ (1 file): main.py", out1)
+            self.assertIn("tests/ (1 file): test_main.py", out1)
+
+            # ZERO real unmasked person names, STRICT paths, or blocked entries may appear!
+            self.assertNotIn("Clara Mercer", out1)
+            self.assertNotIn("health/", out1)
+            self.assertNotIn("blood_panel", out1)
+            self.assertNotIn("secret_blocked", out1)
+            self.assertNotIn("leak_doc", out1)
+            self.assertNotIn(str(vault_src), out1)
+
+    def test_respects_max_chars_and_max_entries_per_project_utf8_safe(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mirror_map_caps_") as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            for i in range(12):
+                d = src / f"dir_{i:02d}"
+                d.mkdir(parents=True)
+                for j in range(5):
+                    (d / f"café_{j}.txt").write_text(f"doc {i}-{j}\n", encoding="utf-8")
+            for k in range(6):
+                (src / f"root_{k}.md").write_text("root\n", encoding="utf-8")
+
+            cfg = ProjectMirrorConfig(
+                project_id="large-proj",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="code",
+                seed_entities=False,
+            )
+            sync_project_mirror(cfg)
+
+            capped_entries = build_compact_mirror_map([cfg], max_chars=2000, max_entries_per_project=6)
+            self.assertIn("more folders)", capped_entries)
+            self.assertLessEqual(len(capped_entries), 2000)
+
+            for tiny_cap in (120, 40, 12, 3):
+                bounded = build_compact_mirror_map([cfg], max_chars=tiny_cap, max_entries_per_project=50)
+                self.assertLessEqual(len(bounded), tiny_cap)
+                bounded.encode("utf-8")
+
+            with self.assertRaises(ContractValidationError):
+                build_compact_mirror_map([cfg], max_chars=0)
+            with self.assertRaises(ContractValidationError):
+                build_compact_mirror_map([cfg], max_entries_per_project=0)
+            with self.assertRaises(ContractValidationError):
+                build_compact_mirror_map("not-a-sequence")  # type: ignore[arg-type]
+
+    def test_fail_closed_leak_guard_blocks_unmasked_manifest_and_supports_encrypted_store(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mirror_map_sec_") as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            src.mkdir()
+            (src / "notes.md").write_text("hello\n", encoding="utf-8")
+
+            cfg = ProjectMirrorConfig(
+                project_id="sec-proj",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                seed_entities=False,
+            )
+            sync_project_mirror(cfg)
+
+            # Tamper manifest with an unmasked API key in mirror_relpath -> MUST fail closed!
+            store = ProjectPseudonymStore.load(st, project_id="sec-proj")
+            synthetic_secret = "sk-" + "proj-" + "1234567890abcdefghij1234567890ab"
+            store.file_manifest["notes.md"]["mirror_relpath"] = f"leaked/{synthetic_secret}.md"
+            store.save()
+            with self.assertRaises(MirrorSecurityError):
+                build_compact_mirror_map([cfg])
+
+            # Tamper manifest with an unmasked real stem -> MUST fail closed!
+            store.file_manifest["notes.md"]["mirror_relpath"] = "people/Clara Mercer.md"
+            store.real_stem_to_mirror_stem["Clara Mercer"] = "<<PERSON_abc_1>>"
+            store.save()
+            with self.assertRaises(MirrorSecurityError):
+                build_compact_mirror_map([cfg])
+
+            # Clean manifest again -> succeeds.
+            store.file_manifest["notes.md"]["mirror_relpath"] = "people/<<PERSON_abc_1>>.md"
+            store.save()
+            clean_map = build_compact_mirror_map([cfg])
+            self.assertIn("people/ (1 file): <<PERSON_abc_1>>.md", clean_map)
+            self.assertNotIn("Clara Mercer", clean_map)
+
+            # Encrypted store requires keystore and succeeds when provided.
+            enc_src = root / "enc_src"
+            enc_mir = root / "enc_mir"
+            enc_st = root / "enc_state"
+            enc_src.mkdir()
+            (enc_src / "readme.md").write_text("encrypted test\n", encoding="utf-8")
+            enc_cfg = ProjectMirrorConfig(
+                project_id="enc-proj",
+                source_root=enc_src,
+                mirror_root=enc_mir,
+                state_dir=enc_st,
+                profile="code",
+                seed_entities=False,
+            )
+            ks = InMemoryKeyStore()
+            enc_store = ProjectPseudonymStore(
+                enc_st,
+                "enc-proj",
+                encrypt_at_rest=True,
+                keystore=ks,
+                aead_cls=_StubMirrorAEAD,
+            )
+            enc_store.file_manifest["readme.md"] = {
+                "mirror_relpath": "readme.md",
+                "excluded_strict": False,
+            }
+            enc_store.save()
+
+            with self.assertRaises(MirrorSecurityError):
+                build_compact_mirror_map([enc_cfg], keystore=None)
+
+            orig_load = ProjectPseudonymStore.load
+            with mock.patch.object(
+                ProjectPseudonymStore,
+                "load",
+                side_effect=lambda sdir, project_id=None, keystore=None: orig_load(
+                    sdir, project_id=project_id, keystore=keystore, aead_cls=_StubMirrorAEAD
+                ),
+            ):
+                enc_map = build_compact_mirror_map([enc_cfg], keystore=ks)
+            self.assertIn("Workspace 'enc-proj' (code, 1 files):", enc_map)
+            self.assertIn("readme.md", enc_map)
 
 
 if __name__ == "__main__":

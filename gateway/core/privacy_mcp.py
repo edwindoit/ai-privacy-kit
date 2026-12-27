@@ -1799,6 +1799,179 @@ def _validate_comms_iso_date(raw: Any, field_name: str) -> str | None:
     return cleaned
 
 
+_TOOL_BLOCKED_ACTION_LABELS: Mapping[str, str] = {
+    "search_comms": "search communications",
+    "get_calendar": "read calendar events",
+    "search_threads": "search message threads",
+    "web_search": "run a web search",
+    "web_fetch": "fetch a web page",
+    "web_browse": "browse a website in the browser",
+    "desktop_act": "control a desktop application",
+    "analyze_table": "analyze a tabular data file",
+    "propose_action": "execute a host action",
+    "read_image": "read an image",
+    "sandbox_exec": "run a command in the sandbox",
+    "spawn_subagent": "spawn a subagent",
+}
+
+
+def _derive_blocked_action(
+    tool_name: str,
+    error_code: PolicyErrorCode,
+    extra: Mapping[str, Any] | None = None,
+) -> str:
+    """Build a concise, sanitized plain-English description of the blocked action."""
+    if extra and isinstance(extra.get("blocked_action"), str) and extra["blocked_action"].strip():
+        return sanitize_audit_text(extra["blocked_action"], max_length=160) or "perform the requested action"
+
+    safe_tool = sanitize_audit_text(tool_name, max_length=64) or "tool"
+    base = _TOOL_BLOCKED_ACTION_LABELS.get(safe_tool, f"run tool '{safe_tool}'")
+    reason_code = str(extra.get("reason_code") or "").strip().lower() if extra else ""
+
+    if safe_tool == "search_comms" and extra:
+        scope_val = str(extra.get("scope") or "").strip().lower()
+        if scope_val in ("personal", "all"):
+            base = "search personal communications"
+    elif safe_tool == "read_image" and reason_code == "strict_file_blocked":
+        base = "read a STRICT-protected image"
+    elif safe_tool == "propose_action" and extra:
+        raw_kind = str(extra.get("kind") or "").strip()
+        if raw_kind and _SAFE_ACTION_KIND_RE.fullmatch(raw_kind):
+            base = f"run host action '{raw_kind}'"
+    elif safe_tool == "desktop_act" and extra:
+        raw_act = str(extra.get("action") or "").strip()
+        if raw_act and re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", raw_act):
+            base = f"run desktop action '{raw_act}'"
+    elif error_code == "blocked_leak":
+        base = f"return output from {base}"
+
+    return sanitize_audit_text(base, max_length=160) or "perform the requested action"
+
+
+def _normalize_remediation_clause(remediation: str) -> str:
+    """Convert a remediation string into a clean inline imperative clause for a 1-sentence prompt."""
+    cleaned = sanitize_audit_text(remediation, max_length=320).strip()
+    if not cleaned:
+        return "review Privacy Control Center settings"
+    cleaned = cleaned.rstrip(".!? ")
+    # Make third-person agent instructions ("Ask the user to ...") direct to the user.
+    lowered = cleaned.lower()
+    for prefix in ("ask the user to ", "ask user to ", "prompt the user to "):
+        if lowered.startswith(prefix):
+            cleaned = cleaned[len(prefix) :].strip()
+            break
+    if len(cleaned) >= 2 and cleaned[0].isupper() and cleaned[1].islower():
+        # Preserve proper nouns like "Privacy Control Center" / "Seatbelt" / "Maximum Privacy".
+        first_word = cleaned.split(" ", 1)[0]
+        if first_word not in ("Privacy", "Control", "Maximum", "Seatbelt", "Workspace", "OpenRouter", "Tinfoil", "Maple"):
+            cleaned = cleaned[0].lower() + cleaned[1:]
+    return cleaned or "review Privacy Control Center settings"
+
+
+def _build_user_approval_prompt(
+    tool_name: str,
+    error_code: PolicyErrorCode,
+    blocked_action: str,
+    safe_message: str,
+    safe_remediation: str,
+    extra: Mapping[str, Any] | None = None,
+) -> str:
+    """Build a clear, leak-free 1-sentence prompt the agent should show verbatim to the user."""
+    if extra and isinstance(extra.get("user_approval_prompt"), str) and extra["user_approval_prompt"].strip():
+        custom = sanitize_audit_text(extra["user_approval_prompt"], max_length=420).rstrip(".!? ")
+        if custom:
+            return f"{custom}."
+
+    reason_code = str(extra.get("reason_code") or "").strip().lower() if extra else ""
+    msg_low = safe_message.lower()
+    rem_clause = _normalize_remediation_clause(safe_remediation)
+    rem_low = rem_clause.lower()
+
+    if error_code == "requires_confirmation":
+        if tool_name == "web_browse":
+            why = "browser access requires your approval"
+            how = (
+                rem_clause
+                if "allow" in rem_low or "approve" in rem_low or "confirm" in rem_low
+                else f"allow this browser action once or {rem_clause}"
+            )
+        elif tool_name == "desktop_act":
+            why = "desktop control requires your approval"
+            how = (
+                rem_clause
+                if "allow" in rem_low or "approve" in rem_low or "confirm" in rem_low
+                else f"allow this desktop action once or {rem_clause}"
+            )
+        elif tool_name == "propose_action":
+            why = "this host action requires explicit confirmation"
+            how = (
+                rem_clause
+                if "approve" in rem_low or "confirm" in rem_low
+                else f"approve the proposed host action ({rem_clause})"
+            )
+        elif tool_name == "search_comms":
+            why = "personal communications access is set to ask-first"
+            how = rem_clause
+        else:
+            why = "explicit user confirmation is required"
+            how = rem_clause
+        return f"I need your approval to {blocked_action} because {why}; to proceed, please {how}."
+
+    if error_code == "read_only_mode":
+        return (
+            f"I was blocked from trying to {blocked_action} because the sandbox is in read-only mode; "
+            f"to allow this, please {rem_clause}."
+        )
+
+    if error_code == "blocked_leak":
+        return (
+            f"I was blocked from trying to {blocked_action} because the outbound privacy guard detected sensitive data; "
+            f"to proceed safely, please {rem_clause}."
+        )
+
+    if error_code == "invalid_params":
+        if "not mounted" in msg_low or "mounted workspace" in rem_low:
+            how = (
+                rem_clause
+                if "privacy-kit mirror onboard" in rem_low
+                else f"onboard the folder with `privacy-kit mirror onboard` or {rem_clause}"
+            )
+            return (
+                f"I was blocked from trying to {blocked_action} because the requested folder is not mounted as a workspace; "
+                f"to allow this, please {how}."
+            )
+        return (
+            f"I could not {blocked_action} because the request parameters were rejected by policy; "
+            f"to proceed, please {rem_clause}."
+        )
+
+    # disabled_by_policy
+    if reason_code in ("local_only_lockdown", "local_only_policy"):
+        why = "local-only Maximum Privacy lockdown is active"
+    elif reason_code == "strict_file_blocked":
+        why = "the file is protected by STRICT privacy policy"
+    elif reason_code == "sandbox_exec_disabled":
+        why = "sandbox command execution is disabled by policy"
+    elif reason_code == "sandbox_unavailable":
+        why = "OS sandbox confinement is unavailable"
+    elif reason_code == "browser_domain_blocked":
+        why = "that website domain is blocked by browser policy"
+    elif reason_code == "desktop_app_blocked" or reason_code == "unverified_target_app":
+        why = "that desktop app is not allowed by desktop policy"
+    else:
+        why = "it is disabled by your current privacy policy"
+
+    how = rem_clause
+    if tool_name == "sandbox_exec" and reason_code in ("sandbox_exec_disabled", "sandbox_unavailable"):
+        if "propose_action" not in rem_low:
+            how = f"{rem_clause}, or approve a host command via `propose_action`"
+
+    return (
+        f"I was blocked from trying to {blocked_action} because {why}; "
+        f"to allow this, please {how}."
+    )
+
+
 def _structured_policy_error_json(
     error_code: PolicyErrorCode,
     message: str,
@@ -2585,6 +2758,54 @@ class PrivacyMcpHandlers:
                         )
                     except AirlockSecurityError:
                         clean_extra[str(k)] = "[redacted]"
+
+        raw_blocked_action = _derive_blocked_action(tool_name, error_code, clean_extra)
+        try:
+            safe_blocked_action = sanitize_audit_text(
+                self._scrub_and_mask_text(
+                    raw_blocked_action,
+                    settings=settings,
+                    collector=collector,
+                    strip_signatures=True,
+                    max_bytes=256,
+                )
+                or raw_blocked_action,
+                max_length=160,
+            ) or "perform the requested action"
+        except AirlockSecurityError:
+            safe_blocked_action = (
+                _TOOL_BLOCKED_ACTION_LABELS.get(tool_name)
+                or "perform the requested action"
+            )
+
+        raw_approval_prompt = _build_user_approval_prompt(
+            tool_name,
+            error_code,
+            safe_blocked_action,
+            safe_msg,
+            safe_rem,
+            clean_extra,
+        )
+        try:
+            safe_approval_prompt = sanitize_audit_text(
+                self._scrub_and_mask_text(
+                    raw_approval_prompt,
+                    settings=settings,
+                    collector=collector,
+                    strip_signatures=True,
+                    max_bytes=1024,
+                )
+                or raw_approval_prompt,
+                max_length=480,
+            )
+        except AirlockSecurityError:
+            safe_approval_prompt = (
+                f"I was blocked from trying to {safe_blocked_action} by privacy policy; "
+                f"to allow this, please review Privacy Control Center settings."
+            )
+
+        clean_extra["blocked_action"] = safe_blocked_action
+        clean_extra["user_approval_prompt"] = safe_approval_prompt
 
         payload_text = _structured_policy_error_json(error_code, safe_msg, safe_rem, **clean_extra)
         err_status, err_blocked = _classify_tool_call_status(ok=False, error_code=error_code)
@@ -6063,17 +6284,12 @@ class PrivacyMcpHandlers:
 
         try:
             reader = self._get_vision_reader(settings)
-            prompt_eff = (
-                f"{DEFAULT_VISION_PROMPT} Focus specifically on: {question}"
-                if question
-                else DEFAULT_VISION_PROMPT
-            )
             res = reader.read_image(
                 bytes(raw_bytes),
                 display_name=safe_name,
                 session=sess,
                 policy_mode=eff_policy,  # type: ignore[arg-type]
-                prompt=prompt_eff,
+                question=question or None,
             )
         except (VisionSecurityError, TelemetrySecurityError, AirlockSecurityError):
             return self._safe_policy_error(
@@ -6380,17 +6596,12 @@ class PrivacyMcpHandlers:
             # Verify symlink-free, regular file, and valid magic bytes fail-closed!
             image_bytes, _mime = load_image_bytes_safe(target_path)
             reader = self._get_vision_reader(settings)
-            prompt_eff = (
-                f"{DEFAULT_VISION_PROMPT} Focus specifically on: {question}"
-                if question
-                else DEFAULT_VISION_PROMPT
-            )
             res = reader.read_image(
                 image_bytes,
                 display_name="attached_image_1",
                 session=sess,
                 policy_mode=eff_policy,  # type: ignore[arg-type]
-                prompt=prompt_eff,
+                question=question or None,
             )
         except (VisionSecurityError, TelemetrySecurityError, AirlockSecurityError):
             return self._safe_policy_error(
@@ -7197,6 +7408,34 @@ class PrivacyMcpHandlers:
                 ) or remediation
             except AirlockSecurityError:
                 safe_rem = "Review Privacy Control Center subagent settings."
+            safe_blocked_action = _derive_blocked_action("spawn_subagent", error_code, merged_extra)
+            raw_approval = _build_user_approval_prompt(
+                "spawn_subagent",
+                error_code,
+                safe_blocked_action,
+                safe_msg,
+                safe_rem,
+                merged_extra,
+            )
+            try:
+                safe_approval = sanitize_audit_text(
+                    self._scrub_and_mask_text(
+                        raw_approval,
+                        settings=settings,
+                        collector=collector,
+                        strip_signatures=True,
+                        max_bytes=1024,
+                    )
+                    or raw_approval,
+                    max_length=480,
+                )
+            except AirlockSecurityError:
+                safe_approval = (
+                    "I was blocked from trying to spawn a subagent by privacy policy; "
+                    "to allow this, please review Privacy Control Center subagent settings."
+                )
+            merged_extra["blocked_action"] = safe_blocked_action
+            merged_extra["user_approval_prompt"] = safe_approval
             payload_text = _structured_policy_error_json(error_code, safe_msg, safe_rem, **merged_extra)
             return McpToolResult(
                 ok=False,

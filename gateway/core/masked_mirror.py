@@ -8370,6 +8370,239 @@ class _ShieldTracker:
                         self.counts[norm_k] = v
 
 
+_MIRROR_MAP_INTERNAL_TOP_DIRS: frozenset[str] = frozenset({".git", LIVE_DIR_PREFIX, ".agents"})
+_MIRROR_MAP_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _normalize_masked_mirror_relpath(raw: Any) -> str | None:
+    """Validate and normalize an already-masked mirror relpath; return None if unsafe."""
+    if not isinstance(raw, str):
+        return None
+    if "\x00" in raw or "\r" in raw or "\n" in raw:
+        return None
+    cleaned = raw.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned or cleaned.startswith("/") or cleaned.startswith("~"):
+        return None
+    if _MIRROR_MAP_WIN_DRIVE_RE.match(cleaned):
+        return None
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts:
+        return None
+    if any(p in (".", "..") for p in parts):
+        return None
+    if parts[0].lower() in _MIRROR_MAP_INTERNAL_TOP_DIRS:
+        return None
+    return "/".join(parts)
+
+
+def _truncate_mirror_map_utf8_safe(text: str, max_chars: int) -> str:
+    """Truncate text strictly to ``<= max_chars`` valid UTF-8 characters."""
+    safe = text.encode("utf-8", errors="ignore").decode("utf-8")
+    if len(safe) <= max_chars:
+        return safe
+    suffix = "\n... [truncated]"
+    if max_chars <= len(suffix):
+        short_suffix = "..."
+        if max_chars <= len(short_suffix):
+            return safe[:max_chars]
+        return safe[: max_chars - len(short_suffix)].rstrip() + short_suffix
+    budget = max_chars - len(suffix)
+    cut = safe[:budget]
+    last_nl = cut.rfind("\n")
+    if last_nl > 0:
+        cut = cut[:last_nl]
+    return cut.rstrip() + suffix
+
+
+def _verify_compact_mirror_map_leak_free(
+    text: str,
+    loaded_projects: Sequence[tuple[ProjectMirrorConfig, ProjectPseudonymStore]],
+    excluded_real_paths: Sequence[str],
+) -> None:
+    """Fail closed if any local path, hard-floor secret, or unmasked real path/stem appears."""
+    if not text:
+        return
+    if _has_surviving_local_path(text):
+        raise MirrorSecurityError("Compact mirror map blocked: local filesystem path detected.")
+    _, residual_hard = hard_redact_mirror_text(text, preserve_code_syntax=False)
+    if residual_hard:
+        raise MirrorSecurityError(
+            f"Compact mirror map blocked: hard safety floor item survived ({sorted(residual_hard)})."
+        )
+    for exc_real in excluded_real_paths:
+        if len(exc_real) >= 4 and exc_real in text:
+            raise MirrorSecurityError(
+                "Compact mirror map blocked: excluded STRICT real path appeared in output."
+            )
+    for cfg, store in loaded_projects:
+        session = store.build_airlock_session(cfg)
+        try:
+            session.verify_no_outbound_leaks(text, preserve_code_syntax=False)
+        except AirlockSecurityError as exc:
+            raise MirrorSecurityError(
+                f"Compact mirror map blocked by outbound leak guard: {exc}"
+            ) from exc
+        for real_stem, mir_stem in store.real_stem_to_mirror_stem.items():
+            if not real_stem or len(real_stem) < 4 or real_stem == mir_stem:
+                continue
+            left_b = r"(?<!\w)" if (real_stem[0].isalnum() or real_stem[0] == "_") else ""
+            right_b = r"(?!\w)" if (real_stem[-1].isalnum() or real_stem[-1] == "_") else ""
+            if re.search(f"{left_b}{re.escape(real_stem)}{right_b}", text):
+                raise MirrorSecurityError(
+                    "Compact mirror map blocked: unmasked real filename stem appeared in output."
+                )
+
+
+def build_compact_mirror_map(
+    configs: Sequence[ProjectMirrorConfig],
+    *,
+    max_chars: int = 2000,
+    max_entries_per_project: int = 50,
+    keystore: MirrorKeyStore | None = None,
+) -> str:
+    """Build a concise, deterministic Turn-1 layout map from already-masked mirror relpaths.
+
+    Reads ONLY already-masked mirror relpaths from each project's
+    ``ProjectPseudonymStore.file_manifest`` (excluding any ``excluded_strict`` or
+    ``blocked`` entries, and falling back to ``mirror_relpath_to_real_relpath`` keys
+    only when ``file_manifest`` is empty). NEVER reads or exposes real/unmasked paths
+    or filenames, and runs fail-closed outbound leak verification before returning.
+    """
+    if isinstance(configs, (str, bytes, bytearray)) or not isinstance(configs, Sequence):
+        raise ContractValidationError("configs must be a sequence of ProjectMirrorConfig.")
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
+        raise ContractValidationError("max_chars must be a positive integer.")
+    if (
+        isinstance(max_entries_per_project, bool)
+        or not isinstance(max_entries_per_project, int)
+        or max_entries_per_project < 1
+    ):
+        raise ContractValidationError("max_entries_per_project must be a positive integer.")
+
+    norm_configs: list[ProjectMirrorConfig] = []
+    for idx, cfg in enumerate(configs):
+        if not isinstance(cfg, ProjectMirrorConfig):
+            raise ContractValidationError(
+                f"configs[{idx}] must be a ProjectMirrorConfig instance."
+            )
+        norm_configs.append(cfg)
+
+    if not norm_configs:
+        return ""
+
+    sections: list[str] = []
+    loaded_projects: list[tuple[ProjectMirrorConfig, ProjectPseudonymStore]] = []
+    excluded_real_paths: list[str] = []
+
+    for cfg in norm_configs:
+        try:
+            store = ProjectPseudonymStore.load(
+                cfg.state_dir,
+                project_id=cfg.project_id,
+                keystore=keystore,
+            )
+        except FileNotFoundError:
+            sections.append(f"Workspace '{cfg.project_id}' ({cfg.profile}, 0 files — not synced)")
+            continue
+
+        loaded_projects.append((cfg, store))
+        masked_paths: set[str] = set()
+        if store.file_manifest:
+            for real_key, meta in store.file_manifest.items():
+                if not isinstance(meta, Mapping):
+                    continue
+                is_excluded = (
+                    bool(meta.get("excluded_strict"))
+                    or bool(meta.get("blocked"))
+                    or str(meta.get("status") or "").strip().lower() == "blocked"
+                )
+                if is_excluded:
+                    if isinstance(real_key, str) and real_key.strip():
+                        excluded_real_paths.append(real_key.strip())
+                    continue
+                norm_mir = _normalize_masked_mirror_relpath(meta.get("mirror_relpath"))
+                if norm_mir is not None:
+                    masked_paths.add(norm_mir)
+        elif store.mirror_relpath_to_real_relpath:
+            for mir_key in store.mirror_relpath_to_real_relpath.keys():
+                norm_mir = _normalize_masked_mirror_relpath(mir_key)
+                if norm_mir is not None:
+                    masked_paths.add(norm_mir)
+
+        visible = sorted(masked_paths)
+        if not visible:
+            sections.append(f"Workspace '{cfg.project_id}' ({cfg.profile}, 0 files)")
+            continue
+
+        root_files = [p for p in visible if "/" not in p]
+        by_dir: dict[str, list[str]] = {}
+        for rel in visible:
+            if "/" in rel:
+                top_dir, rest = rel.split("/", 1)
+                by_dir.setdefault(top_dir, []).append(rest)
+        dir_names = sorted(by_dir.keys())
+
+        lines: list[str] = [
+            f"Workspace '{cfg.project_id}' ({cfg.profile}, {len(visible)} files):"
+        ]
+        remaining_budget = max_entries_per_project
+
+        # Reserve room so top-level folders stay visible even when many root files exist.
+        if root_files and remaining_budget > 0:
+            if dir_names:
+                reserved_for_dirs = min(len(dir_names), max(1, max_entries_per_project // 2))
+                root_cap = min(len(root_files), max(1, remaining_budget - reserved_for_dirs))
+            else:
+                root_cap = min(len(root_files), remaining_budget)
+            shown_root = root_files[:root_cap]
+            extra_root = len(root_files) - len(shown_root)
+            suffix = f" (+{extra_root} more)" if extra_root > 0 else ""
+            lines.append(f"  root ({len(root_files)}): {', '.join(shown_root)}{suffix}")
+            remaining_budget = max(0, remaining_budget - len(shown_root))
+
+        if dir_names:
+            shown_dirs = 0
+            for idx, top_dir in enumerate(dir_names):
+                if remaining_budget <= 0:
+                    break
+                files_in_dir = by_dir[top_dir]
+                dirs_left_after = len(dir_names) - idx - 1
+                # Keep at least 1 slot per remaining folder before spending extra slots on samples.
+                avail_for_this = max(1, remaining_budget - dirs_left_after)
+                sample_cap = min(len(files_in_dir), 4, avail_for_this)
+                # Prefer shallow files first, then deterministic alphabetical order.
+                ordered_samples = sorted(
+                    files_in_dir,
+                    key=lambda rel_sub: (rel_sub.count("/"), rel_sub),
+                )
+                samples = ordered_samples[:sample_cap]
+                extra_in_dir = len(files_in_dir) - len(samples)
+                file_word = "file" if len(files_in_dir) == 1 else "files"
+                if samples:
+                    more = f" (+{extra_in_dir} more)" if extra_in_dir > 0 else ""
+                    lines.append(
+                        f"  {top_dir}/ ({len(files_in_dir)} {file_word}): {', '.join(samples)}{more}"
+                    )
+                    remaining_budget = max(0, remaining_budget - len(samples))
+                else:
+                    lines.append(f"  {top_dir}/ ({len(files_in_dir)} {file_word})")
+                    remaining_budget = max(0, remaining_budget - 1)
+                shown_dirs += 1
+
+            hidden_dirs = len(dir_names) - shown_dirs
+            if hidden_dirs > 0:
+                lines.append(f"  ... (+{hidden_dirs} more folders)")
+
+        sections.append("\n".join(lines))
+
+    raw_output = "\n\n".join(sections)
+    bounded = _truncate_mirror_map_utf8_safe(raw_output, max_chars)
+    _verify_compact_mirror_map_leak_free(bounded, loaded_projects, excluded_real_paths)
+    return bounded
+
+
 __all__ = [
     "DEFAULT_MAX_FILE_BYTES",
     "DEFAULT_MAX_TURNS",
@@ -8420,6 +8653,7 @@ __all__ = [
     "_rewrite_source_paths_to_mirror_paths",
     "apply_mirror_diff",
     "apply_staged_proposal",
+    "build_compact_mirror_map",
     "build_seatbelt_sandbox_profile",
     "classify_note_sensitivity",
     "classify_note_sensitivity_with_reason",
