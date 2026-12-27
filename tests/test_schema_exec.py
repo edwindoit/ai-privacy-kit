@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
+import sqlite3
 import sys
+import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +21,8 @@ from gateway.core import (  # noqa: E402
     SchemaLeakError,
     execute_restricted_sqlite,
     extract_sanitized_schema,
+    load_tabular_bytes,
+    load_tabular_file,
 )
 
 
@@ -219,6 +226,162 @@ class SchemaExecColumnAliasingTests(unittest.TestCase):
         )
         self.assertEqual(res_join.columns, ("col_1", "col_1_2"))
         self.assertEqual(res_join.rows, ({"col_1": 1, "col_1_2": 1},))
+
+
+def _make_ods(tables_xml: str, *, doctype: str = "") -> bytes:
+    content = (
+        f'<?xml version="1.0" encoding="UTF-8"?>{doctype}'
+        '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"'
+        ' xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"'
+        ' xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+        f"<office:body><office:spreadsheet>{tables_xml}</office:spreadsheet></office:body>"
+        "</office:document-content>"
+    ).encode("utf-8")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("content.xml", content)
+    return buf.getvalue()
+
+
+def _make_sqlite_bytes(setup_sql: str) -> bytes:
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "sample.sqlite"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(setup_sql)
+            conn.commit()
+        finally:
+            conn.close()
+        return db_path.read_bytes()
+
+
+class SchemaExecOdsAndSqliteTests(unittest.TestCase):
+    """Verify `.ods`, `.tsv`, and read-only `.sqlite`/`.db` loading & security guards."""
+
+    def test_ods_multi_sheet_repeated_cells_and_sql_execution(self) -> None:
+        ods_bytes = _make_ods(
+            '<table:table table:name="Sales">'
+            "<table:table-row>"
+            '<table:table-cell office:value-type="string"><text:p>region</text:p></table:table-cell>'
+            '<table:table-cell office:value-type="string"><text:p>revenue</text:p></table:table-cell>'
+            '<table:table-cell office:value-type="string"><text:p>active</text:p></table:table-cell>'
+            '<table:table-cell table:number-columns-repeated="1024"/>'
+            "</table:table-row>"
+            '<table:table-row table:number-rows-repeated="2">'
+            '<table:table-cell office:value-type="string"><text:p>North</text:p></table:table-cell>'
+            '<table:table-cell office:value-type="currency" office:value="150.5"><text:p>150.50</text:p></table:table-cell>'
+            '<table:table-cell office:value-type="boolean" office:boolean-value="true"><text:p>TRUE</text:p></table:table-cell>'
+            "</table:table-row>"
+            '<table:table-row table:number-rows-repeated="1048500"><table:table-cell/></table:table-row>'
+            "</table:table>"
+            '<table:table table:name="Targets">'
+            "<table:table-row>"
+            '<table:table-cell office:value-type="string"><text:p>quarter</text:p></table:table-cell>'
+            '<table:table-cell office:value-type="string"><text:p>goal</text:p></table:table-cell>'
+            "</table:table-row>"
+            "<table:table-row>"
+            '<table:table-cell office:value-type="string"><text:p>Q1</text:p></table:table-cell>'
+            '<table:table-cell office:value-type="float" office:value="500"><text:p>500</text:p></table:table-cell>'
+            "</table:table-row>"
+            "</table:table>"
+        )
+        tables = load_tabular_bytes(ods_bytes, "ledger.ods")
+        self.assertEqual(sorted(tables.keys()), ["ledger__Sales", "ledger__Targets"])
+        self.assertEqual(len(tables["ledger__Sales"]), 2)
+        self.assertEqual(tables["ledger__Sales"][0], {"region": "North", "revenue": 150.5, "active": True})
+
+        sanitized = extract_sanitized_schema(tables, "Sum revenue by region")
+        res = execute_restricted_sqlite(
+            tables,
+            "SELECT col_1, SUM(col_2) AS total_rev FROM table_1 GROUP BY col_1",
+            schema=sanitized,
+        )
+        self.assertEqual(res.rows, ({"region": "North", "total_rev": 301.0},))
+
+    def test_ods_security_xxe_zip_bomb_and_repeat_bounds(self) -> None:
+        xxe_ods = _make_ods(
+            '<table:table table:name="S"><table:table-row><table:table-cell><text:p>a</text:p></table:table-cell></table:table-row></table:table>',
+            doctype='<!DOCTYPE doc [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>',
+        )
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(xxe_ods, "evil.ods")
+
+        # Zip bomb compression ratio > 100x
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("content.xml", b"0" * (512 * 1024))
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(buf.getvalue(), "bomb.ods")
+
+        # Excessive number-columns-repeated on non-empty cell rejected
+        wide_ods = _make_ods(
+            '<table:table table:name="Wide"><table:table-row>'
+            '<table:table-cell table:number-columns-repeated="500" office:value-type="string"><text:p>X</text:p></table:table-cell>'
+            "</table:table-row></table:table>"
+        )
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(wide_ods, "wide.ods", max_cols=10)
+
+        # Excessive number-rows-repeated on non-empty row rejected
+        tall_ods = _make_ods(
+            '<table:table table:name="Tall">'
+            '<table:table-row><table:table-cell office:value-type="string"><text:p>col</text:p></table:table-cell></table:table-row>'
+            '<table:table-row table:number-rows-repeated="50"><table:table-cell office:value-type="string"><text:p>v</text:p></table:table-cell></table:table-row>'
+            "</table:table>"
+        )
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(tall_ods, "tall.ods", max_rows=10)
+
+    def test_sqlite_readonly_loading_bounds_and_symlink_rejection(self) -> None:
+        db_bytes = _make_sqlite_bytes(
+            """
+            CREATE TABLE accounts (id INTEGER, owner TEXT, balance REAL, raw_blob BLOB);
+            INSERT INTO accounts VALUES (1, 'Clara Vance', 1200.5, X'CAFEBABE');
+            INSERT INTO accounts VALUES (2, 'Jonas Mercer', 800.0, NULL);
+            CREATE TABLE regions (code TEXT, label TEXT);
+            INSERT INTO regions VALUES ('EU', 'Europe');
+            """
+        )
+        tables = load_tabular_bytes(db_bytes, "finance.sqlite")
+        self.assertEqual(sorted(tables.keys()), ["accounts", "regions"])
+        self.assertEqual(len(tables["accounts"]), 2)
+        self.assertEqual(tables["accounts"][0]["raw_blob"], "<blob:4B>")
+
+        sanitized = extract_sanitized_schema(tables, "Sum balance in accounts")
+        self.assertNotIn("Clara Vance", json.dumps(sanitized.to_prompt_dict()))
+        res = execute_restricted_sqlite(
+            tables,
+            "SELECT COUNT(*) AS n, SUM(col_3) AS total_bal FROM table_1",
+            schema=sanitized,
+        )
+        self.assertEqual(res.rows, ({"n": 2, "total_bal": 2000.5},))
+
+        # Magic header validation & row/table bounds
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(b"NOT_SQLITE_DATA" * 20, "bad.db")
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(db_bytes, "finance.db", max_tables=1)
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(db_bytes, "finance.sqlite3", max_rows=1)
+
+        # File loader: O_NOFOLLOW symlink rejection & zero modification to source DB
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "ledger.db"
+            db_file.write_bytes(db_bytes)
+            before_bytes = db_file.read_bytes()
+            loaded = load_tabular_file(db_file)
+            self.assertEqual(len(loaded["accounts"]), 2)
+            self.assertEqual(db_file.read_bytes(), before_bytes)
+
+            link_db = Path(tmp) / "link.db"
+            os.symlink(db_file, link_db)
+            with self.assertRaises(ContractValidationError):
+                load_tabular_file(link_db)
+
+    def test_tsv_loading_supported(self) -> None:
+        tsv_bytes = b"region\tamount\nEU\t125\nUS\t275\n"
+        tables = load_tabular_bytes(tsv_bytes, "summary.tsv")
+        self.assertEqual(tables["summary"], [{"region": "EU", "amount": 125}, {"region": "US", "amount": 275}])
 
 
 if __name__ == "__main__":

@@ -76,6 +76,7 @@ TRACK_A_MODULES = (
     "contracts",
     "diagnostics",
     "diff_risk",
+    "document_reader",
     "egress",
     "encoded_scanner",
     "router",
@@ -115,6 +116,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "tool_restore",
             },
             "diff_risk": {"router"},
+            "document_reader": {"contracts", "telemetry"},
             "egress": {"contracts"},
             "encoded_scanner": {"router"},
             "keystore": {"contracts", "telemetry"},
@@ -127,6 +129,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "contracts",
                 "control_center",
                 "desktop_agent",
+                "document_reader",
                 "keystore",
                 "masked_mirror",
                 "schema_exec",
@@ -150,6 +153,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "desktop_agent",
                 "diagnostics",
                 "diff_risk",
+                "document_reader",
                 "egress",
                 "encoded_scanner",
                 "entity_seeder",
@@ -207,7 +211,8 @@ class CoreDagAndPurityTests(unittest.TestCase):
         self.assertTrue(callable(PrivacyMcpServer))
         self.assertTrue(callable(PrivacyMcpHandlers))
         self.assertEqual(PRIVACY_MCP_PROTOCOL_VERSIONS, ("2025-03-26", "2024-11-05"))
-        self.assertEqual(len(PRIVACY_MCP_TOOL_NAMES), 12)
+        self.assertEqual(len(PRIVACY_MCP_TOOL_NAMES), 13)
+        self.assertIn("read_document", PRIVACY_MCP_TOOL_NAMES)
         self.assertIn("sandbox_exec", PRIVACY_MCP_TOOL_NAMES)
         self.assertIn("spawn_subagent", PRIVACY_MCP_TOOL_NAMES)
         self.assertEqual(VALID_SANDBOX_HARNESS_MODES, ("portable", "native_antigravity", "auto"))

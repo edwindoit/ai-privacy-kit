@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from typing import Any, Mapping
 from unittest import mock
@@ -1269,7 +1270,8 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
     def test_core_exports_include_mcp_and_harness_mode_constants(self) -> None:
         self.assertEqual(PRIVACY_MCP_PROTOCOL_VERSIONS, ("2025-03-26", "2024-11-05"))
         self.assertEqual(VALID_SANDBOX_HARNESS_MODES, ("portable", "native_antigravity", "auto"))
-        self.assertEqual(len(PRIVACY_MCP_TOOL_NAMES), 12)
+        self.assertEqual(len(PRIVACY_MCP_TOOL_NAMES), 13)
+        self.assertIn("read_document", PRIVACY_MCP_TOOL_NAMES)
         self.assertIn("sandbox_exec", PRIVACY_MCP_TOOL_NAMES)
         self.assertIn("spawn_subagent", PRIVACY_MCP_TOOL_NAMES)
 
@@ -4726,6 +4728,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
                 },
                 desktop_act_fn=lambda req: {"ok": True, "outline": "Clean window outline"},
                 image_read_fn=lambda path, q: "Revenue bar chart showing upward trend",
+                document_read_fn=lambda ws_name, rel, **kw: "Quarterly architecture memo for team review",
                 sandbox_exec_fn=lambda ws_name, argv, timeout_s: {
                     "ok": True,
                     "returncode": 0,
@@ -4763,6 +4766,8 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             self.assertTrue(r8.ok, r8.text)
             r9 = handlers.call_tool("read_image", {"workspace": "ws", "path": "chart.png", "question": "describe"})
             self.assertTrue(r9.ok, r9.text)
+            r9b = handlers.call_tool("read_document", {"workspace": "ws", "path": "memo.docx"})
+            self.assertTrue(r9b.ok, r9b.text)
             r10 = handlers.call_tool("sandbox_exec", {"workspace": "ws", "argv": ["echo", "ok"]})
             self.assertTrue(r10.ok, r10.text)
             r11 = handlers.call_tool(
@@ -4781,8 +4786,8 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             self.assertTrue(r14.is_error)
             self.assertEqual(r14.error_code, "invalid_params")
 
-            self.assertEqual(len(tool_events), 14)
-            self.assertEqual(len(handlers.tool_call_events), 14)
+            self.assertEqual(len(tool_events), 15)
+            self.assertEqual(len(handlers.tool_call_events), 15)
             seen_tools = {ev["tool_name"] for ev in tool_events}
             self.assertEqual(seen_tools, set(PRIVACY_MCP_TOOL_NAMES))
 
@@ -4809,7 +4814,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
                 self.assertIsInstance(ev["blocked"], bool)
                 self.assertIsInstance(ev["model_used"], str)
 
-            by_name = {ev["tool_name"]: ev for ev in tool_events[:12]}
+            by_name = {ev["tool_name"]: ev for ev in tool_events[:13]}
             self.assertEqual(
                 by_name["read_image"]["kept_local_summary"],
                 "Read image locally on-device (0 raw pixels sent)",
@@ -4846,10 +4851,10 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             self.assertEqual(by_name["spawn_subagent"]["model_used"], "neon")
 
             # Blocked & error event flags
-            self.assertEqual(tool_events[12]["status"], "blocked")
-            self.assertTrue(tool_events[12]["blocked"])
-            self.assertEqual(tool_events[13]["status"], "error")
-            self.assertFalse(tool_events[13]["blocked"])
+            self.assertEqual(tool_events[13]["status"], "blocked")
+            self.assertTrue(tool_events[13]["blocked"])
+            self.assertEqual(tool_events[14]["status"], "error")
+            self.assertFalse(tool_events[14]["blocked"])
 
             # Zero raw queries, filenames, paths, or PII in tool_call_events OR shield_log summaries!
             tool_blob = json.dumps(tool_events)
@@ -4874,7 +4879,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
                 self.assertNotIn(forbidden, shield_meta_blob)
 
             # LocalShieldEventLog stored all 14 Safe Tool calls with zero schema break!
-            self.assertEqual(len(shield_log.snapshot()), 14)
+            self.assertEqual(len(shield_log.snapshot()), 15)
 
             # spawn_subagent shield summary uses clean user-facing text (no raw status=/depth=/elapsed_ms=)
             sub_shield = next(ev for ev in shield_log.snapshot() if "MCP spawn_subagent" in ev["summary"])
@@ -6362,6 +6367,286 @@ class StandardizedPolicyNoticeTests(unittest.TestCase):
             self.assertFalse(r_ok_att.is_error, f"TEE attachment read should allow placeholder: {r_ok_att.text}")
             self.assertEqual(tee_calls, 2)
             self.assertEqual(tee_att_calls, 1)
+
+
+class PrivacyMcpReadDocumentAndExtendedTableTests(unittest.TestCase):
+    """End-to-end 3-wall privacy tests for `read_document` and `.ods`/`.sqlite` `analyze_table`."""
+
+    @staticmethod
+    def _make_docx_bytes(paragraph_text: str) -> bytes:
+        buf = io.BytesIO()
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body><w:p><w:r><w:t>{paragraph_text}</w:t></w:r></w:p></w:body>"
+            "</w:document>"
+        ).encode("utf-8")
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("word/document.xml", doc_xml)
+        return buf.getvalue()
+
+    @staticmethod
+    def _make_blank_pdf_bytes() -> bytes:
+        return (
+            b"%PDF-1.4\n"
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj\n"
+            b"xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n"
+            b"trailer << /Size 4 /Root 1 0 R >>\nstartxref\n183\n%%EOF\n"
+        )
+
+    def test_read_document_3_wall_masking_strict_withholding_and_lockdown(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mcp_doc_") as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            mir = root / "mir"
+            (src / "docs").mkdir(parents=True)
+            (src / "health").mkdir(parents=True)
+            mir.mkdir(parents=True)
+
+            # 1. Normal work DOCX with person + email + password (Hard Safety Floor strips password, Airlock masks person/email)
+            (src / "docs" / "proposal.docx").write_bytes(
+                self._make_docx_bytes(
+                    "Client contact Elena Lindqvist (elena@client-alpha.example), password=TopSecretPass99."
+                )
+            )
+            # 2. STRICT path PDF (health/labs.pdf) -> withheld BEFORE reading or calling Vision!
+            (src / "health" / "labs.pdf").write_bytes(self._make_blank_pdf_bytes())
+            # 3. Innocent path DOCX with STRICT medical content -> withheld post-extraction!
+            (src / "docs" / "notes.docx").write_bytes(
+                self._make_docx_bytes(
+                    "Patient ferritin 18 ug/L, blood panel clinical diagnosis and new prescription dosage."
+                )
+            )
+            # 4. In-memory ZIP archive with readable note + blocked .env
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("brief.txt", b"Contact Jonas Mercer at jonas@acme-work.example.")
+                zf.writestr(".env", b"API_KEY=sk-proj-syntheticKey1234567890abcd")
+            (src / "docs" / "bundle.zip").write_bytes(zbuf.getvalue())
+
+            vision_calls = 0
+
+            def _counting_vision(*a: Any, **kw: Any) -> dict[str, Any]:
+                nonlocal vision_calls
+                vision_calls += 1
+                return {"choices": [{"message": {"content": "should never be called"}}]}
+
+            v_reader = LocalVisionReader(
+                VisionReaderConfig(
+                    policy_mode="strict",
+                    endpoints=(
+                        VisionEndpointConfig(
+                            name="local-vlm",
+                            base_url="http://127.0.0.1:11434/v1",
+                            model="qwen-vl",
+                        ),
+                    ),
+                    enable_ocr_fallback=False,
+                ),
+                post_fn=_counting_vision,
+            )
+
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(),
+                workspaces=[{"name": "vault", "source_root": src, "mirror_root": mir}],
+                vision_reader=v_reader,
+            )
+
+            # A. Normal DOCX succeeds, strips secret via Hard Safety Floor, masks PII via live AirlockSession
+            r_ok = handlers.call_tool("read_document", {"workspace": "vault", "path": "docs/proposal.docx"})
+            self.assertTrue(r_ok.ok, r_ok.text)
+            self.assertIn("<untrusted_document_text", r_ok.text)
+            self.assertNotIn("TopSecretPass99", r_ok.text)
+            self.assertNotIn("Elena Lindqvist", r_ok.text)
+            self.assertNotIn("elena@client-alpha.example", r_ok.text)
+            self.assertIn("[SECRET_REDACTED]", r_ok.text)
+            self.assertIn("<<EMAIL_", r_ok.text)
+            self.assertNotIn(str(root), r_ok.text)
+
+            # B. STRICT path PDF withheld fail-closed with standardized prompt and ZERO vision calls
+            r_strict_path = handlers.call_tool("read_document", {"workspace": "vault", "path": "health/labs.pdf"})
+            self.assertTrue(r_strict_path.is_error)
+            self.assertEqual(r_strict_path.error_code, "disabled_by_policy")
+            payload_sp = json.loads(r_strict_path.text)
+            self.assertIn("blocked_action", payload_sp)
+            self.assertIn("user_approval_prompt", payload_sp)
+            self.assertEqual(vision_calls, 0)
+
+            # C. STRICT extracted text withheld fail-closed (zero raw text leaks)
+            r_strict_txt = handlers.call_tool("read_document", {"workspace": "vault", "path": "docs/notes.docx"})
+            self.assertTrue(r_strict_txt.is_error)
+            self.assertEqual(r_strict_txt.error_code, "disabled_by_policy")
+            self.assertNotIn("ferritin", r_strict_txt.text.lower())
+
+            # D. In-memory ZIP manifest & inner_path masking + .env refusal
+            r_zip = handlers.call_tool("read_document", {"workspace": "vault", "path": "docs/bundle.zip"})
+            self.assertTrue(r_zip.ok, r_zip.text)
+            self.assertIn("brief.txt", r_zip.text)
+            self.assertNotIn(".env", r_zip.text)
+
+            r_zip_inner = handlers.call_tool(
+                "read_document",
+                {"workspace": "vault", "path": "docs/bundle.zip", "inner_path": "brief.txt"},
+            )
+            self.assertTrue(r_zip_inner.ok, r_zip_inner.text)
+            self.assertNotIn("jonas@acme-work.example", r_zip_inner.text)
+            self.assertIn("<<EMAIL_", r_zip_inner.text)
+
+            r_zip_env = handlers.call_tool(
+                "read_document",
+                {"workspace": "vault", "path": "docs/bundle.zip", "inner_path": ".env"},
+            )
+            self.assertTrue(r_zip_env.is_error)
+            self.assertEqual(r_zip_env.error_code, "disabled_by_policy")
+
+            # E. Leak guard blocks if leak_guard_fn triggers
+            h_leak = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(),
+                workspaces=[{"name": "vault", "source_root": src, "mirror_root": mir}],
+                leak_guard_fn=lambda txt: (_ for _ in ()).throw(AirlockSecurityError("forced leak")),
+            )
+            r_leak = h_leak.call_tool("read_document", {"workspace": "vault", "path": "docs/proposal.docx"})
+            self.assertTrue(r_leak.is_error)
+            self.assertEqual(r_leak.error_code, "blocked_leak")
+
+            # G. mirror_strict_allowlist permits non-secret file while Hard Safety Floor STILL strips secrets;
+            #    mirror_strict_additions blocks extra paths fail-closed.
+            (src / "docs" / "extra_private.docx").write_bytes(
+                self._make_docx_bytes("Board draft for internal review only.")
+            )
+            (src / "health" / "public_guide.docx").write_bytes(
+                self._make_docx_bytes("Public wellness guide; api_key=sk-proj-syntheticKey1234567890abcd.")
+            )
+            h_ov = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    mirror_strict_allowlist=("health/public_guide.docx",),
+                    mirror_strict_additions=("docs/extra_private.docx",),
+                ),
+                workspaces=[{"name": "vault", "source_root": src, "mirror_root": mir}],
+            )
+            r_allow = h_ov.call_tool("read_document", {"workspace": "vault", "path": "health/public_guide.docx"})
+            self.assertTrue(r_allow.ok, r_allow.text)
+            self.assertNotIn("sk-proj-syntheticKey1234567890abcd", r_allow.text)
+            self.assertIn("[SECRET_REDACTED]", r_allow.text)
+
+            r_add = h_ov.call_tool("read_document", {"workspace": "vault", "path": "docs/extra_private.docx"})
+            self.assertTrue(r_add.is_error)
+            self.assertEqual(r_add.error_code, "disabled_by_policy")
+
+            # H. Path traversal, pseudonym_map.*, and leaked question rejected fail-closed
+            for bad_path in ("../escape.docx", ".git/config.pdf", "docs/pseudonym_map.docx"):
+                r_bad = handlers.call_tool("read_document", {"workspace": "vault", "path": bad_path})
+                self.assertTrue(r_bad.is_error, f"Must reject {bad_path!r}")
+
+            r_bad_q = handlers.call_tool(
+                "read_document",
+                {
+                    "workspace": "vault",
+                    "path": "docs/proposal.docx",
+                    "question": "Check token sk-proj-syntheticKey1234567890abcd",
+                },
+            )
+            self.assertTrue(r_bad_q.is_error)
+            self.assertEqual(r_bad_q.error_code, "blocked_leak")
+
+            # F. Lockdown hides and blocks read_document
+            h_lock = PrivacyMcpHandlers(
+                settings=ControlCenterSettings.default_for_lockdown(),
+                workspaces=[{"name": "vault", "source_root": src, "mirror_root": mir}],
+            )
+            self.assertNotIn("read_document", {t["name"] for t in h_lock.list_tools()})
+            r_lock = h_lock.call_tool("read_document", {"workspace": "vault", "path": "docs/proposal.docx"})
+            self.assertTrue(r_lock.is_error)
+            self.assertEqual(r_lock.error_code, "disabled_by_policy")
+
+    def test_analyze_table_supports_ods_and_readonly_sqlite(self) -> None:
+        import sqlite3
+        from gateway.core import ProjectPseudonymStore
+
+        with tempfile.TemporaryDirectory(prefix="mcp_tbl_ext_") as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            (src / "data").mkdir(parents=True)
+            mir.mkdir(parents=True)
+            st.mkdir(parents=True)
+
+            # Create ODS file
+            ods_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"'
+                ' xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"'
+                ' xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+                '<office:body><office:spreadsheet><table:table table:name="Budgets">'
+                '<table:table-row><table:table-cell office:value-type="string"><text:p>dept</text:p></table:table-cell>'
+                '<table:table-cell office:value-type="string"><text:p>spend</text:p></table:table-cell></table:table-row>'
+                '<table:table-row><table:table-cell office:value-type="string"><text:p>Ops</text:p></table:table-cell>'
+                '<table:table-cell office:value-type="float" office:value="300"><text:p>300</text:p></table:table-cell></table:table-row>'
+                '<table:table-row><table:table-cell office:value-type="string"><text:p>Ops</text:p></table:table-cell>'
+                '<table:table-cell office:value-type="float" office:value="200"><text:p>200</text:p></table:table-cell></table:table-row>'
+                "</table:table></office:spreadsheet></office:body></office:document-content>"
+            ).encode("utf-8")
+            ods_path = src / "data" / "budget.ods"
+            with zipfile.ZipFile(ods_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("content.xml", ods_xml)
+
+            # Create SQLite file
+            db_path = src / "data" / "metrics.sqlite"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.executescript(
+                    "CREATE TABLE sales (region TEXT, amount REAL);"
+                    "INSERT INTO sales VALUES ('EU', 400.0), ('EU', 600.0), ('US', 250.0);"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            store = ProjectPseudonymStore(st, project_id="demo")
+            store.file_manifest["data/budget.ods"] = {"excluded_strict": False}
+            store.file_manifest["data/metrics.sqlite"] = {"excluded_strict": False}
+
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(sandbox_prefer_deterministic_tables=True),
+                workspaces=[{"name": "demo", "source_root": src, "mirror_root": mir, "store": store}],
+            )
+
+            # ODS pure aggregate SQL
+            r_ods = handlers.call_tool(
+                "analyze_table",
+                {
+                    "workspace": "demo",
+                    "path": "data/budget.ods",
+                    "sql": "SELECT COUNT(*) AS n, SUM(col_2) AS total FROM table_1",
+                },
+            )
+            self.assertTrue(r_ods.ok, r_ods.text)
+            ods_payload = json.loads(r_ods.text)
+            self.assertEqual(ods_payload["raw_rows_sent"], 0)
+            self.assertEqual(ods_payload["rows"], [{"n": 2, "total": 500}])
+
+            # SQLite schema-only & pure aggregate SQL (and raw row dump blocked!)
+            r_db = handlers.call_tool(
+                "analyze_table",
+                {
+                    "workspace": "demo",
+                    "path": "data/metrics.sqlite",
+                    "sql": "SELECT COUNT(*) AS n, SUM(col_2) AS total FROM table_1",
+                },
+            )
+            self.assertTrue(r_db.ok, r_db.text)
+            db_payload = json.loads(r_db.text)
+            self.assertEqual(db_payload["rows"], [{"n": 3, "total": 1250.0}])
+
+            r_dump = handlers.call_tool(
+                "analyze_table",
+                {"workspace": "demo", "path": "data/metrics.sqlite", "sql": "SELECT * FROM table_1"},
+            )
+            self.assertTrue(r_dump.is_error)
+            self.assertEqual(r_dump.error_code, "disabled_by_policy")
 
 
 if __name__ == "__main__":
