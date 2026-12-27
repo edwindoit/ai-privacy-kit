@@ -201,6 +201,8 @@ DEFAULT_MAX_PARALLEL_CALLS = 4
 _HARD_REDACTED_MARKER_RE = re.compile(r"^\[[A-Z_]+_REDACTED\]$")
 
 V2_COMMANDS: frozenset[str] = frozenset({
+    "claude",
+    "codex",
     "config",
     "doctor",
     "init",
@@ -1755,6 +1757,86 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
     )
     ini.add_argument("--json", action="store_true", help="Output onboarding summary as JSON.")
 
+    for cli_name, cli_help in (
+        (
+            "claude",
+            "Launch Claude Code inside a Full-Seatbelt macOS sandbox locked to onboarded masked mirrors.",
+        ),
+        (
+            "codex",
+            "Launch Codex CLI inside a Full-Seatbelt macOS sandbox locked to onboarded masked mirrors.",
+        ),
+    ):
+        cp = sub.add_parser(cli_name, help=cli_help)
+        cp.add_argument(
+            "--project",
+            "--project-id",
+            dest="projects",
+            action="append",
+            default=[],
+            help="Mount only the specified onboarded mirror project ID(s) (repeatable; defaults to all onboarded mirrors).",
+        )
+        cp.add_argument(
+            "--allow-edits",
+            action="store_true",
+            help="Mount APFS CoW mirror clones writable and stage diffs into Review & Apply on exit.",
+        )
+        cp.add_argument(
+            "--allow-exec",
+            action="store_true",
+            help=(
+                "Allow offline Seatbelt-confined Bash execution inside Claude Code "
+                "(Codex CLI always uses its offline Seatbelt mirror_only shell for mirror file access)."
+            ),
+        )
+        cp.add_argument(
+            "--model",
+            default=None,
+            help=f"Optional model override passed to {cli_name}.",
+        )
+        cp.add_argument(
+            "--effort",
+            default=None,
+            help=f"Optional reasoning effort level for {cli_name}.",
+        )
+        cp.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Print the generated confinement plan and config without launching the CLI.",
+        )
+        cp.add_argument(
+            "--json",
+            action="store_true",
+            help="Output structured JSON (especially useful with --dry-run).",
+        )
+        cp.add_argument(
+            "--settings-path",
+            default=None,
+            help="Path to 0600 Control Center JSON (or ':memory:' for ephemeral defaults).",
+        )
+        cp.add_argument(
+            "--mirrors-root",
+            default=None,
+            help="Base directory for onboarded masked mirrors.",
+        )
+        cp.add_argument(
+            "--proposals-dir",
+            default=None,
+            help="Directory for staged edit proposals.",
+        )
+        cp.add_argument(
+            "--audit-log-path",
+            "--audit-log",
+            dest="audit_log_path",
+            default=None,
+            help="Path to 0600 audit ledger JSONL (its parent directory is added to sandbox deny paths).",
+        )
+        cp.add_argument(
+            "extra_args",
+            nargs=argparse.REMAINDER,
+            help="Optional extra CLI arguments after `--` (security flag overrides are refused).",
+        )
+
     mcp_p = sub.add_parser(
         "mcp",
         help="Run the portable stdlib-only Privacy MCP JSON-RPC 2.0 server over stdio.",
@@ -1806,7 +1888,11 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         ("apply", "Run optional local reconciler review and apply a staged proposal back to real files."),
         ("reject", "Delete a staged proposal without modifying real files."),
     ):
-        pp = prop_sub.add_parser(pact_name, help=pact_help)
+        pp = prop_sub.add_parser(
+            pact_name,
+            aliases=("review",) if pact_name == "show" else (),
+            help=pact_help,
+        )
         pp.add_argument(
             "--proposals-dir",
             default=None,
@@ -3422,6 +3508,43 @@ def build_default_mcp_server(
     )
 
 
+def _run_sandbox_cli(args: argparse.Namespace) -> int:
+    from .core.sandbox_cli import (  # noqa: PLC0415
+        SandboxCliConfig,
+        format_sandbox_cli_summary,
+        launch_sandbox_cli,
+    )
+
+    resolved_settings = resolve_control_settings_path(getattr(args, "settings_path", None))
+    resolved_mirrors = _resolve_mirrors_root(getattr(args, "mirrors_root", None))
+    resolved_proposals = resolve_proposals_dir(getattr(args, "proposals_dir", None))
+    raw_audit = getattr(args, "audit_log_path", None)
+    resolved_audit = Path(raw_audit).expanduser() if raw_audit else default_audit_ledger_path()
+
+    cfg = SandboxCliConfig(
+        cli=str(args.command),  # type: ignore[arg-type]
+        projects=tuple(getattr(args, "projects", ()) or ()),
+        allow_edits=bool(getattr(args, "allow_edits", False)),
+        allow_exec=bool(getattr(args, "allow_exec", False)),
+        model=getattr(args, "model", None),
+        effort=getattr(args, "effort", None),
+        extra_args=tuple(getattr(args, "extra_args", ()) or ()),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        settings_path=resolved_settings,
+        mirrors_root=resolved_mirrors,
+        proposals_dir=resolved_proposals,
+        audit_log_path=resolved_audit,
+    )
+    res = launch_sandbox_cli(cfg)
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
+    else:
+        summary = format_sandbox_cli_summary(res)
+        if summary:
+            print(summary)
+    return int(res.returncode)
+
+
 def _run_mcp(args: argparse.Namespace) -> int:
     server = build_default_mcp_server(
         settings_path=args.settings_path,
@@ -3872,7 +3995,7 @@ def _run_proposals(args: argparse.Namespace) -> int:
     if proposal is None:
         raise ContractValidationError(f"Proposal not found: {prop_id!r}.")
 
-    if action == "show":
+    if action in ("show", "review"):
         files_out: list[dict[str, Any]] = []
         for sf in proposal.files:
             files_out.append(
@@ -5782,6 +5905,8 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
     if cmd not in V2_COMMANDS:
         return None
     try:
+        if cmd in ("claude", "codex"):
+            return _run_sandbox_cli(args)
         if cmd == "setup":
             return _run_setup(args)
         if cmd == "config":

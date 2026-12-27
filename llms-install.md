@@ -159,9 +159,10 @@ If an older install does not know `--background`, run the same command without i
 > *You also chose Desktop Control: in macOS, open System Settings → Privacy & Security, and turn on **Python** under Screen Recording and Accessibility.*
 >
 > **How to start a protected chat**
-> - Open a **new** chat in your AI app and begin with *"Use Privacy Shield to work on my Notes folder."* Your AI then gets the Safe Tools and a sealed place to work on the safe copy. The app itself keeps its normal access to your files and the internet, so it is not a full sandbox.
+> - **Full sandbox in Terminal (recommended on Mac):** run `privacy-kit claude` or `privacy-kit codex` (add `--allow-edits` when you want edits staged for review). The whole AI agent runs inside the offline sandbox with Safe Tools and zero access to the rest of your Mac.
+> - Or open a **new** chat in your AI app and begin with *"Use Privacy Shield to work on my Notes folder."* Your AI then gets the Safe Tools and a sealed place to work on the safe copy. The app itself keeps its normal access to your files and the internet, so it is not a full sandbox.
 > - **In T3 Code with a Privacy Shield Custom Frontend**, turn on **Privacy Shield** in the permissions menu at the bottom right. This goes further: the whole AI agent runs inside the sandbox.
-> - Your real files change only when you say so. To see the waiting edits, paste this in Terminal: `privacy-kit mirror diff --project notes`. To accept them: `privacy-kit mirror apply --project notes`.
+> - Your real files change only when you say so. To see the waiting edits, paste this in Terminal: `privacy-kit mirror diff --project notes` (or `privacy-kit proposals review <proposal_id>` after a sandboxed Terminal chat). To accept them: `privacy-kit mirror apply --project notes` or `privacy-kit proposals apply <proposal_id>`.
 
 Leave out what the user skipped, and say what is not protected yet. Show the Desktop Control line only if the user chose it, and the Custom Frontend line only inside T3 Code. If the user gave no key yet, say that Sensitive files wait safely until then, and how to add it.
 

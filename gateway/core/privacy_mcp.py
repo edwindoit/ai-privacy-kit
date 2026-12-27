@@ -63,18 +63,23 @@ from .airlock import (
 from .contracts import (
     ContractValidationError,
     CoreGatewayError,
+    EgressBlockedError,
     SchemaExecutionError,
     SchemaLeakError,
     SensitivityLevel,
     SqlPolicyViolationError,
 )
 from .control_center import (
+    CURATED_TEE_PROVIDERS,
     ControlCenterSettings,
+    DEFAULT_TEE_PROXY_URLS,
+    LOCAL_TEE_PROXY_PROVIDERS,
     VALID_BROWSER_INTERACTION_MODES,
     apply_settings_custom_strip,
     is_irreversible_write_action,
     is_local_only_lockdown,
     is_sensitive_system_app,
+    normalize_local_tee_proxy_endpoint,
     validate_execution_lane,
 )
 from .desktop_agent import (
@@ -106,7 +111,7 @@ from .document_reader import (
     read_file_bytes_nofollow,
     validate_archive_entry_path,
 )
-from .keystore import MirrorKeyStore
+from .keystore import KeyStoreError, MirrorKeyStore, load_secret_key
 from .masked_mirror import (
     MirrorSecurityError,
     ProjectMirrorConfig,
@@ -951,6 +956,7 @@ class _CallShieldCollector:
         self.hit_count: int | None = None
         self.row_count: int | None = None
         self.model_used: str = ""
+        self.used_tee_vision: bool = False
         self.shield_emitted: bool = False
 
     def record_item(
@@ -2258,8 +2264,12 @@ def _build_tool_call_kept_local_summary(
         return f"Rejected {safe_tool} locally due to invalid parameters or tool error"
 
     if safe_tool == "read_image":
+        if collector.used_tee_vision:
+            return "Read image via Private Cloud AI (TEE)"
         return "Read image locally on-device (0 raw pixels sent)"
     if safe_tool == "read_document":
+        if collector.used_tee_vision:
+            return "Read document via Private Cloud AI (TEE) (masked before cloud)"
         return "Read document locally on-device (masked before cloud)"
     if safe_tool == "analyze_table":
         if isinstance(collector.row_count, int) and not isinstance(collector.row_count, bool) and collector.row_count >= 0:
@@ -2290,6 +2300,153 @@ def _build_tool_call_kept_local_summary(
     if safe_tool == "propose_action":
         return "Recorded host action proposal locally with policy gate"
     return f"Executed {safe_tool} locally with privacy guard"
+
+
+def _is_tee_vision_backend(backend_used: Any) -> bool:
+    """Return True when a vision backend identifier represents Verified E2EE TEE routing."""
+    return str(backend_used or "").startswith(("tee_vision:", "tee-"))
+
+
+def _resolve_tee_model_label(
+    settings: ControlCenterSettings | Mapping[str, Any] | Any,
+    backend_used: Any,
+) -> str:
+    """Resolve a safe audit model label for TEE vision calls without falling back to local model names."""
+    configured = str(_setting_attr(settings, "openweight_zdr_model", "") or "").strip()
+    if configured:
+        lbl = _safe_tool_model_label(configured)
+        if lbl:
+            return lbl
+    tee_provider = str(_setting_attr(settings, "tee_provider", "") or "").strip().lower()
+    default_model = str(CURATED_TEE_PROVIDERS.get(tee_provider, {}).get("default_model") or "").strip()
+    if default_model:
+        lbl = _safe_tool_model_label(default_model)
+        if lbl:
+            return lbl
+    return _safe_tool_model_label(str(backend_used or ""))
+
+
+def _setting_attr(settings: Any, name: str, default: Any = None) -> Any:
+    if isinstance(settings, Mapping):
+        return settings.get(name, default)
+    return getattr(settings, name, default)
+
+
+def is_tee_vision_allowed(
+    settings: ControlCenterSettings | Mapping[str, Any] | Any,
+    *,
+    is_strict_file: bool = False,
+) -> bool:
+    """Return True only when Verified E2EE TEE vision routing is explicitly allowed (fail-closed).
+
+    Requires:
+    - Not in local-only lockdown (`is_local_only_lockdown(settings)` is False).
+    - `default_engine != "local_only"` and `image_policy_mode` is not `"local_only"`/`"strict"`/`"off"`.
+    - `strict_file_policy` is not `"block"`, `"block_and_notify"`, or `"local_only"`.
+    - For STRICT files, `private_files_mode != "local_only"` and `strict_file_policy` explicitly
+      allows TEE (`"tee"`, `"tee_zdr"`, or `"route_zdr"`).
+    - For non-STRICT files, either `strict_file_policy` allows TEE or `openweight_zdr_enabled` is True.
+    - Verified direct local E2EE TEE provider (`tinfoil`, `maple`, or `custom_tee_proxy`) with a
+      valid loopback-only URL (`allow_tailscale=False`).
+    """
+    if settings is None or is_local_only_lockdown(settings):
+        return False
+
+    default_engine = str(_setting_attr(settings, "default_engine", "") or "").strip().lower()
+    if default_engine == "local_only":
+        return False
+
+    image_policy = str(_setting_attr(settings, "image_policy_mode", "ask") or "ask").strip().lower()
+    if image_policy in ("local_only", "strict", "off"):
+        return False
+
+    strict_policy = str(_setting_attr(settings, "strict_file_policy", "") or "").strip().lower()
+    private_files_mode = str(_setting_attr(settings, "private_files_mode", "") or "").strip().lower()
+    zdr_enabled = bool(_setting_attr(settings, "openweight_zdr_enabled", False))
+
+    if strict_policy in ("block", "block_and_notify", "local_only"):
+        return False
+
+    tee_strict_allowed = strict_policy in ("tee", "tee_zdr", "route_zdr")
+    if is_strict_file:
+        if private_files_mode == "local_only" or not tee_strict_allowed:
+            return False
+    elif not (tee_strict_allowed or zdr_enabled):
+        return False
+
+    tee_provider = str(_setting_attr(settings, "tee_provider", "") or "").strip().lower()
+    if tee_provider not in LOCAL_TEE_PROXY_PROVIDERS:
+        return False
+
+    raw_url = str(_setting_attr(settings, "tee_proxy_url", "") or "").strip()
+    if not raw_url and tee_provider in ("tinfoil", "maple"):
+        raw_url = DEFAULT_TEE_PROXY_URLS[tee_provider]
+    if not raw_url:
+        return False
+
+    try:
+        normalize_local_tee_proxy_endpoint(
+            raw_url,
+            "/chat/completions",
+            tee_provider,
+            allow_tailscale=False,
+        )
+    except (EgressBlockedError, ContractValidationError, ValueError):
+        return False
+    return True
+
+
+def _resolve_tee_vision_endpoint(
+    settings: ControlCenterSettings | Mapping[str, Any] | Any,
+    *,
+    is_strict_file: bool = False,
+) -> VisionEndpointConfig | None:
+    """Resolve a validated loopback-only Verified E2EE TEE `VisionEndpointConfig`, or None."""
+    if not is_tee_vision_allowed(settings, is_strict_file=is_strict_file):
+        return None
+
+    tee_provider = str(_setting_attr(settings, "tee_provider", "") or "").strip().lower()
+    raw_url = str(_setting_attr(settings, "tee_proxy_url", "") or "").strip()
+    if not raw_url and tee_provider in ("tinfoil", "maple"):
+        raw_url = DEFAULT_TEE_PROXY_URLS[tee_provider]
+    try:
+        base_url, _chat_url = normalize_local_tee_proxy_endpoint(
+            raw_url,
+            "/chat/completions",
+            tee_provider,
+            allow_tailscale=False,
+        )
+    except (EgressBlockedError, ContractValidationError, ValueError):
+        return None
+
+    provider_meta = CURATED_TEE_PROVIDERS.get(tee_provider, {})
+    model = str(_setting_attr(settings, "openweight_zdr_model", "") or "").strip()
+    if not model:
+        model = str(provider_meta.get("default_model") or "").strip()
+    if not model:
+        return None
+
+    raw_key_file = str(
+        _setting_attr(settings, "tee_api_key_file", "")
+        or provider_meta.get("api_key_file")
+        or ""
+    ).strip()
+    key_path: Path | None = None
+    if raw_key_file:
+        key_path = Path(raw_key_file).expanduser()
+        try:
+            load_secret_key(api_key_file=key_path, error_cls=VisionSecurityError)
+        except (KeyStoreError, VisionSecurityError, ContractValidationError, OSError):
+            return None
+
+    return VisionEndpointConfig(
+        name=f"tee-{tee_provider}",
+        base_url=base_url,
+        model=model,
+        allow_tailscale=False,
+        api_key_file=key_path,
+        is_tee_proxy=True,
+    )
 
 
 class PrivacyMcpHandlers:
@@ -6357,10 +6514,18 @@ class PrivacyMcpHandlers:
     # Tool 10: read_image
     # -----------------------------------------------------------------------
 
-    def _get_vision_reader(self, settings: ControlCenterSettings) -> LocalVisionReader:
+    def _get_vision_reader(
+        self,
+        settings: ControlCenterSettings,
+        *,
+        is_strict_file: bool = False,
+    ) -> LocalVisionReader:
         if self._vision_reader is not None:
             return self._vision_reader
         endpoints: list[VisionEndpointConfig] = []
+        tee_endpoint = _resolve_tee_vision_endpoint(settings, is_strict_file=is_strict_file)
+        if tee_endpoint is not None:
+            endpoints.append(tee_endpoint)
         if settings.local_vision_url and settings.local_vision_model:
             endpoints.append(
                 VisionEndpointConfig(
@@ -6628,12 +6793,51 @@ class PrivacyMcpHandlers:
                 settings=settings, collector=collector, extra={"raw_pixels_sent": 0},
             )
 
+        raw_name_check = raw_display_name.strip() if isinstance(raw_display_name, str) else ""
+        raw_norm = raw_name_check.replace("\\", "/") if raw_name_check else ""
+        raw_leaf = raw_norm.rsplit("/", 1)[-1].strip() if raw_norm else ""
+        raw_is_abs = bool(raw_norm) and (raw_norm.startswith("/") or bool(re.match(r"^[A-Za-z]:", raw_norm)))
         safe_name = _sanitize_comms_attachment_display_name(raw_display_name)
+        if (
+            (
+                raw_leaf
+                and (
+                    _is_hard_locked_secret_file(raw_leaf)
+                    or raw_leaf.lower().startswith("pseudonym_map.")
+                )
+            )
+            or (raw_name_check and not raw_is_abs and _is_hard_locked_secret_file(raw_name_check))
+            or _is_hard_locked_secret_file(safe_name)
+            or safe_name.lower().startswith("pseudonym_map.")
+        ):
+            return self._safe_policy_error(
+                "read_image", "connector", "disabled_by_policy",
+                "Comms image attachment matches a hard-locked secret/credential filename and cannot be read via cloud MCP (0 raw pixels sent).",
+                "Keep secret/credential image attachments strictly local-only.",
+                settings=settings, collector=collector,
+                extra={"raw_pixels_sent": 0, "reason_code": "strict_file_blocked"},
+            )
+
+        strict_policy = str(_setting_attr(settings, "strict_file_policy", "") or "").strip().lower()
+        private_files_mode = str(_setting_attr(settings, "private_files_mode", "") or "").strip().lower()
+        att_is_strict = (
+            _is_strict_relpath(safe_name, allowlist=())
+            or classify_note_sensitivity(safe_name, "") == SensitivityLevel.STRICT
+            or (
+                bool(raw_leaf)
+                and (
+                    _is_strict_relpath(raw_leaf, allowlist=())
+                    or classify_note_sensitivity(raw_leaf, "") == SensitivityLevel.STRICT
+                )
+            )
+            or private_files_mode == "local_only"
+            or strict_policy in ("block", "block_and_notify", "local_only")
+        )
         sess = self._get_airlock_session(settings)
         eff_policy = parse_image_policy_mode(settings.image_policy_mode)
 
         try:
-            reader = self._get_vision_reader(settings)
+            reader = self._get_vision_reader(settings, is_strict_file=att_is_strict)
             res = reader.read_image(
                 bytes(raw_bytes),
                 display_name=safe_name,
@@ -6965,11 +7169,16 @@ class PrivacyMcpHandlers:
                 settings=settings, collector=collector,
             )
 
-        # Built-in on-device LocalVisionReader + offline OCR fallback (0 raw pixels outbound).
+        # Built-in on-device LocalVisionReader (+ optional Verified E2EE TEE) + offline OCR fallback.
+        file_is_strict = (not is_allowlisted) and (
+            override == "sensitive"
+            or classify_note_sensitivity(real_rel, "") == SensitivityLevel.STRICT
+            or _is_strict_relpath(real_rel, allowlist=())
+        )
         try:
             # Verify symlink-free, regular file, and valid magic bytes fail-closed!
             image_bytes, _mime = load_image_bytes_safe(target_path)
-            reader = self._get_vision_reader(settings)
+            reader = self._get_vision_reader(settings, is_strict_file=file_is_strict)
             res = reader.read_image(
                 image_bytes,
                 display_name="attached_image_1",
@@ -7013,11 +7222,15 @@ class PrivacyMcpHandlers:
                 collector.record_item(lbl, f"[image_{lbl.lower()}]", f"[{lbl}_REDACTED]", "stripped")
 
         if res.status in ("local_vision", "local_ocr"):
-            vision_lbl = (
-                _safe_tool_model_label(settings.local_vision_model)
-                if res.status == "local_vision"
-                else "local-ocr"
-            )
+            if res.status == "local_vision":
+                used_tee = _is_tee_vision_backend(res.backend_used)
+                if used_tee:
+                    collector.used_tee_vision = True
+                    vision_lbl = _resolve_tee_model_label(settings, res.backend_used)
+                else:
+                    vision_lbl = _safe_tool_model_label(settings.local_vision_model)
+            else:
+                vision_lbl = "local-ocr"
             if vision_lbl:
                 collector.model_used = vision_lbl
             extracted_probe = res.extracted_text or res.masked_text or ""
@@ -7296,14 +7509,34 @@ class PrivacyMcpHandlers:
         effective_doc_ext = (
             detect_document_extension(norm_inner) if (doc_ext in ARCHIVE_EXTENSIONS and norm_inner) else doc_ext
         )
+        doc_is_strict = (
+            (
+                (not is_allowlisted)
+                and (
+                    override == "sensitive"
+                    or classify_note_sensitivity(real_rel, "") == SensitivityLevel.STRICT
+                    or _is_strict_relpath(real_rel, allowlist=())
+                )
+            )
+            or (
+                norm_inner is not None
+                and (
+                    classify_note_sensitivity(norm_inner, "") == SensitivityLevel.STRICT
+                    or _is_strict_relpath(norm_inner, allowlist=())
+                )
+            )
+        )
         if effective_doc_ext == ".pdf" and raw_img_mode != "off" and (
-            self._vision_reader is not None or settings.local_vision_url or settings.enable_ocr_fallback
+            self._vision_reader is not None
+            or is_tee_vision_allowed(settings, is_strict_file=doc_is_strict)
+            or settings.local_vision_url
+            or settings.enable_ocr_fallback
         ):
             eff_img_policy = parse_image_policy_mode(settings.image_policy_mode)
 
             def _read_pdf_page(page_png: Path, page_num: int) -> str:
                 img_bytes, _mime = load_image_bytes_safe(page_png)
-                reader = self._get_vision_reader(settings)
+                reader = self._get_vision_reader(settings, is_strict_file=doc_is_strict)
                 # Use an isolated ephemeral session for OCR/Vision I/O so self._session is never
                 # mutated outside self._session_lock; final Wall 2/3 masking runs once under lock.
                 with self._session_lock:
@@ -7324,6 +7557,11 @@ class PrivacyMcpHandlers:
                 )
                 if v_res.status not in ("local_vision", "local_ocr"):
                     return ""
+                if v_res.status == "local_vision" and _is_tee_vision_backend(v_res.backend_used):
+                    collector.used_tee_vision = True
+                    tee_lbl = _resolve_tee_model_label(settings, v_res.backend_used)
+                    if tee_lbl:
+                        collector.model_used = tee_lbl
                 page_txt = v_res.extracted_text or v_res.masked_text or ""
                 if (
                     _is_hard_locked_secret_file(real_rel, page_txt)
@@ -9527,4 +9765,5 @@ __all__ = [
     "SUBAGENT_MODEL_PROFILES",
     "SubagentRequest",
     "SubagentResult",
+    "is_tee_vision_allowed",
 ]
