@@ -1691,6 +1691,61 @@ class VerifiedTeeAndQuestionAwareVisionTests(unittest.TestCase):
             with self.assertRaises(EgressBlockedError):
                 client_tee._post_json_http(tampered_ep, {"messages": []}, {})
 
+    def test_build_vision_prompt_blocks_post_normalization_reassembly_and_preserves_airlock_placeholders(self) -> None:
+        pocs = [
+            ("Check NL91\nABNA\t0417\u20281643 00", ("NL91", "ABNA", "0417", "1643")),
+            ("Header Bearer\nSuperSecretToken1234567890", ("SuperSecretToken1234567890",)),
+            ("Check password:\u2028SuperSecretPass999", ("SuperSecretPass999",)),
+            ("Card 4532<x>0151<x>1283<x>0366", ("4532", "0151", "1283", "0366")),
+            ("Check NL91---ABNA===0417```1643 00", ("NL91", "ABNA", "0417", "1643")),
+        ]
+        for raw_q, forbidden_fragments in pocs:
+            prompt = build_vision_prompt(question=raw_q)
+            q_line = next(line for line in prompt.splitlines() if line.startswith("Question: "))
+            extracted_q = q_line[len("Question: ") :]
+            for frag in forbidden_fragments:
+                self.assertNotIn(
+                    frag,
+                    extracted_q,
+                    f"Reassembled secret fragment {frag!r} survived in vision prompt for {raw_q!r}: {extracted_q!r}",
+                )
+
+        # Legitimate Airlock placeholder must not be eaten by XML tag stripping or falsely flagged.
+        masked_q = "What total did <<PERSON_a1b2c3d4>> pay on this receipt?"
+        masked_prompt = build_vision_prompt(question=masked_q)
+        masked_q_line = next(line for line in masked_prompt.splitlines() if line.startswith("Question: "))
+        self.assertIn("PERSON_a1b2c3d4", masked_q_line)
+        self.assertNotIn("<", masked_q_line)
+        self.assertNotIn(">", masked_q_line)
+
+        # TEE endpoint MUST fail closed with 0 calls on all split Hard Safety Floor PoCs,
+        # while allowing the legitimate masked placeholder question cleanly.
+        tee_calls = 0
+
+        def _counting_tee_post(_url: str, _payload: Any, _headers: Any, _timeout: float) -> dict[str, Any]:
+            nonlocal tee_calls
+            tee_calls += 1
+            return {"choices": [{"message": {"content": "Total: EUR 42"}}]}
+
+        tee_ep = VisionEndpointConfig(
+            name="tinfoil-tee",
+            base_url="http://127.0.0.1:3301/v1",
+            model="gemma4-31b",
+            is_tee_proxy=True,
+        )
+        reader_tee = LocalVisionReader(
+            VisionReaderConfig(policy_mode="strict", endpoints=(tee_ep,), enable_ocr_fallback=False),
+            post_fn=_counting_tee_post,
+        )
+        for raw_q, _ in pocs:
+            with self.assertRaises(VisionSecurityError, msg=f"TEE must block split PoC: {raw_q!r}"):
+                reader_tee.read_image(MINIMAL_PNG, question=raw_q)
+        self.assertEqual(tee_calls, 0)
+
+        res_masked = reader_tee.read_image(MINIMAL_PNG, question=masked_q)
+        self.assertEqual(res_masked.status, "local_vision")
+        self.assertEqual(tee_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

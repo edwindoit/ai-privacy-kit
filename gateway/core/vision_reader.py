@@ -46,6 +46,7 @@ from .airlock import (
     AirlockSecurityError,
     AirlockSession,
     IBAN_LENGTHS,
+    TYPED_TOKEN_RE,
     _AUTH_HEADER_RE,
     _FILE_URI_QUOTED_RE,
     _FILE_URI_RE,
@@ -205,12 +206,66 @@ def _require_non_empty_prompt(value: Any, name: str) -> str:
     return value.strip()
 
 
+def normalize_vision_question_text(question: str) -> str:
+    """Normalize a vision question using the exact control/tag/delimiter rules of ``build_vision_prompt``.
+
+    Strips bidi override/isolate controls, converts legitimate Airlock typed placeholders
+    (e.g. ``<<PERSON_a1b2c3d4>>`` -> ``PERSON_a1b2c3d4``) without leaving angle brackets,
+    and collapses C0/C1/Unicode line controls, chat-template tokens, XML/HTML tags,
+    bare angle brackets, and delimiter runs into single ASCII spaces.
+    """
+    if not isinstance(question, str):
+        raise ContractValidationError("question must be a string.")
+    # Strip bidi override/isolate controls first so obfuscated text cannot evade checks.
+    cleaned = _BIDI_CONTROL_RE.sub("", question)
+    # Strip C0/C1 controls and Unicode line/paragraph separators into single spaces.
+    cleaned = _CONTROL_CHAR_RE.sub(" ", cleaned)
+    # Preserve legitimate Airlock placeholder identifiers (stripping `<<` / `>>` to spaces)
+    # before XML/HTML tag removal so `<PERSON_a1b2c3d4>` is not erased as an XML tag.
+    cleaned = TYPED_TOKEN_RE.sub(lambda m: f" {m.group(0)[2:-2]} ", cleaned)
+    # Neutralize chat-template control tokens, XML/HTML tags, bare angle brackets, and delimiter runs.
+    cleaned = _VISION_CHAT_TOKEN_RE.sub(" ", cleaned)
+    cleaned = _VISION_XML_TAG_RE.sub(" ", cleaned)
+    cleaned = cleaned.replace("<", " ").replace(">", " ")
+    cleaned = _VISION_DELIMITER_RUN_RE.sub(" ", cleaned)
+    return re.sub(r" {2,}", " ", cleaned).strip()
+
+
+def sanitize_vision_question(
+    question: str,
+    *,
+    max_chars: int = DEFAULT_MAX_VISION_QUESTION_CHARS,
+) -> str:
+    """Scrub, normalize, re-scrub, and length-cap a vision focus question."""
+    if not isinstance(question, str):
+        raise ContractValidationError("question must be a string.")
+    cap = _require_int(max_chars, "max_chars", minimum=1)
+    # 1. Strip bidi controls and scrub Hard Safety Floor items BEFORE normalization.
+    cleaned = _BIDI_CONTROL_RE.sub("", question)
+    cleaned, _ = hard_scrub_extracted_text(cleaned)
+    # 2. Apply space-producing normalization (controls, chat tokens, XML tags, angle brackets, delimiters).
+    cleaned = normalize_vision_question_text(cleaned)
+    # 3. Re-scrub AFTER normalization so space-delimited items split across \n, \t, \u2028,
+    #    <x>, ---, ===, or ``` cannot survive reassembly.
+    cleaned, _ = hard_scrub_extracted_text(cleaned)
+    cleaned = re.sub(r" {2,}", " ", cleaned).strip()
+    if len(cleaned) > cap:
+        cleaned = cleaned[:cap].rstrip()
+        cleaned, _ = hard_scrub_extracted_text(cleaned)
+        cleaned = re.sub(r" {2,}", " ", cleaned).strip()
+    return cleaned
+
+
 def _assert_tee_prompt_safe(text: str, *, label: str) -> None:
     """Fail closed if text bound for a TEE vision endpoint contains Hard Safety Floor items or local paths."""
     if not text:
         return
     stripped_bidi = _BIDI_CONTROL_RE.sub("", text)
-    candidates = (text,) if stripped_bidi == text else (text, stripped_bidi)
+    normalized = normalize_vision_question_text(text)
+    candidates: list[str] = []
+    for cand in (text, stripped_bidi, normalized):
+        if cand and cand not in candidates:
+            candidates.append(cand)
     for candidate in candidates:
         _, hard_hits = hard_scrub_extracted_text(candidate)
         if hard_hits:
@@ -237,20 +292,7 @@ def build_vision_prompt(
     if not isinstance(question, str):
         raise ContractValidationError("question must be a string or None.")
     cap = _require_int(max_question_chars, "max_question_chars", minimum=1)
-    # Strip bidi override/isolate controls first so obfuscated secrets cannot evade scrubbing.
-    cleaned = _BIDI_CONTROL_RE.sub("", question)
-    # Permanently scrub Hard Safety Floor secrets, IDs, payment cards, and local paths.
-    cleaned, _ = hard_scrub_extracted_text(cleaned)
-    # Strip C0/C1 controls and Unicode line/paragraph separators into single spaces.
-    cleaned = _CONTROL_CHAR_RE.sub(" ", cleaned)
-    # Neutralize chat-template control tokens, XML/HTML tags, bare angle brackets, and delimiter runs.
-    cleaned = _VISION_CHAT_TOKEN_RE.sub(" ", cleaned)
-    cleaned = _VISION_XML_TAG_RE.sub(" ", cleaned)
-    cleaned = cleaned.replace("<", " ").replace(">", " ")
-    cleaned = _VISION_DELIMITER_RUN_RE.sub(" ", cleaned)
-    cleaned = re.sub(r" {2,}", " ", cleaned).strip()
-    if len(cleaned) > cap:
-        cleaned = cleaned[:cap].rstrip()
+    cleaned = sanitize_vision_question(question, max_chars=cap)
     if not cleaned:
         return base
     return (
@@ -1771,6 +1813,8 @@ __all__ = [
     "extract_image_markdown_context",
     "hard_scrub_extracted_text",
     "load_image_bytes_safe",
+    "normalize_vision_question_text",
     "parse_image_policy_mode",
     "run_local_ocr",
+    "sanitize_vision_question",
 ]

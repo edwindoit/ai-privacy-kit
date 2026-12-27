@@ -8648,19 +8648,19 @@ def build_compact_mirror_map(
                 norm_mir = _normalize_masked_mirror_relpath(mir_key)
                 norm_real = _normalize_excluded_relpath(real_val)
                 is_fallback_excluded = False
-                if isinstance(real_val, str) and real_val.strip():
-                    if _is_hard_locked_secret_file(real_val):
+                if norm_real is not None:
+                    if _is_hard_locked_secret_file(norm_real):
                         is_fallback_excluded = True
                     elif cfg.profile == "vault" and cfg.exclude_strict:
                         override = resolve_strict_override(
-                            real_val,
+                            norm_real,
                             strict_allowlist=cfg.strict_allowlist,
                             strict_additions=cfg.strict_additions,
                             case_insensitive=True,
                         )
                         if override == "sensitive" or (
                             override != "normal"
-                            and classify_note_sensitivity(real_val, "") == SensitivityLevel.STRICT
+                            and classify_note_sensitivity(norm_real, "") == SensitivityLevel.STRICT
                         ):
                             is_fallback_excluded = True
                 if not is_fallback_excluded and norm_mir is not None and _is_hard_locked_secret_file(norm_mir):

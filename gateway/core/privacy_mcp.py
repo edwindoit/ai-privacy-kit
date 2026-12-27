@@ -135,7 +135,9 @@ from .vision_reader import (
     VisionReaderError,
     VisionSecurityError,
     extract_image_markdown_context,
+    hard_scrub_extracted_text,
     load_image_bytes_safe,
+    normalize_vision_question_text,
     parse_image_policy_mode,
 )
 from .web_search import (
@@ -6212,13 +6214,26 @@ class PrivacyMcpHandlers:
         if not raw_question or not raw_question.strip():
             return
         stripped_bidi = re.sub(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+", "", raw_question)
-        candidates = (raw_question,) if stripped_bidi == raw_question else (raw_question, stripped_bidi)
+        normalized = normalize_vision_question_text(raw_question)
+        candidates: list[str] = []
+        for cand in (raw_question, stripped_bidi, normalized):
+            if cand and cand not in candidates:
+                candidates.append(cand)
+        if not candidates:
+            return
+
         for candidate in candidates:
             red_txt, perm_counts = hard_redact_mirror_text(candidate, preserve_code_syntax=False)
             if perm_counts:
                 collector.record_hard_redactions(candidate, red_txt, perm_counts)
                 raise AirlockSecurityError(
                     f"Outbound read_image question contains hard-locked entity: {sorted(perm_counts)}"
+                )
+            scrubbed_txt, scrub_counts = hard_scrub_extracted_text(candidate)
+            if scrub_counts:
+                collector.record_hard_redactions(candidate, scrubbed_txt, scrub_counts)
+                raise AirlockSecurityError(
+                    f"Outbound read_image question contains hard-locked entity: {sorted(scrub_counts)}"
                 )
             if _has_local_path(candidate):
                 collector.record_item("LOCAL_PATH", "[local_path]", "[LOCAL_PATH_REDACTED]", "stripped")
@@ -6234,10 +6249,9 @@ class PrivacyMcpHandlers:
                     "Outbound read_image question contains a configured Never-Send custom strip term."
                 )
 
-        check_text = stripped_bidi
-        check_low = check_text.lower()
-
         def _assert_no_known_entity_leak(
+            check_text: str,
+            check_low: str,
             mask_to_real: Mapping[str, str],
             *,
             source_desc: str,
@@ -6271,33 +6285,41 @@ class PrivacyMcpHandlers:
                 )
 
         stores = self._all_loaded_stores()
+        candidate_pairs = [(cand, cand.lower()) for cand in candidates]
         with self._session_lock:
             sess = self._get_airlock_session(settings)
-            sess.verify_no_outbound_leaks(check_text)
             disabled_labels = set(sess.config.disabled_mask_labels)
-            _assert_no_known_entity_leak(
-                sess.vault.mask_to_real,
-                source_desc="known entity",
-                skip_date_amount=True,
-                disabled_labels=disabled_labels,
-            )
+            for check_text, check_low in candidate_pairs:
+                sess.verify_no_outbound_leaks(check_text)
+                _assert_no_known_entity_leak(
+                    check_text,
+                    check_low,
+                    sess.vault.mask_to_real,
+                    source_desc="known entity",
+                    skip_date_amount=True,
+                    disabled_labels=disabled_labels,
+                )
 
         for store in stores:
-            _assert_no_known_entity_leak(
-                store.mask_to_real,
-                source_desc="workspace entity",
-                skip_date_amount=True,
-            )
+            for check_text, check_low in candidate_pairs:
+                _assert_no_known_entity_leak(
+                    check_text,
+                    check_low,
+                    store.mask_to_real,
+                    source_desc="workspace entity",
+                    skip_date_amount=True,
+                )
 
         if self._leak_guard_fn is not None:
-            try:
-                self._leak_guard_fn(check_text)
-            except AirlockSecurityError:
-                raise
-            except Exception as exc:
-                raise AirlockSecurityError(
-                    f"Outbound leak guard rejected read_image question: {type(exc).__name__}"
-                ) from exc
+            for check_text in candidates:
+                try:
+                    self._leak_guard_fn(check_text)
+                except AirlockSecurityError:
+                    raise
+                except Exception as exc:
+                    raise AirlockSecurityError(
+                        f"Outbound leak guard rejected read_image question: {type(exc).__name__}"
+                    ) from exc
 
     def _tool_read_image_attachment(
         self,
@@ -6530,9 +6552,19 @@ class PrivacyMcpHandlers:
                     "Remove secrets, local paths, Never-Send terms, or unmasked entities from the question and retry.",
                     settings=settings, collector=collector, extra={"raw_pixels_sent": 0},
                 )
-        q_clean = re.sub(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+", "", raw_q or "")
-        q_clean = re.sub(r"[\x00-\x1f\x7f-\x9f\u0085\u2028\u2029]+", " ", q_clean)
-        question = re.sub(r" {2,}", " ", q_clean).strip()[:500]
+        question = normalize_vision_question_text(raw_q or "")[:500].rstrip()
+        if question:
+            try:
+                self._assert_outbound_vision_question_safe(
+                    question, settings=settings, collector=collector
+                )
+            except AirlockSecurityError:
+                return self._safe_policy_error(
+                    "read_image", "connector" if has_attachment_id else "sandbox", "blocked_leak",
+                    "read_image question blocked by outbound privacy leak guard (0 raw pixels sent).",
+                    "Remove secrets, local paths, Never-Send terms, or unmasked entities from the question and retry.",
+                    settings=settings, collector=collector, extra={"raw_pixels_sent": 0},
+                )
 
         if has_attachment_id:
             return self._tool_read_image_attachment(

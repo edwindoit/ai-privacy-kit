@@ -6139,12 +6139,15 @@ class CompactMirrorMapTests(unittest.TestCase):
             v_store.save()
 
             # Bypass 2: empty `file_manifest` fallback to `mirror_relpath_to_real_relpath`
-            # MUST still filter out hard-locked secret files and STRICT vault files.
+            # MUST still filter out hard-locked secret files and STRICT vault files,
+            # including backslash-delimited relpaths on POSIX.
             v_store.file_manifest.clear()
             fallback_pairs = {
                 "notes/roadmap.md": "notes/roadmap.md",
                 "health/blood_panel.md": "health/blood_panel.md",
+                "docs/win_blood_panel.md": "health\\blood_panel.md",
                 "secrets/prod.pem": "secrets/prod.pem",
+                "docs/win_prod.pem": "secrets\\prod.pem",
                 ".env": ".env",
             }
             v_store.mirror_relpath_to_real_relpath = dict(fallback_pairs)
@@ -6154,7 +6157,9 @@ class CompactMirrorMapTests(unittest.TestCase):
             self.assertIn("Workspace 'bypass1-vault' (vault, 1 file):", fallback_map)
             self.assertIn("roadmap.md", fallback_map)
             self.assertNotIn("blood_panel", fallback_map)
+            self.assertNotIn("win_blood_panel", fallback_map)
             self.assertNotIn("prod.pem", fallback_map)
+            self.assertNotIn("win_prod.pem", fallback_map)
             self.assertNotIn(".env", fallback_map)
 
             # Bypass 3: unmasked `store.mask_to_real` org/entity name (e.g. `Northbridge Holdings`)

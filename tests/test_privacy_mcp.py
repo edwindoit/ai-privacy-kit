@@ -6223,6 +6223,146 @@ class StandardizedPolicyNoticeTests(unittest.TestCase):
         self.assertFalse(res_ok.is_error)
         self.assertEqual(image_calls, 1)
 
+    def test_read_image_blocks_split_reassembly_bypasses_and_allows_airlock_placeholders(self) -> None:
+        from gateway.core.vision_reader import LocalVisionReader, VisionEndpointConfig, VisionReaderConfig
+
+        valid_png = (
+            b"\x89PNG\r\n\x1a\n"
+            b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+            b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+            b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        bypass_questions = (
+            "Does this mention Clara\nMercer or Secret\tClient\u2028X?",
+            "Does this mention Clara\nMercer?",
+            "Does this mention Secret\tClient\u2028X?",
+            "Does this mention Clara---Mercer or Secret<x>Client===X?",
+            "Does this mention Clara---Mercer?",
+            "Does this mention Secret<x>Client===X?",
+            "Check NL91\nABNA\t0417\u20281643 00",
+            "Header Bearer\nSuperSecretToken1234567890",
+            "Check password:\u2028SuperSecretPass999",
+            "Card 4532<x>0151<x>1283<x>0366",
+        )
+        masked_question = "What total did <<PERSON_a1b2c3d4>> pay on this receipt?"
+
+        # 1. `_image_read_fn` + `comms_attachment_fetcher_fn` path.
+        image_calls = 0
+        seen_cb_questions: list[str] = []
+        attachment_calls = 0
+
+        def _counting_image_read(_ws: str, _path: str, question: str = "", **_kw: Any) -> dict[str, Any]:
+            nonlocal image_calls
+            image_calls += 1
+            seen_cb_questions.append(question)
+            return {"ok": True, "status": "local_vision", "text": "Total: EUR 10"}
+
+        def _counting_attachment_fetch(_att_id: str) -> tuple[bytes, str]:
+            nonlocal attachment_calls
+            attachment_calls += 1
+            return (valid_png, "receipt.png")
+
+        h_cb = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                image_policy_mode="ask",
+                custom_strip_terms=("Secret Client X",),
+            ),
+            image_read_fn=_counting_image_read,
+            comms_attachment_fetcher_fn=_counting_attachment_fetch,
+        )
+        sess_cb = h_cb._get_airlock_session(h_cb.current_settings())
+        sess_cb.mask("Met Clara Mercer today.", known_entities=[("Clara Mercer", "PERSON")])
+
+        for bad_q in bypass_questions:
+            res_path = h_cb.call_tool("read_image", {"path": "docs/receipt.png", "question": bad_q})
+            p_path = self._assert_notice_contract(res_path, expected_code="blocked_leak")
+            self.assertEqual(p_path.get("raw_pixels_sent"), 0)
+
+            res_att = h_cb.call_tool("read_image", {"attachment_id": "att_123", "question": bad_q})
+            p_att = self._assert_notice_contract(res_att, expected_code="blocked_leak")
+            self.assertEqual(p_att.get("raw_pixels_sent"), 0)
+
+        self.assertEqual(image_calls, 0, "_image_read_fn must NOT be called on split/reassembly leaks")
+        self.assertEqual(attachment_calls, 0, "attachment fetcher must NOT be called on split/reassembly leaks")
+
+        res_cb_ok = h_cb.call_tool("read_image", {"path": "docs/receipt.png", "question": masked_question})
+        self.assertFalse(res_cb_ok.is_error, f"Legitimate Airlock placeholder should pass: {res_cb_ok.text}")
+        self.assertEqual(image_calls, 1)
+        self.assertIn("PERSON_a1b2c3d4", seen_cb_questions[0])
+
+        # 2. `LocalVisionReader` with `is_tee_proxy=True` across BOTH workspace `path` and `attachment_id`.
+        tee_calls = 0
+        tee_att_calls = 0
+
+        def _counting_tee_post(_url: str, _payload: Any, _headers: Any, _timeout: float) -> dict[str, Any]:
+            nonlocal tee_calls
+            tee_calls += 1
+            return {"choices": [{"message": {"content": "Total: EUR 19"}}]}
+
+        def _counting_tee_att(_att_id: str) -> tuple[bytes, str]:
+            nonlocal tee_att_calls
+            tee_att_calls += 1
+            return (valid_png, "receipt.png")
+
+        tee_reader = LocalVisionReader(
+            VisionReaderConfig(
+                policy_mode="strict",
+                endpoints=(
+                    VisionEndpointConfig(
+                        name="tinfoil-tee",
+                        base_url="http://127.0.0.1:3301/v1",
+                        model="gemma4-31b",
+                        is_tee_proxy=True,
+                    ),
+                ),
+                enable_ocr_fallback=False,
+            ),
+            post_fn=_counting_tee_post,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="mcp_tee_q_") as tmp:
+            ws_root = Path(tmp) / "ws"
+            (ws_root / "docs").mkdir(parents=True)
+            (ws_root / "docs" / "receipt.png").write_bytes(valid_png)
+
+            h_tee = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    image_policy_mode="local_only",
+                    custom_strip_terms=("Secret Client X",),
+                ),
+                workspaces=[{"name": "ws", "mirror_root": ws_root, "source_root": ws_root}],
+                vision_reader=tee_reader,
+                comms_attachment_fetcher_fn=_counting_tee_att,
+            )
+            sess_tee = h_tee._get_airlock_session(h_tee.current_settings())
+            sess_tee.mask("Met Clara Mercer today.", known_entities=[("Clara Mercer", "PERSON")])
+
+            for bad_q in bypass_questions:
+                r_path = h_tee.call_tool(
+                    "read_image", {"workspace": "ws", "path": "docs/receipt.png", "question": bad_q}
+                )
+                p_path = self._assert_notice_contract(r_path, expected_code="blocked_leak")
+                self.assertEqual(p_path.get("raw_pixels_sent"), 0)
+
+                r_att = h_tee.call_tool("read_image", {"attachment_id": "att_456", "question": bad_q})
+                p_att = self._assert_notice_contract(r_att, expected_code="blocked_leak")
+                self.assertEqual(p_att.get("raw_pixels_sent"), 0)
+
+            self.assertEqual(tee_calls, 0, "TEE vision endpoint must NOT be called on split/reassembly leaks")
+            self.assertEqual(tee_att_calls, 0, "attachment fetcher must NOT be called on split/reassembly leaks")
+
+            # Legitimate masked question passes cleanly for both `path` and `attachment_id` on TEE.
+            r_ok_path = h_tee.call_tool(
+                "read_image", {"workspace": "ws", "path": "docs/receipt.png", "question": masked_question}
+            )
+            self.assertFalse(r_ok_path.is_error, f"TEE path read should allow placeholder: {r_ok_path.text}")
+            r_ok_att = h_tee.call_tool(
+                "read_image", {"attachment_id": "att_456", "question": masked_question}
+            )
+            self.assertFalse(r_ok_att.is_error, f"TEE attachment read should allow placeholder: {r_ok_att.text}")
+            self.assertEqual(tee_calls, 2)
+            self.assertEqual(tee_att_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
