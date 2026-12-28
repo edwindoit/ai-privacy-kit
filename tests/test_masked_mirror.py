@@ -6750,5 +6750,355 @@ class ParallelNewmeanAndSyncProgressTests(unittest.TestCase):
             self.assertIn("Added line two.", (src / "note_a.md").read_text(encoding="utf-8"))
 
 
+    def test_mirror_nul_sentinels_survive_hostile_newmean_pii_tagging(self) -> None:
+        import types
+        from gateway.core.airlock import is_valid_vault_entry
+
+        synth_secret = "sk" + "-proj-" + "MirrorSentinelTestKey1234567890"
+
+        class _HostileSentinelRedactor:
+            def detect(self, text: str) -> list[dict[str, Any]]:
+                hits: list[dict[str, Any]] = []
+                # Attempt to tag NUL bytes, sentinel internals, punctuation, and prose words as PII.
+                for needle, lbl in (
+                    ("\x00", "PERSON"),
+                    ("WL_0", "PERSON"),
+                    ("000", "PERSON"),
+                    (",", "PERSON"),
+                    ("-", "PERSON"),
+                    ("[", "PHONE"),
+                    ("]", "LOC"),
+                    ("calendar", "EMAIL"),
+                    ("1440", "PHONE"),
+                    ("agreed", "PERSON"),
+                    ("Pieter van Dijk", "PERSON"),
+                    ("Amsterdam", "ADDRESS"),
+                ):
+                    pos = 0
+                    while True:
+                        idx = text.find(needle, pos)
+                        if idx < 0:
+                            break
+                        hits.append({"start": idx, "end": idx + len(needle), "label": lbl, "score": 0.99})
+                        pos = idx + len(needle)
+                return hits
+
+        fake_mod = types.ModuleType("newmean_pii")
+        fake_mod.create_redactor = lambda **kwargs: _HostileSentinelRedactor()  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory(prefix="mir-sentinel-hygiene-") as tmp:
+            root = Path(tmp)
+            src = root / "vault"
+            (src / "People").mkdir(parents=True)
+            (src / "People" / "Pieter van Dijk.md").write_text(
+                "# Pieter van Dijk\n\nBased in Amsterdam.\n",
+                encoding="utf-8",
+            )
+            (src / "meeting.md").write_text(
+                "---\ntags: [work, sync]\n---\n"
+                "Met [[People/Pieter van Dijk|Pieter van Dijk]] in Amsterdam.\n"
+                "Check calendar and calendars at 1440, agreed, email alice@example.com.\n",
+                encoding="utf-8",
+            )
+            # Also verify redaction marker sentinel `\x00000\x00` inside code profile survives hostile NER.
+            code_src = root / "code_repo"
+            code_src.mkdir()
+            (code_src / "app.py").write_text(
+                f'API_KEY = "{synth_secret}"\n'
+                'ITEMS = ["calendar", "calendars", 1440]\n',
+                encoding="utf-8",
+            )
+
+            cfg = ProjectMirrorConfig(
+                project_id="sentinel-hygiene-vault",
+                source_root=src,
+                mirror_root=root / "mir",
+                state_dir=root / "state",
+                profile="vault",
+                seed_entities=False,
+            )
+            code_cfg = ProjectMirrorConfig(
+                project_id="sentinel-hygiene-code",
+                source_root=code_src,
+                mirror_root=root / "code_mir",
+                state_dir=root / "code_state",
+                profile="code",
+                seed_entities=False,
+            )
+
+            with mock.patch.dict(sys.modules, {"newmean_pii": fake_mod}):
+                res = sync_project_mirror(cfg, max_parallel_workers=1)
+                self.assertEqual(res.blocked_files, ())
+                self.assertEqual(res.synced_files, 2)
+
+                store = ProjectPseudonymStore.load(cfg.state_dir, project_id=cfg.project_id)
+                for real_val, lbl in store._vault.real_to_label.items():
+                    self.assertTrue(
+                        is_valid_vault_entry(real_val, lbl),
+                        f"Poisoned vault entry stored: ({real_val!r}, {lbl!r})",
+                    )
+
+                mir_meeting_rel = store.real_relpath_to_mirror_relpath["meeting.md"]
+                mir_meeting = (cfg.mirror_root / mir_meeting_rel).read_text(encoding="utf-8")
+                self.assertNotIn("\x00", mir_meeting)
+                self.assertNotIn("WL_0", mir_meeting)
+                self.assertIn("tags: [work, sync]", mir_meeting)
+                self.assertIn("[[", mir_meeting)
+                self.assertIn("]]", mir_meeting)
+                self.assertIn("Check calendar and calendars at 1440, agreed,", mir_meeting)
+                self.assertNotIn("Pieter van Dijk", mir_meeting)
+                self.assertNotIn("Amsterdam", mir_meeting)
+                self.assertNotIn("alice@example.com", mir_meeting)
+
+                code_res = sync_project_mirror(code_cfg, max_parallel_workers=1)
+                self.assertEqual(code_res.blocked_files, ())
+                mir_app = (code_cfg.mirror_root / "app.py").read_text(encoding="utf-8")
+                self.assertNotIn("\x00", mir_app)
+                self.assertIn("[SECRET_REDACTED]", mir_app)
+                self.assertIn('ITEMS = ["calendar", "calendars", 1440]', mir_app)
+
+    def test_poisoned_legacy_store_purged_and_mirror_self_heals_on_sync(self) -> None:
+        poisoned_entries: tuple[tuple[str, str], ...] = (
+            (",", "PERSON"),
+            ("\x00", "PERSON"),
+            ("WL_0", "PERSON"),
+            ("000", "PERSON"),
+            ("agreed", "PERSON"),
+            ("adapters", "ORG"),
+            ("98", "LOC"),
+            ("14th", "LOC"),
+            ("item\n\n58", "LOC"),
+            ("2026-12-06", "PHONE"),
+            ("[", "PHONE"),
+            ("calendar", "EMAIL"),
+        )
+        for encrypted in (False, True):
+            with self.subTest(encrypted=encrypted), tempfile.TemporaryDirectory(prefix="mir-self-heal-") as tmp:
+                root = Path(tmp)
+                src = root / "vault"
+                (src / "People").mkdir(parents=True)
+                (src / "People" / "Pieter van Dijk.md").write_text(
+                    "# Pieter van Dijk\n\nContact: alice@example.com\n",
+                    encoding="utf-8",
+                )
+                (src / "notes.md").write_text(
+                    "---\ntags: [planning, review]\n---\n"
+                    "Met [[People/Pieter van Dijk|Pieter van Dijk]] (alice@example.com) on 2026-12-05.\n"
+                    "Status: agreed on adapters in room 98 on 14th, updated calendar and calendars.\n",
+                    encoding="utf-8",
+                )
+
+                cfg = ProjectMirrorConfig(
+                    project_id=f"self-heal-vault-{'enc' if encrypted else 'plain'}",
+                    source_root=src,
+                    mirror_root=root / "mir",
+                    state_dir=root / "state",
+                    profile="vault",
+                    seed_entities=False,
+                )
+                ks = InMemoryKeyStore() if encrypted else None
+                aead_cls = _StubMirrorAEAD if encrypted else None
+
+                res1 = sync_project_mirror(
+                    cfg,
+                    max_parallel_workers=1,
+                    encrypt_at_rest=encrypted,
+                    keystore=ks,
+                    aead_cls=aead_cls,
+                )
+                self.assertEqual(res1.synced_files, 2)
+                if encrypted:
+                    self.assertTrue((cfg.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME).exists())
+                    self.assertFalse((cfg.state_dir / ProjectPseudonymStore.FILENAME).exists())
+
+                store1 = ProjectPseudonymStore.load(
+                    cfg.state_dir,
+                    project_id=cfg.project_id,
+                    keystore=ks,
+                    aead_cls=aead_cls,
+                )
+                orig_nonce = store1.session_nonce
+                orig_email_mask = store1.real_to_mask["alice@example.com"]
+                orig_person_mask = store1._vault.get_or_create("Pieter van Dijk", "PERSON")
+
+                # Inject ALL legacy poisoned entries into persisted store AND corrupt the mirror file + git history.
+                bad_tokens: dict[str, str] = {}
+                for raw_bad, bad_lbl in poisoned_entries:
+                    bad_tokens[raw_bad] = store1._vault.get_or_create(raw_bad, bad_lbl)
+                store1.save()
+
+                mir_rel = store1.real_relpath_to_mirror_relpath["notes.md"]
+                mir_file = cfg.mirror_root / mir_rel
+                corrupted_text = (
+                    f"---\ntags: {bad_tokens['[']}planning{bad_tokens[',']} review]\n---\n"
+                    f"Met \x00{bad_tokens['WL_0']}\x00 {orig_person_mask} ({orig_email_mask}) on {bad_tokens['2026-12-06']}.\n"
+                    f"Status: {bad_tokens['agreed']} on {bad_tokens['adapters']} in room {bad_tokens['98']} "
+                    f"on {bad_tokens['14th']}, updated {bad_tokens['calendar']} and calendars."
+                    f"{bad_tokens['\x00']}{bad_tokens['item\n\n58']}\n"
+                )
+                mir_file.write_text(corrupted_text, encoding="utf-8")
+                subprocess.run(
+                    ["git", "-C", str(cfg.mirror_root), "add", "--", mir_rel],
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(cfg.mirror_root),
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "commit",
+                        "-m",
+                        "corrupt mirror commit",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+
+                # 1. Even BEFORE resync, building an AirlockSession from the poisoned store MUST NOT
+                #    propagate poisoned entries, split NUL sentinels, or trigger 403 leak-guard deadlock!
+                poisoned_loaded = ProjectPseudonymStore.load(
+                    cfg.state_dir,
+                    project_id=cfg.project_id,
+                    keystore=ks,
+                    aead_cls=aead_cls,
+                )
+                sess_before = poisoned_loaded.build_airlock_session(cfg)
+                pre_res = sess_before.mask(
+                    "Check calendar, [items], agreed adapters 98 14th \x00WL_0\x00 \x00000\x00 "
+                    "and calendars with Pieter van Dijk."
+                )
+                self.assertIn("Check calendar, [items], agreed adapters 98 14th", pre_res.masked_text)
+                self.assertIn("\x00WL_0\x00 \x00000\x00", pre_res.masked_text)
+                self.assertIn(orig_person_mask, pre_res.masked_text)
+
+                # 2. Running incremental sync_project_mirror() (WITHOUT force_full) MUST purge ALL poisoned
+                #    entries, preserve session_nonce + valid mappings, preserve encryption, self-heal the
+                #    mirror with ZERO raw NUL bytes, and purge corrupted commits from mirror git history!
+                res2 = sync_project_mirror(
+                    cfg,
+                    max_parallel_workers=1,
+                    encrypt_at_rest=encrypted,
+                    keystore=ks,
+                    aead_cls=aead_cls,
+                )
+                self.assertEqual(res2.blocked_files, ())
+                self.assertEqual(res2.synced_files, 2)
+                self.assertTrue(
+                    any(f"Purged {len(poisoned_entries)} invalid legacy vault entries" in w for w in res2.warnings),
+                    f"Expected purge warning, got: {res2.warnings}",
+                )
+
+                if encrypted:
+                    self.assertTrue((cfg.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME).exists())
+                    self.assertFalse(
+                        (cfg.state_dir / ProjectPseudonymStore.FILENAME).exists(),
+                        "Encrypted store MUST NOT downgrade to plaintext pseudonym_map.json on purge!",
+                    )
+
+                reloaded = ProjectPseudonymStore.load(
+                    cfg.state_dir,
+                    project_id=cfg.project_id,
+                    keystore=ks,
+                    aead_cls=aead_cls,
+                )
+                self.assertEqual(reloaded.session_nonce, orig_nonce)
+                self.assertEqual(reloaded.real_to_mask.get("alice@example.com"), orig_email_mask)
+                self.assertEqual(reloaded.real_to_mask.get("Pieter van Dijk"), orig_person_mask)
+                for raw_bad, _ in poisoned_entries:
+                    self.assertNotIn(raw_bad, reloaded.real_to_mask)
+
+                healed_rel = reloaded.real_relpath_to_mirror_relpath["notes.md"]
+                healed_text = (cfg.mirror_root / healed_rel).read_text(encoding="utf-8")
+                self.assertNotIn("\x00", healed_text)
+                self.assertNotIn("WL_0", healed_text)
+                self.assertIn("tags: [planning, review]", healed_text)
+                self.assertIn("Status: agreed on adapters in room 98 on 14th, updated calendar and calendars.", healed_text)
+                for raw_bad, bad_tok in bad_tokens.items():
+                    self.assertNotIn(bad_tok, healed_text, f"Stale poisoned token for {raw_bad!r} survived!")
+                self.assertNotIn("alice@example.com", healed_text)
+                self.assertNotIn("Pieter van Dijk", healed_text)
+
+                git_log = subprocess.run(
+                    ["git", "-C", str(cfg.mirror_root), "log", "--all", "-p"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+                self.assertNotIn("corrupt mirror commit", git_log)
+                self.assertNotIn(bad_tokens["WL_0"], git_log)
+                self.assertNotIn(bad_tokens["calendar"], git_log)
+
+    def test_mirror_sync_preserves_deterministic_tab_separated_pii_across_incremental_syncs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-tab-pii-") as tmp:
+            root = Path(tmp)
+            src = root / "vault"
+            src.mkdir()
+            (src / "contacts.md").write_text(
+                "Call +31\t6\t12345678 or 06\t12345678.\n"
+                "Patient: Pieter\tvan Dijk arrived.\n"
+                "Company: Acme\tParcel BV signed.\n"
+                "Note: review completed.\n",
+                encoding="utf-8",
+            )
+            (src / "finance.md").write_text(
+                "IBAN NL91\tABNA\t0417\t1643\t00 paid.\n",
+                encoding="utf-8",
+            )
+
+            cfg = ProjectMirrorConfig(
+                project_id="tab-pii-vault",
+                source_root=src,
+                mirror_root=root / "mir",
+                state_dir=root / "state",
+                profile="vault",
+                exclude_strict=False,
+                seed_entities=False,
+            )
+
+            res1 = sync_project_mirror(cfg, max_parallel_workers=1)
+            self.assertEqual(res1.blocked_files, ())
+            self.assertEqual(res1.synced_files, 2)
+
+            store1 = ProjectPseudonymStore.load(cfg.state_dir, project_id=cfg.project_id)
+            expected_vaulted_tab_literals = (
+                "+31\t6\t12345678",
+                "06\t12345678",
+                "Pieter\tvan Dijk",
+                "Acme\tParcel BV",
+            )
+            orig_tokens: dict[str, str] = {}
+            for lit in expected_vaulted_tab_literals:
+                self.assertIn(lit, store1.real_to_mask, f"Expected vaulted tab literal: {lit!r}")
+                orig_tokens[lit] = store1.real_to_mask[lit]
+
+            mir_contacts = (cfg.mirror_root / store1.real_relpath_to_mirror_relpath["contacts.md"]).read_text(encoding="utf-8")
+            mir_finance = (cfg.mirror_root / store1.real_relpath_to_mirror_relpath["finance.md"]).read_text(encoding="utf-8")
+            for lit in expected_vaulted_tab_literals:
+                self.assertNotIn(lit, mir_contacts)
+                self.assertIn(orig_tokens[lit], mir_contacts)
+            self.assertNotIn("NL91\tABNA\t0417\t1643\t00", mir_finance)
+            self.assertIn("STRICT_EXCLUDED", mir_finance)
+
+            # Second incremental sync MUST NOT purge valid tab-separated vault entries and MUST keep identical tokens.
+            (src / "contacts.md").write_text(
+                "Call +31\t6\t12345678 or 06\t12345678.\n"
+                "Patient: Pieter\tvan Dijk arrived.\n"
+                "Company: Acme\tParcel BV signed.\n"
+                "Note: second revision.\n",
+                encoding="utf-8",
+            )
+            res2 = sync_project_mirror(cfg, max_parallel_workers=1)
+            self.assertEqual(res2.blocked_files, ())
+            self.assertFalse(any("Purged" in w for w in res2.warnings), f"Unexpected purge warning: {res2.warnings}")
+            store2 = ProjectPseudonymStore.load(cfg.state_dir, project_id=cfg.project_id)
+            for lit, tok in orig_tokens.items():
+                self.assertEqual(store2.real_to_mask.get(lit), tok)
+
+
 if __name__ == "__main__":
     unittest.main()

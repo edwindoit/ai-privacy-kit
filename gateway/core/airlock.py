@@ -22,6 +22,7 @@ Hardened P1 safety guarantees:
 
 from __future__ import annotations
 
+import base64
 import bisect
 import contextlib
 import errno
@@ -1487,10 +1488,13 @@ class HeuristicEntityDetector:
                 ordered_cands.append(entry)
 
         code_mask = compute_code_mask(text)
+        nul_ranges, nul_starts = _build_nul_sentinel_ranges(text)
         found: list[EntitySpan] = []
         for _org_name, pat, is_single in ordered_cands:
             for m in pat.finditer(text):
                 s, e = m.start(), m.end()
+                if nul_ranges and _overlaps_any_range(s, e, nul_ranges, nul_starts):
+                    continue
                 if _is_org_code_or_identifier_context(
                     text, s, e, code_mask, is_single_word=is_single
                 ):
@@ -1526,6 +1530,7 @@ class HeuristicEntityDetector:
         spans: list[EntitySpan] = []
 
         # 0. Explicit caller-provided known_entities hints (word-bounded, case-insensitive).
+        nul_ranges, nul_starts = _build_nul_sentinel_ranges(text)
         if known_entities:
             items = (
                 list(known_entities.items())
@@ -1546,6 +1551,8 @@ class HeuristicEntityDetector:
                     re.IGNORECASE,
                 )
                 for m in pattern.finditer(text):
+                    if nul_ranges and _overlaps_any_range(m.start(), m.end(), nul_ranges, nul_starts):
+                        continue
                     spans.append(
                         EntitySpan(
                             start=m.start(),
@@ -1876,6 +1883,17 @@ class HeuristicEntityDetector:
                     )
                 )
 
+        if nul_ranges:
+            spans = [
+                sp
+                for sp in spans
+                if (
+                    sp.label in _HARD_LOCKED_MASK_LABELS
+                    and sp.source in ("redactor", "redactor_labeled")
+                )
+                or not _overlaps_any_range(sp.start, sp.end, nul_ranges, nul_starts)
+            ]
+
         return _resolve_overlapping_spans(spans)
 
 
@@ -1940,47 +1958,47 @@ class GlinerSpanDetector:
         known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
         enable_date_detection: bool = True,
         enable_amount_detection: bool = True,
+        preserve_code_syntax: bool = False,
     ) -> list[EntitySpan]:
+        del known_entities
         if not text:
             return []
         model = self._ensure_model()
         query_labels = list(self.label_map.keys())
         raw_preds = model.predict_entities(text, query_labels, threshold=self.threshold)
-        spans: list[EntitySpan] = []
+        candidates: list[tuple[int, int, str, float]] = []
         for pred in raw_preds or ():
             if not isinstance(pred, Mapping):
                 continue
             raw_label = str(pred.get("label", "")).strip().lower()
             mapped = self.label_map.get(raw_label) or self.label_map.get(raw_label.replace("_", " "))
-            if not mapped or mapped not in _ENTITY_PRIORITY:
-                continue
-            if mapped == "DATE" and not enable_date_detection:
-                continue
-            if mapped == "AMOUNT" and not enable_amount_detection:
+            if not mapped or (mapped not in _ENTITY_PRIORITY and mapped != "FINANCIAL"):
                 continue
             start = pred.get("start")
             end = pred.get("end")
-            if not isinstance(start, int) or not isinstance(end, int) or start < 0 or end <= start or end > len(text):
+            if (
+                isinstance(start, bool)
+                or isinstance(end, bool)
+                or not isinstance(start, int)
+                or not isinstance(end, int)
+            ):
                 continue
-            span_text = text[start:end]
-            if mapped == "NATIONAL_ID":
-                # Never classify lab values, decimals, or short numbers as national IDs.
-                if _is_clinical_or_measurement_adjacent(text, start, end):
-                    continue
-                if not (is_valid_bsn(span_text) or _SSN_RE.fullmatch(span_text.strip())):
-                    continue
-            score = float(pred.get("score", 1.0))
-            spans.append(
-                EntitySpan(
-                    start=start,
-                    end=end,
-                    label=mapped,
-                    text=span_text,
-                    source="gliner",
-                    confidence=score,
-                )
-            )
-        return _resolve_overlapping_spans(spans)
+            try:
+                raw_score = pred.get("score", 1.0)
+                score = float(raw_score) if not isinstance(raw_score, bool) else 1.0
+            except (TypeError, ValueError):
+                score = 1.0
+            if not math.isfinite(score):
+                score = 1.0
+            candidates.append((start, end, mapped, score))
+        return _collect_validated_ml_spans(
+            text,
+            candidates,
+            source="gliner",
+            enable_date_detection=enable_date_detection,
+            enable_amount_detection=enable_amount_detection,
+            preserve_code_syntax=preserve_code_syntax,
+        )
 
 
 _GATEWAY_REDACTED_MARKER_LABELS: tuple[str, ...] = (
@@ -2014,6 +2032,446 @@ _GATEWAY_REDACTED_MARKER_LABELS: tuple[str, ...] = (
 _AIRLOCK_PLACEHOLDER_OR_REDACTED_RE = re.compile(
     rf"(?:{TYPED_TOKEN_RE.pattern})|\[(?:{'|'.join(_GATEWAY_REDACTED_MARKER_LABELS)})_REDACTED(?:_\d+)?\]"
 )
+_NUL_SENTINEL_RE = re.compile(r"\x00[^\x00]{1,64}\x00")
+_PHONE_ALLOWED_NO_TAB_RE = re.compile(r"[\d +().\-\u2013\u2014/\u00a0]+")
+_PHONE_ALLOWED_WITH_TAB_RE = re.compile(r"[\d \t+().\-\u2013\u2014/\u00a0]+")
+_NL_POSTAL_EXACT_RE = re.compile(r"\d{4}[ \t]?[A-Z]{2}")
+_ML_ISO_DATE_LIKE_RE = re.compile(
+    r"(?:19|20)\d{2}[-/.](?:0?[1-9]|1[0-2])[-/.](?:0?[1-9]|[12]\d|3[01])"
+    r"|(?:0?[1-9]|[12]\d|3[01])[-/.](?:0?[1-9]|1[0-2])[-/.](?:19|20)\d{2}"
+)
+_ML_LOC_BARE_NUMERIC_RE = re.compile(
+    r"[-+]?\d+(?:[.,:/-]\d+)*(?:[a-zA-Z]{0,2})"
+    r"|[-+]?\d+(?:st|nd|rd|th)"
+    r"|[-+]?\d+[mhd]\d+[smh]?",
+    re.IGNORECASE,
+)
+_ML_FILENAME_EXT_RE = re.compile(
+    r"\.(?:md|markdown|txt|py|js|ts|tsx|jsx|json|ya?ml|toml|html?|css|scss|xml|svg|"
+    r"png|jpe?g|gif|webp|ico|pdf|csv|sql|sh|bash|zsh|ini|cfg|conf|env|lock|log|zip|tar|gz|docx?|xlsx?|pptx?)"
+    r"(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_ML_PATH_SEP_INLINE_RE = re.compile(r"[A-Za-z0-9_-][/\\][A-Za-z0-9_.-]")
+_ML_PROSE_FORBIDDEN_CHARS = frozenset("<>[]{}|`*=")
+_ML_SECRET_PURE_NUM_DATE_RE = re.compile(r"[\d.,:/-]+")
+_HEX_VAULT_TOKEN_RE = re.compile(r"(?:0x)?[0-9a-fA-F]{12,}")
+_B64_VAULT_TOKEN_RE = re.compile(r"[A-Za-z0-9+/_-]{16,}={0,2}")
+_DETERMINISTIC_NEVER_DROP_SOURCES: frozenset[str] = frozenset({
+    "redactor",
+    "redactor_labeled",
+    "known_entity",
+    "seeded_org",
+    "heuristic",
+    "person_scorer",
+    "session_vault",
+    "same_turn_propagation",
+})
+
+
+def _is_valid_email_literal(val: str) -> bool:
+    """Return True iff `val` is a syntactically valid email address."""
+    if "@" not in val or _EMAIL_RE.fullmatch(val) is None:
+        return False
+    tld = val.rsplit(".", 1)[-1].lower()
+    if tld in _NON_EMAIL_TLDS or len(tld) < 2 or len(tld) > 24 or not tld.isalpha():
+        return False
+    return True
+
+
+def _is_valid_phone_literal(val: str, *, allow_tab: bool = False) -> bool:
+    """Return True iff `val` is a syntactically plausible phone number literal (not a date/word/junk)."""
+    if not val:
+        return False
+    if any(ch.isalpha() for ch in val):
+        return False
+    allowed_re = _PHONE_ALLOWED_WITH_TAB_RE if allow_tab else _PHONE_ALLOWED_NO_TAB_RE
+    if allowed_re.fullmatch(val) is None:
+        return False
+    if _ML_ISO_DATE_LIKE_RE.fullmatch(val) is not None:
+        return False
+    digits = sum(1 for ch in val if ch.isdigit())
+    return 7 <= digits <= 15
+
+
+def _is_valid_person_literal(
+    val: str,
+    *,
+    allow_unamb_lowercase_single: bool = False,
+) -> bool:
+    """Return True iff `val` is structurally plausible as a PERSON entity literal."""
+    if len(val) < 2 or not any(ch.isalpha() for ch in val):
+        return False
+    if any(ch.isdigit() for ch in val):
+        return False
+    if "_" in val or val[0] in ("-", "+", "•", "#") or any(ch in _ML_PROSE_FORBIDDEN_CHARS for ch in val):
+        return False
+    is_single = not any(ch.isspace() for ch in val)
+    if is_single:
+        if val.count("-") >= 3:
+            return False
+        if val.islower():
+            if allow_unamb_lowercase_single:
+                low = val.casefold()
+                if low in _UNAMB_GIVEN_NAMES or low in _UNAMB_SURNAMES:
+                    return True
+            return False
+    return True
+
+
+def _is_valid_org_or_loc_literal(
+    val: str,
+    *,
+    label: str,
+    min_len: int = 2,
+) -> bool:
+    """Return True iff `val` is structurally plausible as an ORG or LOC entity literal."""
+    if len(val) < min_len or not any(ch.isalpha() for ch in val):
+        return False
+    if val[0] in ("-", "+", "•", "#") or any(ch in _ML_PROSE_FORBIDDEN_CHARS for ch in val):
+        return False
+    if label == "LOC" and _NL_POSTAL_EXACT_RE.fullmatch(val) is not None:
+        return True
+    if _ML_LOC_BARE_NUMERIC_RE.fullmatch(val) is not None:
+        return False
+    if not any(ch.isspace() for ch in val) and val.islower():
+        return False
+    return True
+
+
+def _is_valid_encoded_vault_token(val: str) -> bool:
+    """Return True for valid Base64/Base64URL/Hex encoded payloads (e.g. `encoded_scanner` hits)."""
+    if not val or any(ch.isspace() for ch in val):
+        return False
+    cand = urllib.parse.unquote(val) if "%" in val else val
+    if cand.startswith("data:") and ";base64," in cand and len(cand) >= 24:
+        cand = cand.split(";base64,", 1)[1]
+    if _HEX_VAULT_TOKEN_RE.fullmatch(cand):
+        hex_body = cand[2:] if cand.lower().startswith("0x") else cand
+        if len(hex_body) % 2 == 0 and len(hex_body) >= 12:
+            try:
+                dec = bytes.fromhex(hex_body).decode("utf-8")
+                if dec and all(ch.isprintable() or ch in "\r\n\t" for ch in dec):
+                    return True
+            except (ValueError, UnicodeDecodeError):
+                pass
+    if _B64_VAULT_TOKEN_RE.fullmatch(cand):
+        b64_body = cand.replace("+", "-").replace("/", "_")
+        pad = "" if b64_body.endswith("=") else "=" * ((4 - len(b64_body) % 4) % 4)
+        try:
+            dec_bytes = base64.urlsafe_b64decode((b64_body + pad).encode("ascii"))
+            dec_text = dec_bytes.decode("utf-8")
+            if dec_text and all(ch.isprintable() or ch in "\r\n\t" for ch in dec_text):
+                return True
+        except (ValueError, UnicodeDecodeError):
+            pass
+    return False
+
+
+def is_valid_vault_entry(raw_value: str, label: str) -> bool:
+    """Defense-in-depth hygiene gate for entries stored in or propagated from a `SessionVault`."""
+    if not isinstance(raw_value, str) or not isinstance(label, str):
+        return False
+    norm_label = label.strip().upper()
+    if not norm_label or not raw_value:
+        return False
+    if "\x00" in raw_value:
+        return False
+    if norm_label == "SECRET":
+        # Allow multi-line PEM blocks when hard_redact_secrets=False, forbidding other control chars.
+        if any((ord(ch) < 32 and ch not in ("\n", "\r", "\t")) or ord(ch) == 127 for ch in raw_value):
+            return False
+    else:
+        # Allow single-line horizontal tab (\t) for deterministic tab-separated PII spans;
+        # reject NUL, LF, CR, and all other control characters.
+        if any((ord(ch) < 32 and ch != "\t") or ord(ch) == 127 for ch in raw_value):
+            return False
+    stripped = raw_value.strip()
+    if not stripped:
+        return False
+    if not any(ch.isalnum() for ch in stripped):
+        return False
+    if norm_label in {"PERSON", "ORG", "LOC", "EMAIL", "PHONE"} and len(stripped) < 2:
+        return False
+    if norm_label == "EMAIL":
+        return _is_valid_email_literal(stripped) or _is_valid_encoded_vault_token(stripped)
+    if norm_label == "PHONE":
+        return _is_valid_phone_literal(stripped, allow_tab=True) or _is_valid_encoded_vault_token(stripped)
+    if norm_label == "PERSON":
+        return (
+            _is_valid_person_literal(stripped, allow_unamb_lowercase_single=True)
+            or _is_valid_encoded_vault_token(stripped)
+        )
+    if norm_label in {"ORG", "LOC"}:
+        return (
+            _is_valid_org_or_loc_literal(stripped, label=norm_label, min_len=2)
+            or _is_valid_encoded_vault_token(stripped)
+        )
+    if norm_label in {"DATE", "AMOUNT"}:
+        return len(stripped) >= 2
+    return True
+
+
+def _build_protected_ranges(text: str) -> tuple[list[tuple[int, int]], list[int]]:
+    ranges = [(m.start(), m.end()) for m in _AIRLOCK_PLACEHOLDER_OR_REDACTED_RE.finditer(text)]
+    return ranges, [r[0] for r in ranges]
+
+
+def _build_nul_sentinel_ranges(text: str) -> tuple[list[tuple[int, int]], list[int]]:
+    if "\x00" not in text:
+        return [], []
+    ranges = [(m.start(), m.end()) for m in _NUL_SENTINEL_RE.finditer(text)]
+    return ranges, [r[0] for r in ranges]
+
+
+def _build_url_ranges(text: str) -> tuple[list[tuple[int, int]], list[int]]:
+    if "http" not in text.lower():
+        return [], []
+    ranges = [(s, e) for s, e, _ in _iter_url_spans(text)]
+    return ranges, [r[0] for r in ranges]
+
+
+def _is_contained_in_ranges(
+    start: int,
+    end: int,
+    ranges: Sequence[tuple[int, int]],
+    starts: Sequence[int],
+) -> bool:
+    if not ranges:
+        return False
+    idx = bisect.bisect_right(starts, start) - 1
+    return idx >= 0 and ranges[idx][1] >= end
+
+
+def _overlaps_any_range(
+    start: int,
+    end: int,
+    ranges: Sequence[tuple[int, int]],
+    starts: Sequence[int],
+) -> bool:
+    if not ranges:
+        return False
+    idx = bisect.bisect_left(starts, end)
+    # Check any range starting before `end`; ranges are non-overlapping & sorted.
+    if idx > 0 and ranges[idx - 1][1] > start:
+        return True
+    return False
+
+
+def _is_blocked_by_protected_ranges(
+    start: int,
+    end: int,
+    label: str,
+    ranges: Sequence[tuple[int, int]],
+    starts: Sequence[int],
+) -> bool:
+    """Reject ML spans overlapping placeholders/markers, preserving strict containment for SECRET anti-smuggling."""
+    if label == "SECRET":
+        return _is_contained_in_ranges(start, end, ranges, starts)
+    return _overlaps_any_range(start, end, ranges, starts)
+
+
+def _collect_validated_ml_spans(
+    text: str,
+    candidates: Iterable[tuple[int, int, str, float]],
+    *,
+    source: str,
+    enable_date_detection: bool = True,
+    enable_amount_detection: bool = True,
+    preserve_code_syntax: bool = False,
+) -> list[EntitySpan]:
+    """Validate, filter, and resolve candidate ML NER spans `(start, end, mapped_label, score)`."""
+    if not text:
+        return []
+    text_len = len(text)
+    protected_ranges, protected_starts = _build_protected_ranges(text)
+    nul_ranges, nul_starts = _build_nul_sentinel_ranges(text)
+    url_ranges, url_starts = _build_url_ranges(text)
+    code_mask = compute_code_mask(text) if preserve_code_syntax else None
+    spans: list[EntitySpan] = []
+    for start, end, mapped, score in candidates:
+        if mapped == "DATE" and not enable_date_detection:
+            continue
+        if mapped == "AMOUNT" and not enable_amount_detection:
+            continue
+        if start < 0 or end <= start or end > text_len:
+            continue
+        if _is_blocked_by_protected_ranges(start, end, mapped, protected_ranges, protected_starts):
+            continue
+        if _overlaps_any_range(start, end, nul_ranges, nul_starts):
+            continue
+        validated = _validate_and_normalize_ml_span(
+            text,
+            start,
+            end,
+            mapped,
+            text[start:end],
+            url_ranges=url_ranges,
+            url_starts=url_starts,
+            code_mask=code_mask,
+        )
+        if validated is None:
+            continue
+        v_start, v_end, v_label, v_text = validated
+        if _is_blocked_by_protected_ranges(v_start, v_end, v_label, protected_ranges, protected_starts):
+            continue
+        if _overlaps_any_range(v_start, v_end, nul_ranges, nul_starts):
+            continue
+        if v_label not in _ENTITY_PRIORITY:
+            continue
+        spans.append(
+            EntitySpan(
+                start=v_start,
+                end=v_end,
+                label=v_label,
+                text=v_text,
+                source=source,
+                confidence=score,
+            )
+        )
+    return _resolve_overlapping_spans(spans)
+
+
+def _is_ml_filename_or_path_context(text: str, start: int, end: int, span_text: str) -> bool:
+    """Return True when an ML PERSON/ORG/LOC span looks like or sits inside a filename/path."""
+    if _ML_FILENAME_EXT_RE.search(span_text):
+        return True
+    if span_text.startswith(("/", "\\", "./", "../", "~/")) or _ML_PATH_SEP_INLINE_RE.search(span_text):
+        return True
+    if start > 0 and text[start - 1] in ("/", "\\"):
+        return True
+    if end < len(text) and text[end] == ".":
+        tail = text[end : min(len(text), end + 16)]
+        if _ML_FILENAME_EXT_RE.match(tail):
+            return True
+    return False
+
+
+def _validate_and_normalize_ml_span(
+    text: str,
+    start: int,
+    end: int,
+    label: str,
+    span_text: str,
+    *,
+    url_ranges: Sequence[tuple[int, int]] = (),
+    url_starts: Sequence[int] = (),
+    code_mask: bytearray | None = None,
+) -> tuple[int, int, str, str] | None:
+    """Validate and normalize a statistical ML NER span (shared by Newmean & GLiNER).
+
+    Returns ``(start, end, normalized_label, exact_span_text)`` with ``text[start:end] == exact_span_text``,
+    or ``None`` when the span is junk, control-char corrupted, mid-token split, or structurally invalid.
+    """
+    # 1. Universal hard rejection: control characters (including \x00, \n, \r, \t, \x7f).
+    if not span_text or any(ord(ch) < 32 or ord(ch) == 127 for ch in span_text):
+        return None
+
+    # 2. Trim leading/trailing horizontal whitespace while keeping exact (start, end) slice parity.
+    left_trim = 0
+    right_trim = len(span_text)
+    while left_trim < right_trim and span_text[left_trim].isspace():
+        left_trim += 1
+    while right_trim > left_trim and span_text[right_trim - 1].isspace():
+        right_trim -= 1
+    if left_trim > 0 or right_trim < len(span_text):
+        start += left_trim
+        end = start + (right_trim - left_trim)
+        span_text = text[start:end]
+
+    if len(span_text) < 2 or not any(ch.isalnum() for ch in span_text):
+        return None
+
+    # 3. Reject mid-word / mid-identifier token splits for structured & prose labels.
+    if label in {"EMAIL", "PERSON", "ORG", "LOC", "PHONE"}:
+        if span_text[0].isalnum() and start > 0 and text[start - 1].isalnum():
+            return None
+        if span_text[-1].isalnum() and end < len(text) and text[end].isalnum():
+            return None
+
+    # 4. Code/URL/filename awareness for ML PERSON/ORG/LOC.
+    if label in {"PERSON", "ORG", "LOC"}:
+        if code_mask is not None and any(code_mask[start:end]):
+            return None
+        if _overlaps_any_range(start, end, url_ranges, url_starts):
+            return None
+        if _is_ml_filename_or_path_context(text, start, end, span_text):
+            return None
+        if span_text[0] in ("-", "+", "•", "#") or any(ch in _ML_PROSE_FORBIDDEN_CHARS for ch in span_text):
+            return None
+
+    # 5. Per-label structural validators.
+    if label == "EMAIL":
+        if not _is_valid_email_literal(span_text):
+            return None
+        return (start, end, label, span_text)
+
+    if label == "PHONE":
+        if not _is_valid_phone_literal(span_text, allow_tab=False):
+            return None
+        return (start, end, label, span_text)
+
+    if label == "NATIONAL_ID":
+        if _is_clinical_or_measurement_adjacent(text, start, end):
+            return None
+        if not (is_valid_nl_bsn(span_text) or is_valid_us_ssn(span_text)):
+            return None
+        return (start, end, label, span_text)
+
+    if label == "FINANCIAL":
+        if is_valid_iban(span_text):
+            return (start, end, "IBAN", span_text)
+        if is_valid_luhn(span_text):
+            return (start, end, "CARD", span_text)
+        return None
+
+    if label == "IBAN":
+        if not is_valid_iban(span_text):
+            return None
+        return (start, end, label, span_text)
+
+    if label == "CARD":
+        if not is_valid_luhn(span_text):
+            return None
+        return (start, end, label, span_text)
+
+    if label == "SECRET":
+        if len(span_text) < 8 or any(ch.isspace() for ch in span_text):
+            return None
+        if _ML_SECRET_PURE_NUM_DATE_RE.fullmatch(span_text) is not None:
+            return None
+        low_sec = span_text.lower()
+        if low_sec.startswith(("http://", "https://")) and "@" not in span_text:
+            return None
+        has_digit = any(ch.isdigit() for ch in span_text)
+        has_non_hyphen_sym = any((not ch.isalnum()) and ch != "-" for ch in span_text)
+        has_mixed_case_long = (
+            len(span_text) >= 16
+            and any(ch.isupper() for ch in span_text)
+            and any(ch.islower() for ch in span_text)
+        )
+        if not (has_digit or has_non_hyphen_sym or has_mixed_case_long):
+            return None
+        return (start, end, label, span_text)
+
+    if label == "LOC":
+        if not _is_valid_org_or_loc_literal(span_text, label="LOC", min_len=3):
+            return None
+        return (start, end, label, span_text)
+
+    if label == "ORG":
+        if not _is_valid_org_or_loc_literal(span_text, label="ORG", min_len=2):
+            return None
+        return (start, end, label, span_text)
+
+    if label == "PERSON":
+        if not _is_valid_person_literal(span_text, allow_unamb_lowercase_single=False):
+            return None
+        if _is_newmean_single_word_person_fp(text, start, end, span_text):
+            return None
+        return (start, end, label, span_text)
+
+    return (start, end, label, span_text)
 
 _NEWMEAN_NON_PERSON_IMPERATIVES_AND_TOOLS: frozenset[str] = frozenset({
     "read", "write", "edit", "bash", "grep", "glob", "search", "fetch",
@@ -2240,6 +2698,7 @@ class NewmeanPiiSpanDetector:
         known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
         enable_date_detection: bool = True,
         enable_amount_detection: bool = True,
+        preserve_code_syntax: bool = False,
     ) -> list[EntitySpan]:
         del known_entities
         if not text:
@@ -2257,69 +2716,26 @@ class NewmeanPiiSpanDetector:
         else:
             raw_items = raw_out
 
-        text_len = len(text)
-        protected_ranges = [
-            (m.start(), m.end()) for m in _AIRLOCK_PLACEHOLDER_OR_REDACTED_RE.finditer(text)
-        ]
-        protected_starts = [r[0] for r in protected_ranges]
-        spans: list[EntitySpan] = []
+        candidates: list[tuple[int, int, str, float]] = []
         for raw_item in raw_items or ():
             fields = self._extract_span_fields(raw_item)
             if fields is None:
                 continue
             start, end, raw_label, conf = fields
-            if start < 0 or end <= start or end > text_len:
-                continue
-            if protected_ranges:
-                idx = bisect.bisect_right(protected_starts, start) - 1
-                if idx >= 0 and protected_ranges[idx][1] >= end:
-                    continue
             if not self.include_level2 and raw_label.endswith("_L2"):
                 continue
-
             mapped = self.label_map.get(raw_label)
             if not mapped:
                 continue
-            if mapped == "DATE" and not enable_date_detection:
-                continue
-            if mapped == "AMOUNT" and not enable_amount_detection:
-                continue
-
-            span_text = text[start:end]
-            if mapped == "PERSON" and _is_newmean_single_word_person_fp(text, start, end, span_text):
-                continue
-            if mapped == "NATIONAL_ID":
-                if _is_clinical_or_measurement_adjacent(text, start, end):
-                    continue
-                if not (is_valid_nl_bsn(span_text) or is_valid_us_ssn(span_text)):
-                    continue
-            elif mapped == "FINANCIAL":
-                if is_valid_iban(span_text):
-                    mapped = "IBAN"
-                elif is_valid_luhn(span_text):
-                    mapped = "CARD"
-                else:
-                    continue
-            elif mapped == "IBAN":
-                if not is_valid_iban(span_text):
-                    continue
-            elif mapped == "CARD":
-                if not is_valid_luhn(span_text):
-                    continue
-
-            if mapped not in _ENTITY_PRIORITY:
-                continue
-            spans.append(
-                EntitySpan(
-                    start=start,
-                    end=end,
-                    label=mapped,
-                    text=span_text,
-                    source="newmean_pii",
-                    confidence=conf,
-                )
-            )
-        return _resolve_overlapping_spans(spans)
+            candidates.append((start, end, mapped, conf))
+        return _collect_validated_ml_spans(
+            text,
+            candidates,
+            source="newmean_pii",
+            enable_date_detection=enable_date_detection,
+            enable_amount_detection=enable_amount_detection,
+            preserve_code_syntax=preserve_code_syntax,
+        )
 
 
 def _validate_precomputed_ner_spans(
@@ -2466,6 +2882,17 @@ class CompositeEntityDetector:
                         enable_encoded_scanner=enable_encoded_scanner,
                     )
                 )
+            elif isinstance(det, (NewmeanPiiSpanDetector, GlinerSpanDetector)):
+                sub_spans = det.detect(
+                    text,
+                    known_entities=known_entities,
+                    enable_date_detection=enable_date_detection,
+                    enable_amount_detection=enable_amount_detection,
+                    preserve_code_syntax=preserve_code_syntax,
+                )
+                if not enable_person_detection:
+                    sub_spans = [sp for sp in sub_spans if sp.label != "PERSON"]
+                all_spans.extend(sub_spans)
             else:
                 sub_spans = det.detect(
                     text,
@@ -4354,11 +4781,37 @@ class AirlockSession:
             if len(self._rehydration_warnings) < _MAX_REHYDRATION_WARNINGS:
                 self._rehydration_warnings.append(dict(warning))
 
+    def _is_allowed_vault_entry(self, real_val: str, label: str) -> bool:
+        if is_valid_vault_entry(real_val, label):
+            return True
+        if real_val.islower() and label in {"PERSON", "ORG"}:
+            allowed_pool = (
+                self.config.extra_known_names
+                if label == "PERSON"
+                else self.config.extra_known_orgs
+            )
+            if allowed_pool and real_val.casefold() in {x.casefold() for x in allowed_pool}:
+                return is_valid_vault_entry(real_val.title(), label)
+        return False
+
+    def _can_vault_span(self, sp: EntitySpan) -> bool:
+        if self._is_allowed_vault_entry(sp.text, sp.label):
+            return True
+        if (
+            sp.source in ("seeded_org", "known_entity")
+            and sp.label in {"PERSON", "ORG", "LOC"}
+            and sp.text.islower()
+            and is_valid_vault_entry(sp.text.title(), sp.label)
+        ):
+            return True
+        return False
+
     def _sync_vault_token_index(self) -> None:
         with self._lock:
             with self.vault._lock:
                 eviction_epoch = self.vault._eviction_epoch
                 r2m_keys = tuple(self.vault._real_to_mask.keys())
+                r2l_snapshot = dict(self.vault._real_to_label)
             if (
                 self._vault_eviction_epoch == eviction_epoch
                 and len(self._vault_indexed_keys) == len(r2m_keys)
@@ -4377,6 +4830,9 @@ class AirlockSession:
                 if real_val in self._vault_indexed_keys:
                     continue
                 self._vault_indexed_keys.add(real_val)
+                label = r2l_snapshot.get(real_val)
+                if label is None or not self._is_allowed_vault_entry(real_val, label):
+                    continue
                 words = re.findall(r"\w{2,}", real_val)
                 if words:
                     # Index by longest word token (most selective anchor); exact match still checked.
@@ -4389,6 +4845,7 @@ class AirlockSession:
         """Match any real entity values already bound in THIS session's vault."""
         if not text or not self.vault.size:
             return []
+        nul_ranges, nul_starts = _build_nul_sentinel_ranges(text)
         text_words = set(re.findall(r"\w{2,}", text))
         compiled_candidates: list[tuple[str, re.Pattern[str]]] = []
         with self._lock:
@@ -4410,7 +4867,7 @@ class AirlockSession:
                 r2l = dict(self.vault._real_to_label)
             for real_val in sorted(set(candidates), key=len, reverse=True):
                 label = r2l.get(real_val)
-                if label is None:
+                if label is None or not self._is_allowed_vault_entry(real_val, label):
                     continue
                 pat = self._vault_pat_cache.get(real_val)
                 if pat is None:
@@ -4423,6 +4880,8 @@ class AirlockSession:
         spans: list[EntitySpan] = []
         for label, pat in compiled_candidates:
             for m in pat.finditer(text):
+                if nul_ranges and _overlaps_any_range(m.start(), m.end(), nul_ranges, nul_starts):
+                    continue
                 spans.append(
                     EntitySpan(
                         start=m.start(),
@@ -4446,7 +4905,7 @@ class AirlockSession:
         pairs: list[tuple[str, str]] = []
         with self.vault._lock:
             for real_val, lbl in self.vault._real_to_label.items():
-                if len(real_val) >= 6 and lbl not in {"DATE", "AMOUNT"}:
+                if len(real_val) >= 6 and lbl not in {"DATE", "AMOUNT"} and is_valid_vault_entry(real_val, lbl):
                     pairs.append((real_val, lbl))
         for sp in extra_spans:
             if (
@@ -4506,7 +4965,7 @@ class AirlockSession:
             disabled_labels = set(cfg.disabled_mask_labels)
             ranked: list[tuple[str, str, int]] = []
             for real_val, lbl in r2l_snapshot.items():
-                if len(real_val) >= 6 and lbl not in {"DATE", "AMOUNT"}:
+                if len(real_val) >= 6 and lbl not in {"DATE", "AMOUNT"} and is_valid_vault_entry(real_val, lbl):
                     ranked.append((real_val, lbl, 0))
             if "PERSON" not in disabled_labels:
                 for name in cfg.extra_known_names:
@@ -4679,12 +5138,21 @@ class AirlockSession:
                 )
             )
         else:
-            detected = self.detector.detect(
-                text,
-                known_entities=known_entities,
-                enable_date_detection=allow_dates,
-                enable_amount_detection=allow_amounts,
-            )
+            if isinstance(self.detector, (NewmeanPiiSpanDetector, GlinerSpanDetector)):
+                detected = self.detector.detect(
+                    text,
+                    known_entities=known_entities,
+                    enable_date_detection=allow_dates,
+                    enable_amount_detection=allow_amounts,
+                    preserve_code_syntax=eff_code,
+                )
+            else:
+                detected = self.detector.detect(
+                    text,
+                    known_entities=known_entities,
+                    enable_date_detection=allow_dates,
+                    enable_amount_detection=allow_amounts,
+                )
             if validated_precomputed is not None and self.config.newmean_pii_enabled:
                 detected = _resolve_overlapping_spans(
                     [
@@ -4704,6 +5172,7 @@ class AirlockSession:
         # so an entity detected once via context (e.g. "from Utrecht") is also masked
         # in later unanchored mentions (e.g. "Utrecht apartment").
         code_mask = compute_code_mask(text) if eff_code else None
+        nul_ranges, nul_starts = _build_nul_sentinel_ranges(text)
         seeded_org_code_mask: bytearray | None = None
         propagated: list[EntitySpan] = []
         seen_prop: set[tuple[str, str]] = set()
@@ -4711,6 +5180,8 @@ class AirlockSession:
         text_len = len(text)
         for sp in merged:
             if sp.label in {"DATE", "AMOUNT"} or len(sp.text) < 4:
+                continue
+            if sp.label not in _HARD_LOCKED_MASK_LABELS and not self._can_vault_span(sp):
                 continue
             key = (sp.text, sp.label)
             if key in seen_prop:
@@ -4728,6 +5199,9 @@ class AirlockSession:
                 end = idx + n_len
                 pos = end
                 if (idx, end) in merged_exact_bounds:
+                    continue
+                if nul_ranges and _overlaps_any_range(idx, end, nul_ranges, nul_starts):
+                    pos = idx + 1
                     continue
                 if (need_left_bound and idx > 0 and _is_word_char(text[idx - 1])) or (
                     need_right_bound and end < text_len and _is_word_char(text[end])
@@ -4791,7 +5265,9 @@ class AirlockSession:
                     )
                 merged = _resolve_overlapping_spans([*merged, *encoded_spans])
 
-        # Enforce explicit user entity policies and BSN/SSN measurement-adjacency guard.
+        # Enforce explicit user entity policies, vault hygiene, and BSN/SSN measurement-adjacency guard.
+        # Deterministic / hard-locked / non-ML spans MUST NEVER drop to plaintext: if they cannot
+        # enter the vault, they fail closed via permanent redaction below.
         perm_labels = set(self.config.permanent_strip_labels)
         filtered: list[EntitySpan] = []
         for sp in merged:
@@ -4802,6 +5278,14 @@ class AirlockSession:
                 and sp.source not in ("known_entity", "redactor_labeled")
                 and _is_clinical_or_measurement_adjacent(text, sp.start, sp.end)
             ):
+                continue
+            is_never_drop = (
+                sp.label in _HARD_LOCKED_MASK_LABELS
+                or sp.label in perm_labels
+                or sp.source in _DETERMINISTIC_NEVER_DROP_SOURCES
+                or sp.source.startswith("encoded_scanner:")
+            )
+            if not is_never_drop and not self._can_vault_span(sp):
                 continue
             filtered.append(sp)
 
@@ -4817,6 +5301,9 @@ class AirlockSession:
                     perm_counts["SECRET"] = perm_counts.get("SECRET", 0) + 1
                 elif sp.label in perm_labels:
                     replacement = f"[{sp.label}_REDACTED]"
+                    perm_counts[sp.label] = perm_counts.get(sp.label, 0) + 1
+                elif not self._can_vault_span(sp):
+                    replacement = "[SECRET_REDACTED]" if sp.label == "SECRET" else f"[{sp.label}_REDACTED]"
                     perm_counts[sp.label] = perm_counts.get(sp.label, 0) + 1
                 else:
                     replacement = self.vault.get_or_create(sp.text, sp.label)
@@ -4961,7 +5448,18 @@ class AirlockSession:
             checked_literals.add(lit_key)
             if sp.text not in masked_text:
                 continue
-            if sp.label in {"PERSON", "ORG", "LOC", "PHONE"} and (
+            if sp.label == "EMAIL":
+                if "@" not in sp.text and sp.text[0].isalnum() and sp.text[-1].isalnum():
+                    # Match the exact word-boundary semantics used by `mask()` propagation and
+                    # encoded-token scanning so legacy non-@ tokens (e.g. `"calendar"` inside
+                    # `"calendars"`) never false-trigger; real `@`-containing EMAIL spans ALWAYS
+                    # use strict raw substring matching so suffixes like `.md`, `.py`, `-note`,
+                    # `-2026` fail closed.
+                    left_b = r"(?<!\w)" if (sp.text[0].isalnum() or sp.text[0] == "_") else ""
+                    right_b = r"(?!\w)" if (sp.text[-1].isalnum() or sp.text[-1] == "_") else ""
+                    if not re.search(f"{left_b}{re.escape(sp.text)}{right_b}", masked_text):
+                        continue
+            elif sp.label in {"PERSON", "ORG", "LOC", "PHONE"} and (
                 (sp.text[0].isalnum() and sp.text[-1].isalnum())
                 or sp.source == "seeded_org"
             ):
@@ -5522,6 +6020,7 @@ __all__ = [
     "format_encoded_span_fingerprint",
     "hard_redact_irreversible",
     "has_local_path",
+    "is_valid_vault_entry",
     "matches_secret_when_unquoted",
     "normalize_custom_strip_terms",
     "redact_encoded_secrets",

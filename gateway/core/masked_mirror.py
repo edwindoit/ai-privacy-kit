@@ -96,6 +96,7 @@ from .airlock import (
     decrypt_aead_payload,
     encrypt_aead_payload,
     has_local_path as _has_surviving_local_path,
+    is_valid_vault_entry,
     matches_secret_when_unquoted as _matches_secret_when_unquoted,
     redact_hard_floor_financial_and_ids,
     redact_local_paths,
@@ -188,7 +189,7 @@ _SYNC_PROGRESS_ISO_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
 )
 STAGED_PROPOSAL_SCHEMA_VERSION = "staged_proposal.v1"
-MIRROR_POLICY_FINGERPRINT_VERSION = 2
+MIRROR_POLICY_FINGERPRINT_VERSION = 3
 MIRROR_CODE_SYNTAX_POLICY_VERSION = 2
 MIRROR_BRANCH_NAME = "mirror-base"
 MIRROR_GIT_USER_NAME = "Airlock Mirror"
@@ -2446,6 +2447,39 @@ class ProjectPseudonymStore:
             )
         self._vault = SessionVault.from_payload_dict(vault.to_payload_dict())
         self.updated_at = utc_now_iso()
+
+    def purge_invalid_vault_entries(
+        self,
+        *,
+        allowed_known_names: Iterable[str] = (),
+        allowed_known_orgs: Iterable[str] = (),
+    ) -> int:
+        """Remove legacy poisoned vault entries failing `is_valid_vault_entry` (preserving nonce & valid entries)."""
+        invalid_masks: list[str] = []
+        allowed_names_cf = {n.casefold() for n in allowed_known_names if isinstance(n, str) and n}
+        allowed_orgs_cf = {o.casefold() for o in allowed_known_orgs if isinstance(o, str) and o}
+        r2m = self._vault.real_to_mask
+        r2l = self._vault.real_to_label
+        for real_val, mask_val in r2m.items():
+            label = r2l.get(real_val, "")
+            if is_valid_vault_entry(real_val, label):
+                continue
+            if (
+                real_val.islower()
+                and (
+                    (label == "PERSON" and real_val.casefold() in allowed_names_cf)
+                    or (label == "ORG" and real_val.casefold() in allowed_orgs_cf)
+                )
+                and is_valid_vault_entry(real_val.title(), label)
+            ):
+                continue
+            invalid_masks.append(mask_val)
+        if not invalid_masks:
+            return 0
+        removed = self._vault.remove_masks(invalid_masks)
+        if removed:
+            self.updated_at = utc_now_iso()
+        return removed
 
     def build_airlock_session(
         self,
@@ -4960,16 +4994,33 @@ def _sync_project_mirror_locked(
         extra_known_orgs=merged_orgs,
     )
     has_prior_state = bool(store.file_manifest or store.base_commit_sha or store.real_to_mask)
+    purged_invalid_vault_entries = store.purge_invalid_vault_entries(
+        allowed_known_names=merged_names,
+        allowed_known_orgs=merged_orgs,
+    )
     policy_changed = has_prior_state and (store.policy_fingerprint != cur_policy_fp)
 
-    effective_force = bool(force_full or force_full_rebuild or store.needs_full_rebuild or unborn_head)
-    purge_git_history = bool(store.needs_full_rebuild)
+    effective_force = bool(
+        force_full
+        or force_full_rebuild
+        or store.needs_full_rebuild
+        or unborn_head
+        or purged_invalid_vault_entries > 0
+    )
+    purge_git_history = bool(store.needs_full_rebuild or purged_invalid_vault_entries > 0)
 
     if config.mode == "ephemeral":
         if has_prior_state:
             store._reset_ephemeral_mappings()
         effective_force = True
         purge_git_history = True
+    elif purged_invalid_vault_entries > 0:
+        effective_force = True
+        purge_git_history = True
+        warnings.append(
+            f"Purged {purged_invalid_vault_entries} invalid legacy vault entries; "
+            "rebuilding mirror and purging prior git history."
+        )
     elif policy_changed:
         effective_force = True
         purge_git_history = True
@@ -5127,7 +5178,7 @@ def _sync_project_mirror_locked(
             # and pure pre-Airlock text preparation (zero vault/store mutations).
             batch_items: list[tuple[str, Any]] = []
             mask_indices: list[int] = []
-            mask_texts: list[str] = []
+            mask_inputs: list[tuple[str, bool]] = []
 
             for rel, src_path, st in batch:
                 mir_rel = planned_mirror_relpath[rel]
@@ -5272,21 +5323,23 @@ def _sync_project_mirror_locked(
                     )
                 )
                 mask_indices.append(item_idx)
-                mask_texts.append(prepared.stage3_safe)
+                mask_inputs.append((prepared.stage3_safe, prepared.is_source_code))
 
             # Phase B: parallel `newmean_pii` pre-detection for the non-STRICT text files in this batch.
             precomputed_by_item_idx: dict[int, list[EntitySpan]] = {}
-            if newmean_detector is not None and len(mask_texts) >= 2:
+            if newmean_detector is not None and len(mask_inputs) >= 2:
                 batch_pool = _ensure_parallel_pool()
                 if batch_pool is not None:
-                    def _detect_one(text_in: str) -> list[EntitySpan]:
+                    def _detect_one(item_in: tuple[str, bool]) -> list[EntitySpan]:
+                        text_in, preserve_code = item_in
                         return newmean_detector.detect(
                             text_in,
                             enable_date_detection=allow_dates,
                             enable_amount_detection=allow_amounts,
+                            preserve_code_syntax=preserve_code,
                         )
 
-                    detected_results = list(batch_pool.map(_detect_one, mask_texts))
+                    detected_results = list(batch_pool.map(_detect_one, mask_inputs))
                     for idx_pos, spans in zip(mask_indices, detected_results):
                         precomputed_by_item_idx[idx_pos] = spans
 

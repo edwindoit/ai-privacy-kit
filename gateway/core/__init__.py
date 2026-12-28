@@ -28,6 +28,7 @@ from .airlock import (
     apply_custom_strip_terms,
     format_encoded_span_fingerprint,
     hard_redact_irreversible,
+    is_valid_vault_entry,
     normalize_custom_strip_terms,
 )
 from .browser_agent import (
@@ -1124,6 +1125,7 @@ __all__ = [
     "get_background_service_status",
     "get_gliner_learner_status",
     "hard_redact_irreversible",
+    "is_valid_vault_entry",
     "has_stray_redaction_markers",
     "hash_source_path",
     "inspect_mirror_diff",
