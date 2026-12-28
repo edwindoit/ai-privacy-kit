@@ -7099,6 +7099,174 @@ class ParallelNewmeanAndSyncProgressTests(unittest.TestCase):
             for lit, tok in orig_tokens.items():
                 self.assertEqual(store2.real_to_mask.get(lit), tok)
 
+    def test_build_airlock_session_disables_newmean_and_person_scorer_only_on_code_profile(self) -> None:
+        import types
+        from unittest import mock
+
+        fake_mod = types.ModuleType("newmean_pii")
+        fake_mod.create_redactor = lambda **kwargs: (_ for _ in ()).throw(  # type: ignore[attr-defined]
+            AssertionError("create_redactor must not be called")
+        )
+
+        with tempfile.TemporaryDirectory(prefix="mir-code-cfg-") as tmp:
+            root = Path(tmp).resolve()
+            src = root / "src"
+            src.mkdir()
+
+            code_cfg = ProjectMirrorConfig(
+                project_id="code-prof-cfg",
+                source_root=src,
+                mirror_root=root / "mir_code",
+                state_dir=root / "st_code",
+                profile="code",
+                seed_entities=False,
+            )
+            vault_cfg = ProjectMirrorConfig(
+                project_id="vault-prof-cfg",
+                source_root=src,
+                mirror_root=root / "mir_vault",
+                state_dir=root / "st_vault",
+                profile="vault",
+                seed_entities=False,
+            )
+
+            code_store = ProjectPseudonymStore(code_cfg.state_dir, code_cfg.project_id)
+            vault_store = ProjectPseudonymStore(vault_cfg.state_dir, vault_cfg.project_id)
+
+            with mock.patch.dict(sys.modules, {"newmean_pii": fake_mod}):
+                # Code profile ALWAYS disables newmean_pii and person_scorer, even when newmean_pii_enabled=True.
+                code_sess = code_store.build_airlock_session(code_cfg)
+                self.assertFalse(code_sess.config.newmean_pii_enabled)
+                self.assertFalse(code_sess.config.enable_person_scorer)
+                self.assertIsNone(code_sess.get_newmean_detector())
+
+                code_sess_explicit_true = code_store.build_airlock_session(
+                    code_cfg,
+                    newmean_pii_enabled=True,
+                )
+                self.assertFalse(code_sess_explicit_true.config.newmean_pii_enabled)
+                self.assertFalse(code_sess_explicit_true.config.enable_person_scorer)
+                self.assertIsNone(code_sess_explicit_true.get_newmean_detector())
+
+                # Vault profile keeps both True by default and respects explicit newmean_pii_enabled=False.
+                vault_sess = vault_store.build_airlock_session(vault_cfg)
+                self.assertTrue(vault_sess.config.newmean_pii_enabled)
+                self.assertTrue(vault_sess.config.enable_person_scorer)
+                self.assertIsNotNone(vault_sess.get_newmean_detector())
+
+                vault_sess_off = vault_store.build_airlock_session(
+                    vault_cfg,
+                    newmean_pii_enabled=False,
+                )
+                self.assertFalse(vault_sess_off.config.newmean_pii_enabled)
+                self.assertTrue(vault_sess_off.config.enable_person_scorer)
+                self.assertIsNone(vault_sess_off.get_newmean_detector())
+
+                # No-config backward-compatible call keeps both True by default.
+                default_sess = vault_store.build_airlock_session()
+                self.assertTrue(default_sess.config.newmean_pii_enabled)
+                self.assertTrue(default_sess.config.enable_person_scorer)
+
+                with self.assertRaises(ContractValidationError):
+                    vault_store.build_airlock_session(vault_cfg, newmean_pii_enabled="false")  # type: ignore[arg-type]
+
+    def test_code_profile_sync_never_calls_newmean_pii_and_still_protects_hard_safety_floor(self) -> None:
+        import types
+        from unittest import mock
+        from gateway.core import airlock as airlock_mod
+        from gateway.core import masked_mirror as mm_mod
+
+        fake_mod = types.ModuleType("newmean_pii")
+        fake_mod.create_redactor = lambda **kwargs: (_ for _ in ()).throw(  # type: ignore[attr-defined]
+            AssertionError("newmean_pii.create_redactor must never be called for code profile")
+        )
+
+        iban_val = _make_valid_iban()
+        bsn_val = _make_valid_bsn()
+        card_val = _make_luhn_card()
+        local_path_val = _synth_posix_home("alice", "private", "keys.pem")
+        secret_val = "sk-proj-SyntheticCodeFloorSecret9876543210"
+        email_val = "ops.billing@northbridge.example"
+        phone_val = "+31 6 12345678"
+
+        with tempfile.TemporaryDirectory(prefix="mir-code-nonewmean-") as tmp:
+            root = Path(tmp).resolve()
+            src = root / "repo"
+            (src / "src").mkdir(parents=True)
+
+            # Multi-file code repo (4 files >= 2) to exercise batching + max_parallel_workers=4.
+            (src / "src" / "config.py").write_text(
+                f'API_KEY = "{secret_val}"\n'
+                f'IBAN = "{iban_val}"\n'
+                f'CARD = "{card_val}"\n'
+                f'NATIONAL_ID = "BSN {bsn_val}"\n'
+                f'LOCAL_PATH = "{local_path_val}"\n'
+                f'SUPPORT_EMAIL = "{email_val}"\n'
+                f'SUPPORT_PHONE = "{phone_val}"\n',
+                encoding="utf-8",
+            )
+            for idx in range(3):
+                (src / "src" / f"worker_{idx}.py").write_text(
+                    f"def run_worker_{idx}(x: int) -> int:\n"
+                    f"    # Maintained by Karel Vermeer at Northbridge Holdings\n"
+                    f"    return x + {idx}\n",
+                    encoding="utf-8",
+                )
+
+            cfg = ProjectMirrorConfig(
+                project_id="code-no-newmean",
+                source_root=src,
+                mirror_root=root / "mirror",
+                state_dir=root / "state",
+                profile="code",
+                seed_entities=False,
+            )
+
+            with (
+                mock.patch.dict(sys.modules, {"newmean_pii": fake_mod}),
+                mock.patch.object(
+                    airlock_mod,
+                    "NewmeanPiiSpanDetector",
+                    side_effect=AssertionError("NewmeanPiiSpanDetector must not be instantiated for code profile"),
+                ),
+                mock.patch.object(
+                    mm_mod,
+                    "ThreadPoolExecutor",
+                    side_effect=AssertionError("ThreadPoolExecutor must not be spawned for code profile"),
+                ),
+            ):
+                res = sync_project_mirror(cfg, max_parallel_workers=4)
+
+                self.assertEqual(res.synced_files, 4)
+                self.assertEqual(res.blocked_files, ())
+
+                store = ProjectPseudonymStore.load(cfg.state_dir, project_id=cfg.project_id)
+                sess = store.build_airlock_session(cfg)
+                self.assertIsNone(sess.get_newmean_detector())
+
+            mir_cfg_text = (cfg.mirror_root / "src" / "config.py").read_text(encoding="utf-8")
+            for raw_val in (
+                secret_val,
+                iban_val,
+                card_val,
+                bsn_val,
+                local_path_val,
+                "alice",
+                email_val,
+                phone_val,
+            ):
+                self.assertNotIn(raw_val, mir_cfg_text, f"{raw_val!r} leaked into code mirror")
+
+            # Hard Safety Floor labels permanently redacted:
+            self.assertIn("[SECRET_REDACTED]", mir_cfg_text)
+            self.assertIn("[IBAN_REDACTED]", mir_cfg_text)
+            self.assertIn("[CARD_REDACTED]", mir_cfg_text)
+            self.assertIn("[NATIONAL_ID_REDACTED]", mir_cfg_text)
+            self.assertIn("[LOCAL_PATH_REDACTED]", mir_cfg_text)
+            # EMAIL and PHONE masked with typed tokens:
+            self.assertRegex(mir_cfg_text, r"<<EMAIL_[0-9a-f]+_\d+>>")
+            self.assertRegex(mir_cfg_text, r"<<PHONE_[0-9a-f]+_\d+>>")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2487,6 +2487,7 @@ class ProjectPseudonymStore:
         *,
         extra_known_names: Iterable[str] = (),
         extra_known_orgs: Iterable[str] = (),
+        newmean_pii_enabled: bool = True,
     ) -> AirlockSession:
         """Return an `AirlockSession` pre-seeded with this project's persistent `SessionVault`."""
         eff_mode: AirlockMode = config.airlock_mode if config is not None else self.airlock_mode
@@ -2495,6 +2496,8 @@ class ProjectPseudonymStore:
                 f"ProjectPseudonymStore airlock_mode ({self.airlock_mode!r}) does not match "
                 f"config.airlock_mode ({eff_mode!r})."
             )
+        if not isinstance(newmean_pii_enabled, bool):
+            raise ContractValidationError("newmean_pii_enabled must be a bool.")
 
         disabled: set[str] = set(config.disabled_mask_labels) if config is not None else set()
         perm: set[str] = set(config.permanent_strip_labels) if config is not None else set()
@@ -2511,10 +2514,18 @@ class ProjectPseudonymStore:
         airlock_disabled = tuple(sorted(disabled & valid_airlock_labels))
         airlock_perm = tuple(sorted(perm & valid_airlock_labels))
 
+        # `code` profile disables PERSON/ORG/LOC/DATE/AMOUNT and relies on deterministic
+        # Hard Safety Floor + heuristic detectors (SECRET, IBAN, CARD, NATIONAL_ID, EMAIL,
+        # PHONE, LOCAL_PATH), so skip neural NER (`newmean_pii`) and the person scorer.
+        eff_newmean_pii = False if is_code else newmean_pii_enabled
+        eff_person_scorer = not is_code
+
         airlock_cfg = AirlockConfig(
             mode=eff_mode,
             strict_outbound_leak_check=True,
             hard_redact_secrets=True,
+            enable_person_scorer=eff_person_scorer,
+            newmean_pii_enabled=eff_newmean_pii,
             disabled_mask_labels=airlock_disabled,
             permanent_strip_labels=airlock_perm,
             extra_known_names=tuple(extra_known_names),
@@ -4774,8 +4785,11 @@ def sync_project_mirror(
     learned_person_names: Sequence[str] | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     max_parallel_workers: int | None = None,
+    newmean_pii_enabled: bool = True,
 ) -> MirrorSyncResult:
     """Synchronize `source_root -> mirror_root` incrementally with persistent pseudonymization."""
+    if not isinstance(newmean_pii_enabled, bool):
+        raise ContractValidationError("newmean_pii_enabled must be a bool.")
     started = time.monotonic()
     started_at_iso = utc_now_iso()
     _validate_config_roots(config, require_source_exists=True)
@@ -4844,6 +4858,7 @@ def sync_project_mirror(
             learned_person_names=learned_person_names,
             emit_progress=_emit_progress,
             max_parallel_workers=max_parallel_workers,
+            newmean_pii_enabled=newmean_pii_enabled,
         )
         sync_succeeded = True
         _emit_progress("idle", "done", res.scanned_files, res.scanned_files, force=True)
@@ -4884,6 +4899,7 @@ def _sync_project_mirror_locked(
     learned_person_names: Sequence[str] | None,
     emit_progress: Callable[..., None],
     max_parallel_workers: int | None,
+    newmean_pii_enabled: bool = True,
 ) -> MirrorSyncResult:
     git_dir = config.mirror_root / ".git"
     try:
@@ -5060,6 +5076,7 @@ def _sync_project_mirror_locked(
         config,
         extra_known_names=merged_names,
         extra_known_orgs=merged_orgs,
+        newmean_pii_enabled=newmean_pii_enabled,
     )
 
     default_workers = min(MIRROR_PARALLEL_MAX_WORKERS, max(1, os.cpu_count() or 4))
@@ -5068,7 +5085,11 @@ def _sync_project_mirror_locked(
     else:
         eff_workers = max(1, min(MIRROR_PARALLEL_MAX_WORKERS, int(max_parallel_workers)))
 
-    newmean_detector = session.get_newmean_detector() if eff_workers >= 2 else None
+    newmean_detector = (
+        session.get_newmean_detector()
+        if (config.profile != "code" and eff_workers >= 2)
+        else None
+    )
     allow_dates = "DATE" not in session.config.disabled_mask_labels
     allow_amounts = "AMOUNT" not in session.config.disabled_mask_labels
     parallel_pool: ThreadPoolExecutor | None = None
