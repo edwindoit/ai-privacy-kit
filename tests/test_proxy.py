@@ -7699,7 +7699,9 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
             self.assertIs(kw["shell"], False)
             self.assertEqual(kw["timeout"], 2.5)
             self.assertEqual(kw["stdin"], subprocess.DEVNULL)
-            self.assertIs(kw["capture_output"], True)
+            self.assertNotIn("capture_output", kw)
+            self.assertEqual(kw["stdout"], subprocess.PIPE)
+            self.assertEqual(kw["stderr"], subprocess.DEVNULL)
             self.assertIs(kw["text"], True)
 
             # Invalid timeout fails closed without spawning subprocess
@@ -7747,6 +7749,7 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
     def test_desktop_check_endpoint_guards_fresh_probe_and_single_flight_restart(self) -> None:
         import os
         import threading
+        import time
         from unittest import mock
         from gateway.core import proxy as proxy_mod
 
@@ -7849,6 +7852,38 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 },
             )
             self.assertEqual(st_cors, 403)
+
+            # Stripped-Origin tokenless desktop CORS (no Origin / Sec-Fetch-Site) must also receive 403
+            st_stripped, _, raw_stripped = _http_raw_request(
+                "127.0.0.1",
+                srv_g.port,
+                "POST",
+                "/v1/control/desktop/check",
+                headers={
+                    "X-Privacy-Client": "desktopapp",
+                },
+            )
+            self.assertEqual(st_stripped, 403)
+            self.assertEqual(
+                json.loads(raw_stripped.decode("utf-8"))["error"]["code"],
+                "invalid_control_token",
+            )
+            st_stripped_tn, _, raw_stripped_tn = _http_raw_request(
+                "127.0.0.1",
+                srv_g.port,
+                "POST",
+                "/v1/control/desktop/check",
+                host_header="host.example.ts.net:8445",
+                headers={
+                    "X-Forwarded-For": "100.64.0.12",
+                    "X-Privacy-Client": "desktopapp",
+                },
+            )
+            self.assertEqual(st_stripped_tn, 403)
+            self.assertEqual(
+                json.loads(raw_stripped_tn.decode("utf-8"))["error"]["code"],
+                "invalid_control_token",
+            )
 
             # Valid tailnet request WITH control token -> 200; cached True skips fresh probe!
             st_tn_ok, _, raw_tn_ok = _http_raw_request(
@@ -8121,6 +8156,149 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
             self.assertTrue(data_t["desktop_driver"]["screen_recording_granted"])
             probe_spy_true.assert_not_called()
             restart_spy.assert_not_called()
+
+        # 8. desktop_restart_fn raising or returning False resets _desktop_restart_scheduled for retry
+        def _wait_until(predicate: Any, timeout_s: float = 2.0) -> bool:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                if predicate():
+                    return True
+                time.sleep(0.005)
+            return bool(predicate())
+
+        retry_outcomes: list[Any] = [RuntimeError("restart boom"), False, True]
+        retry_calls = 0
+        retry_lock = threading.Lock()
+
+        def _flaky_restart() -> bool:
+            nonlocal retry_calls
+            with retry_lock:
+                idx = retry_calls
+                retry_calls += 1
+            outcome = retry_outcomes[idx]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return bool(outcome)
+
+        cfg_retry = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "desk_chk_retry.jsonl")
+        with PrivacyProxyServer(
+            cfg_retry,
+            browser_driver_available=False,
+            desktop_driver_info_provider=lambda: {
+                "screen_recording_granted": False,
+                "accessibility_granted": True,
+                "grant_target_name": "Python",
+            },
+            desktop_fresh_probe_fn=lambda: {
+                "screen_recording_granted": True,
+                "accessibility_granted": True,
+            },
+            desktop_restart_fn=_flaky_restart,
+        ) as srv_retry:
+            hdrs_retry = {"X-Privacy-Control-Token": srv_retry.control_token}
+
+            # Call 1: restart_fn raises -> _desktop_restart_scheduled reset to False
+            st_r1, _, raw_r1 = _http_raw_request(
+                "127.0.0.1", srv_retry.port, "POST", "/v1/control/desktop/check", headers=hdrs_retry
+            )
+            self.assertEqual(st_r1, 200)
+            self.assertTrue(json.loads(raw_r1.decode("utf-8"))["restarting"])
+            self.assertTrue(
+                _wait_until(lambda: retry_calls == 1 and not srv_retry._state._desktop_restart_scheduled)
+            )
+            self.assertEqual(retry_calls, 1)
+            self.assertFalse(srv_retry._state._desktop_restart_scheduled)
+
+            # Call 2: restart_fn returns False -> _desktop_restart_scheduled reset to False
+            st_r2, _, raw_r2 = _http_raw_request(
+                "127.0.0.1", srv_retry.port, "POST", "/v1/control/desktop/check", headers=hdrs_retry
+            )
+            self.assertEqual(st_r2, 200)
+            self.assertTrue(json.loads(raw_r2.decode("utf-8"))["restarting"])
+            self.assertTrue(
+                _wait_until(lambda: retry_calls == 2 and not srv_retry._state._desktop_restart_scheduled)
+            )
+            self.assertEqual(retry_calls, 2)
+            self.assertFalse(srv_retry._state._desktop_restart_scheduled)
+
+            # Call 3: restart_fn returns True -> _desktop_restart_scheduled latched True
+            st_r3, _, raw_r3 = _http_raw_request(
+                "127.0.0.1", srv_retry.port, "POST", "/v1/control/desktop/check", headers=hdrs_retry
+            )
+            self.assertEqual(st_r3, 200)
+            self.assertTrue(json.loads(raw_r3.decode("utf-8"))["restarting"])
+            self.assertTrue(_wait_until(lambda: retry_calls == 3))
+            self.assertEqual(retry_calls, 3)
+            self.assertTrue(srv_retry._state._desktop_restart_scheduled)
+
+            # Call 4: latched True -> restart_fn is NOT invoked again
+            st_r4, _, raw_r4 = _http_raw_request(
+                "127.0.0.1", srv_retry.port, "POST", "/v1/control/desktop/check", headers=hdrs_retry
+            )
+            self.assertEqual(st_r4, 200)
+            self.assertTrue(json.loads(raw_r4.decode("utf-8"))["restarting"])
+            self.assertEqual(retry_calls, 3)
+
+        # 9. end_headers() raising BrokenPipeError still runs finally and never wedges _desktop_restart_scheduled
+        bp_calls = 0
+        bp_lock = threading.Lock()
+        bp_outcomes = [False, True]
+
+        def _bp_restart() -> bool:
+            nonlocal bp_calls
+            with bp_lock:
+                idx = bp_calls
+                bp_calls += 1
+            return bp_outcomes[idx]
+
+        orig_end_headers = proxy_mod._PrivacyProxyRequestHandler.end_headers
+        fail_next_end_headers = {"active": True}
+
+        def _broken_pipe_end_headers(handler_self: Any) -> None:
+            if fail_next_end_headers["active"]:
+                fail_next_end_headers["active"] = False
+                raise BrokenPipeError("simulated client disconnect during end_headers")
+            orig_end_headers(handler_self)
+
+        cfg_bp = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "desk_chk_bp.jsonl")
+        with (
+            mock.patch.object(proxy_mod._PrivacyProxyRequestHandler, "end_headers", _broken_pipe_end_headers),
+            mock.patch.object(proxy_mod._PrivacyThreadingHTTPServer, "handle_error", lambda *a, **kw: None),
+            PrivacyProxyServer(
+                cfg_bp,
+                browser_driver_available=False,
+                desktop_driver_info_provider=lambda: {
+                    "screen_recording_granted": False,
+                    "accessibility_granted": True,
+                    "grant_target_name": "Python",
+                },
+                desktop_fresh_probe_fn=lambda: {
+                    "screen_recording_granted": True,
+                    "accessibility_granted": True,
+                },
+                desktop_restart_fn=_bp_restart,
+            ) as srv_bp,
+        ):
+            hdrs_bp = {"X-Privacy-Control-Token": srv_bp.control_token}
+            with self.assertRaises((http.client.HTTPException, OSError)):
+                _http_raw_request(
+                    "127.0.0.1", srv_bp.port, "POST", "/v1/control/desktop/check", headers=hdrs_bp
+                )
+            self.assertTrue(
+                _wait_until(lambda: bp_calls == 1 and not srv_bp._state._desktop_restart_scheduled)
+            )
+            self.assertEqual(bp_calls, 1)
+            self.assertFalse(srv_bp._state._desktop_restart_scheduled)
+
+            # Subsequent request retries cleanly now that end_headers succeeds
+            st_bp2, _, raw_bp2 = _http_raw_request(
+                "127.0.0.1", srv_bp.port, "POST", "/v1/control/desktop/check", headers=hdrs_bp
+            )
+            self.assertEqual(st_bp2, 200)
+            self.assertTrue(json.loads(raw_bp2.decode("utf-8"))["restarting"])
+            self.assertTrue(_wait_until(lambda: bp_calls == 2))
+            self.assertEqual(bp_calls, 2)
+            self.assertTrue(srv_bp._state._desktop_restart_scheduled)
 
 
 class PromptCacheAndAutoSessionReuseTests(unittest.TestCase):

@@ -1366,7 +1366,8 @@ def _probe_macos_desktop_permissions_fresh(
             shell=False,
             timeout=float(timeout_s),
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             check=False,
         )
@@ -10921,34 +10922,41 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     with self._state._desktop_restart_lock:
                         should_trigger = not self._state._desktop_restart_scheduled
                         self._state._desktop_restart_scheduled = True
-                    self._send_json(
-                        200,
-                        {
-                            "ok": True,
-                            "restarting": True,
-                            "restart_required": False,
-                            "desktop_driver": updated_info,
-                            "detail": (
-                                "Screen Recording permission detected. "
-                                "Restarting Privacy Shield automatically to apply it."
-                            ),
-                        },
-                        close_connection=True,
-                    )
-                    if should_trigger:
-                        if restart_fn is not None:
+                    try:
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "restarting": True,
+                                "restart_required": False,
+                                "desktop_driver": updated_info,
+                                "detail": (
+                                    "Screen Recording permission detected. "
+                                    "Restarting Privacy Shield automatically to apply it."
+                                ),
+                            },
+                            close_connection=True,
+                        )
+                    finally:
+                        if should_trigger:
+                            triggered = False
                             try:
-                                restart_fn()
+                                if restart_fn is not None:
+                                    triggered = bool(restart_fn())
+                                else:
+                                    timer = threading.Timer(
+                                        _DESKTOP_AUTO_RESTART_DELAY_S,
+                                        os._exit,
+                                        args=(0,),
+                                    )
+                                    timer.daemon = True
+                                    timer.start()
+                                    triggered = True
                             except Exception:
-                                pass
-                        else:
-                            timer = threading.Timer(
-                                _DESKTOP_AUTO_RESTART_DELAY_S,
-                                os._exit,
-                                args=(0,),
-                            )
-                            timer.daemon = True
-                            timer.start()
+                                triggered = False
+                            if not triggered:
+                                with self._state._desktop_restart_lock:
+                                    self._state._desktop_restart_scheduled = False
                     return
 
                 self._send_json(
