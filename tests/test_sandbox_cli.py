@@ -1315,6 +1315,7 @@ class SandboxCliCustomMcpCommandTests(unittest.TestCase):
                 "AI_PRIVACY_KIT_MIRRORS_ROOT": str(fx["mirrors_root"]),
                 "AI_PRIVACY_KIT_PROPOSALS_DIR": str(fx["proposals_dir"]),
                 "AI_PRIVACY_KIT_AUDIT_LOG_PATH": str(fx["audit_log"]),
+                "HOME": str(fake_home),
             }
 
             # 1. Claude read-only + --allow-edits via os.environ
@@ -1437,6 +1438,96 @@ class SandboxCliCustomMcpCommandTests(unittest.TestCase):
                             env={"AI_PRIVACY_KIT_MCP_COMMAND": bad_cmd},
                             which_fn=lambda name: f"/opt/homebrew/bin/{name}",
                         )
+
+    def test_mcp_env_preserves_host_home_while_codex_child_stays_isolated(self) -> None:
+        from gateway.core.sandbox_cli import _build_mcp_env
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            fx = _create_onboarded_fixture(tmp)
+            fake_sb = _make_fake_seatbelt(tmp)
+            fake_home = tmp / "host_home"
+            fake_home.mkdir()
+            session_base = tmp / "codex_home_sessions"
+
+            # 1. _build_mcp_env accepts explicit Path/str host_home
+            env_from_path = _build_mcp_env(
+                settings_path=fx["settings_path"],
+                mirrors_root=fx["mirrors_root"],
+                proposals_dir=fx["proposals_dir"],
+                audit_log_path=fx["audit_log"],
+                host_home=fake_home,
+            )
+            self.assertEqual(env_from_path["HOME"], str(fake_home))
+
+            # 2. _build_mcp_env defaults to os.environ["HOME"] when host_home is omitted
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                env_default = _build_mcp_env(
+                    settings_path=fx["settings_path"],
+                    mirrors_root=fx["mirrors_root"],
+                    proposals_dir=fx["proposals_dir"],
+                    audit_log_path=fx["audit_log"],
+                )
+                self.assertEqual(env_default["HOME"], str(fake_home))
+
+            # 3. Invalid host_home values are rejected (omitted from mcp_env)
+            for bad_home in (
+                "",
+                "relative/home",
+                "~/home",
+                f"{fake_home}/../escape",
+                f"{fake_home}\nEVIL=1",
+                f"{fake_home}\r",
+                f"{fake_home}\x00",
+            ):
+                with self.subTest(bad_home=bad_home):
+                    env_bad = _build_mcp_env(
+                        settings_path=fx["settings_path"],
+                        mirrors_root=fx["mirrors_root"],
+                        proposals_dir=fx["proposals_dir"],
+                        audit_log_path=fx["audit_log"],
+                        host_home=bad_home,
+                    )
+                    self.assertNotIn("HOME", env_bad)
+
+            # 4. Live Codex launch writes host HOME inside [mcp_servers.privacy_shield.env]
+            #    while Codex's own child env["HOME"] remains isolated_home (0500, != host_home).
+            observed: dict[str, Any] = {}
+
+            def _codex_runner(argv, *, cwd, env, check, shell):
+                codex_home = Path(env["CODEX_HOME"])
+                iso_home = Path(env["HOME"])
+                observed["child_home"] = str(iso_home)
+                observed["child_home_mode"] = stat.S_IMODE(os.lstat(iso_home).st_mode)
+                observed["parsed_toml"] = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
+                return SimpleNamespace(returncode=0)
+
+            cfg_codex = SandboxCliConfig(
+                cli="codex",
+                allow_edits=False,
+                dry_run=False,
+                settings_path=fx["settings_path"],
+                mirrors_root=fx["mirrors_root"],
+                proposals_dir=fx["proposals_dir"],
+                audit_log_path=fx["audit_log"],
+            )
+            res = launch_sandbox_cli(
+                cfg_codex,
+                platform_name="darwin",
+                sandbox_exec_path=str(fake_sb),
+                home_dir=fake_home,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(fake_home)},
+                which_fn=lambda name: f"/opt/homebrew/bin/{name}",
+                runner=_codex_runner,
+                session_base_dir=session_base,
+            )
+            self.assertTrue(res.ok)
+            self.assertEqual(
+                observed["parsed_toml"]["mcp_servers"]["privacy_shield"]["env"]["HOME"],
+                str(fake_home),
+            )
+            self.assertNotEqual(observed["child_home"], str(fake_home))
+            self.assertEqual(observed["child_home_mode"], 0o500)
 
 
 if __name__ == "__main__":

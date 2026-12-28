@@ -1788,6 +1788,134 @@ class SandboxBridgeRound1RegressionTests(unittest.TestCase):
                     except (OSError, ValueError):
                         pass
 
+    def test_mcp_env_preserves_host_home_while_codex_and_antigravity_cli_homes_stay_isolated(self) -> None:
+        from gateway.core.sandbox_bridge import _prepare_antigravity_turn, _prepare_codex_turn
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            host_home = root / "host_home"
+            host_home.mkdir()
+            mirror_dir = root / "mirror"
+            mirror_dir.mkdir()
+            (mirror_dir / "notes.md").write_text("Synthetic note.\n", encoding="utf-8")
+            (mirror_dir / ".agents").mkdir()
+            (mirror_dir / ".agents" / "mcp_config.json").write_text("{}\n", encoding="utf-8")
+
+            # 1. resolve_bridge_mcp_command resolves HOME from env.get("HOME") or falls back to os.environ["HOME"]
+            _cmd_explicit, env_explicit = resolve_bridge_mcp_command(
+                env={"HOME": str(host_home)},
+                settings_path=root / "control.json",
+                mirrors_root=root / "mirrors",
+                proposals_dir=root / "proposals",
+                audit_log_path=root / "audit.jsonl",
+                project_ids=("proj-a",),
+                allow_edits=False,
+            )
+            self.assertEqual(env_explicit["HOME"], str(host_home))
+
+            with mock.patch.dict(os.environ, {"HOME": str(host_home)}):
+                _cmd_fallback, env_fallback = resolve_bridge_mcp_command(
+                    env={},
+                    settings_path=root / "control.json",
+                    mirrors_root=root / "mirrors",
+                    proposals_dir=root / "proposals",
+                    audit_log_path=root / "audit.jsonl",
+                    project_ids=("proj-a",),
+                    allow_edits=False,
+                )
+                self.assertEqual(env_fallback["HOME"], str(host_home))
+
+            # Reject invalid HOME values (empty, relative, traversal, control chars) without leaking os.environ["HOME"]
+            for bad_home in (
+                "",
+                "relative/home",
+                "~/home",
+                f"{host_home}/../escape",
+                f"{host_home}\nEVIL=1",
+                f"{host_home}\r",
+                f"{host_home}\x00",
+            ):
+                with self.subTest(bad_home=bad_home):
+                    _cmd_bad, env_bad = resolve_bridge_mcp_command(
+                        env={"HOME": bad_home},
+                        settings_path=root / "control.json",
+                        mirrors_root=root / "mirrors",
+                        proposals_dir=root / "proposals",
+                        audit_log_path=root / "audit.jsonl",
+                        project_ids=("proj-a",),
+                        allow_edits=False,
+                    )
+                    self.assertNotIn("HOME", env_bad)
+
+            # 2. _prepare_codex_turn writes host HOME into config.toml [mcp_servers.privacy_shield.env]
+            #    while Codex CLI's own env["HOME"] remains isolated_home (!= host_home, 0500).
+            codex_session = root / "codex_session"
+            codex_session.mkdir()
+            prepared_codex = _prepare_codex_turn(
+                cli_binary="/usr/local/bin/codex",
+                cli_model=None,
+                effort="medium",
+                mounted_mirrors=(str(mirror_dir),),
+                project_ids=("proj-a",),
+                settings=ControlCenterSettings(sandbox_allow_edits=False),
+                session_dir=codex_session,
+                home_dir=host_home,
+                base_env={"PATH": "/usr/bin:/bin", "HOME": str(host_home)},
+                mcp_command=_cmd_explicit,
+                mcp_env=env_explicit,
+                masked_prompt="Hello",
+            )
+            codex_toml = tomllib.loads((codex_session / "codex_home" / "config.toml").read_text(encoding="utf-8"))
+            self.assertEqual(codex_toml["mcp_servers"]["privacy_shield"]["env"]["HOME"], str(host_home))
+            self.assertNotEqual(prepared_codex.env["HOME"], str(host_home))
+            self.assertEqual(prepared_codex.env["HOME"], str(codex_session / "empty_home"))
+            self.assertEqual(stat.S_IMODE(os.lstat(Path(prepared_codex.env["HOME"])).st_mode), 0o500)
+
+            # 3. _prepare_antigravity_turn writes host HOME into mcp_config.json while Antigravity CLI's
+            #    own env["HOME"] remains agy_home (!= host_home), AND mirror_guard.py STILL blocks
+            #    reading `.agents/` (`mcp_config.json`) inside Antigravity!
+            agy_session = root / "agy_session"
+            agy_session.mkdir()
+            prepared_agy = _prepare_antigravity_turn(
+                cli_binary="/usr/local/bin/antigravity",
+                cli_model="gemini-4-neon",
+                effort="high",
+                mounted_mirrors=(str(mirror_dir),),
+                project_ids=("proj-a",),
+                settings=ControlCenterSettings(sandbox_allow_edits=False),
+                session_dir=agy_session,
+                home_dir=host_home,
+                base_env={"PATH": "/usr/bin:/bin", "HOME": str(host_home)},
+                mcp_command=_cmd_explicit,
+                mcp_env=env_explicit,
+                masked_prompt="Hello",
+                python_executable=sys.executable,
+            )
+            mcp_cfg_path = agy_session / "agy_workspace" / ".agents" / "plugins" / "privacy-kit" / "mcp_config.json"
+            mcp_cfg = json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(mcp_cfg["mcpServers"]["privacy_shield"]["env"]["HOME"], str(host_home))
+            self.assertNotEqual(prepared_agy.env["HOME"], str(host_home))
+            self.assertEqual(prepared_agy.env["HOME"], str(agy_session / "agy_home"))
+
+            guard_path = agy_session / "mirror_guard.py"
+            for blocked_target in (mcp_cfg_path, mirror_dir / ".agents" / "mcp_config.json"):
+                proc = subprocess.run(
+                    [sys.executable, str(guard_path)],
+                    input=json.dumps({
+                        "toolCall": {
+                            "id": "guard-agents",
+                            "name": "view_file",
+                            "args": {"AbsolutePath": str(blocked_target)},
+                        },
+                        "cwd": str(agy_session / "agy_workspace"),
+                    }),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["decision"], "deny")
+
 
 if __name__ == "__main__":
     unittest.main()

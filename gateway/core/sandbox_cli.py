@@ -842,19 +842,43 @@ def _build_boundary_prompt(
     )
 
 
+def _validate_clean_host_home(raw_home: str | Path | None) -> str | None:
+    """Return a clean non-empty absolute host HOME path string with no control chars, or None."""
+    if isinstance(raw_home, Path):
+        candidate = str(raw_home)
+    elif isinstance(raw_home, str):
+        candidate = raw_home
+    else:
+        return None
+    if not candidate:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+        return None
+    p = Path(candidate)
+    if not p.is_absolute() or ".." in p.parts:
+        return None
+    return candidate
+
+
 def _build_mcp_env(
     *,
     settings_path: Path | None,
     mirrors_root: Path,
     proposals_dir: Path,
     audit_log_path: Path,
+    host_home: str | Path | None = None,
 ) -> dict[str, str]:
-    return {
+    mcp_env: dict[str, str] = {
         "AI_PRIVACY_KIT_SETTINGS_PATH": str(settings_path) if settings_path is not None else ":memory:",
         "AI_PRIVACY_KIT_MIRRORS_ROOT": str(mirrors_root),
         "AI_PRIVACY_KIT_PROPOSALS_DIR": str(proposals_dir),
         "AI_PRIVACY_KIT_AUDIT_LOG_PATH": str(audit_log_path),
     }
+    raw_home: str | Path | None = os.environ.get("HOME") if host_home is None else host_home
+    clean_home = _validate_clean_host_home(raw_home)
+    if clean_home is not None:
+        mcp_env["HOME"] = clean_home
+    return mcp_env
 
 
 def _build_mcp_command(
@@ -2116,6 +2140,7 @@ def _build_plan_for_mounts(
         mirrors_root=config.mirrors_root,
         proposals_dir=config.proposals_dir,
         audit_log_path=config.audit_log_path,
+        host_home=home_dir,
     )
 
     if config.cli == "claude":
@@ -2655,6 +2680,7 @@ diff_cow_snapshots = _diff_cow_snapshots
 load_onboarded_mirrors = _load_selected_mirrors
 snapshot_cow_tree = _snapshot_cow_tree
 stage_cow_edits = _stage_cow_edits
+validate_clean_host_home = _validate_clean_host_home
 
 
 __all__ = [
@@ -2708,6 +2734,7 @@ __all__ = [
     "snapshot_cow_tree",
     "stage_cow_edits",
     "sweep_stale_sandbox_sessions",
+    "validate_clean_host_home",
     "validate_cli_effort",
     "validate_cli_model",
     "validate_extra_args",

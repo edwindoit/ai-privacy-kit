@@ -101,6 +101,7 @@ from .sandbox_cli import (
     snapshot_cow_tree,
     stage_cow_edits,
     sweep_stale_sandbox_sessions,
+    validate_clean_host_home,
 )
 from .telemetry import (
     AuditLedger,
@@ -640,6 +641,7 @@ def resolve_bridge_mcp_command(
     project_ids: Sequence[str],
     allow_edits: bool,
     python_executable: str | None = None,
+    host_home: str | Path | None = None,
 ) -> tuple[tuple[str, ...], dict[str, str]]:
     """Resolve the sandbox MCP server argv and explicit env dict (custom env-only override or default)."""
     explicit_env: dict[str, str] = {
@@ -648,6 +650,16 @@ def resolve_bridge_mcp_command(
         "AI_PRIVACY_KIT_PROPOSALS_DIR": str(proposals_dir),
         "AI_PRIVACY_KIT_AUDIT_LOG_PATH": str(audit_log_path),
     }
+    raw_home: str | Path | None
+    if "HOME" in env:
+        raw_home = env.get("HOME")
+    elif host_home is not None:
+        raw_home = host_home
+    else:
+        raw_home = os.environ.get("HOME")
+    clean_home = validate_clean_host_home(raw_home)
+    if clean_home is not None:
+        explicit_env["HOME"] = clean_home
     raw_custom = env.get(AI_PRIVACY_KIT_MCP_COMMAND_ENV)
     if raw_custom is not None and raw_custom != "":
         validated = validate_custom_mcp_command(raw_custom)
@@ -3152,6 +3164,7 @@ class SandboxBridgeHandler:
             project_ids=project_ids,
             allow_edits=allow_edits,
             python_executable=eff_py,
+            host_home=eff_home,
         )
 
         # 8. Create isolated `0700` session dir, CoW mirrors (or `0500` empty dir), and execute CLI

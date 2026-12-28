@@ -46,7 +46,7 @@ Issues = "https://github.com/edwindoit/ai-privacy-kit/issues"
 recommended = ["cryptography>=42.0", "newmean-pii>=1.7"]
 encryption = ["cryptography>=42.0"]
 ner = ["newmean-pii>=1.7"]
-gliner = ["gliner>=0.2"]
+gliner = ["gliner>=0.2", "tiktoken", "protobuf"]
 
 [project.scripts]
 privacy-kit = "gateway.v2_cli:main"
