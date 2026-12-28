@@ -1771,26 +1771,24 @@ def _escape_json_for_script_tag(payload: Any) -> str:
 
 
 _DASHBOARD_CSS = """
-/* Ink & Plum: high contrast. Plum marks what is active. Green marks live protection. Amber marks what needs you. Red marks an error. */
+/* Grayscale. Purple marks the active stage, a switch, a choice, progress, and the one main action. A colored dot marks a live status that was checked. */
 :root {
-  --bg: #f7f5fc; --surface: #ffffff; --surface-2: #eeeaf8; --border: #bfbad4; --line: var(--border); --text: #08070d; --muted: #2d2a3a;
-  --accent: #3b1782; --accent-hover: #2b0f63; --accent-ink: #ffffff; --accent-soft: #e3dbf6; --edge: #6f51ae;
-  /* `--good` is for dots and icons. Green text uses `--good-ink`, which must stay readable on a tint. */
-  --good: #085e40; --good-ink: #085e40; --good-soft: #d5eee2; --info: #2f2b52; --info-soft: #eeeaf8;
-  --ask: #653803; --ask-soft: #fae7c8; --warn: var(--ask); --warn-soft: var(--ask-soft); --danger: #940d1b;
-  --off: #5a5570; --knob: #ffffff; --wire: #45415a; --frame: #7a63b0; --tape: #08070d; --tape-ink: #ffffff;
-  --float: 0 10px 32px rgba(8,7,13,.2); --deep: 0 24px 70px rgba(8,7,13,.32); --scrim: rgba(8,7,13,.5);
+  --bg: #f7f7f9; --surface: #ffffff; --surface-2: #f2f2f5; --border: #e4e4e8; --line: var(--border); --text: #111114; --muted: #52525b; --faint: #71717a;
+  --accent: #5b21b6; --accent-hover: #4c1d95; --accent-ink: #ffffff; --danger: #b91c1c;
+  /* A status has two tones: one for its word, which must stay readable, and a brighter one for its dot. */
+  --green: #15803d; --yellow: #a16207; --orange: #c2410c; --green-dot: #16a34a; --yellow-dot: #eab308; --orange-dot: #ea580c;
+  --edge: #8e8e99; --off: #8e8e99; --wire: #d4d4d8; --knob: #ffffff; --knob-on: #ffffff; --pressed: #ffffff; --pressed-ring: 0 0 0 1px #e4e4e8, 0 1px 2px rgba(0,0,0,.06);
+  --tape: #111114; --tape-ink: #ffffff; --float: 0 10px 32px rgba(0,0,0,.14); --deep: 0 24px 70px rgba(0,0,0,.24); --scrim: rgba(17,17,20,.45);
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
   color-scheme: light;
 }
 :root[data-theme="dark"] {
-  --bg: #08070d; --surface: #13111c; --surface-2: #231f33; --border: #423d59; --text: #ffffff; --muted: #d0cce3;
-  --accent: #d1bcff; --accent-hover: #e2d5ff; --accent-ink: #0f0626; --accent-soft: #33274f; --edge: #9a83cf;
-  --good: #5ee6a9; --good-ink: #5ee6a9; --good-soft: #103528; --info: #d0cce3; --info-soft: #231f33;
-  --ask: #ffd08a; --ask-soft: #3a2c14; --danger: #ff9d96;
-  --off: #928dad; --knob: #0f0626; --wire: #b9b4d0; --frame: #8672b6; --tape: #ffffff; --tape-ink: #08070d;
-  --float: 0 12px 36px rgba(0,0,0,.6); --deep: 0 24px 80px rgba(0,0,0,.75); --scrim: rgba(0,0,0,.68); color-scheme: dark;
+  --bg: #0d0d10; --surface: #16161b; --surface-2: #1f1f26; --border: #2c2c35; --text: #f4f4f6; --muted: #a1a1aa; --faint: #8e8e99;
+  --accent: #a78bfa; --accent-hover: #b9a3fb; --accent-ink: #16161b; --danger: #f87171;
+  --green: #4ade80; --yellow: #facc15; --orange: #fb923c; --green-dot: #4ade80; --yellow-dot: #facc15; --orange-dot: #fb923c;
+  --edge: #71717a; --off: #6b6b76; --wire: #3f3f4a; --knob-on: #16161b; --pressed: #34343e; --pressed-ring: none;
+  --tape: #f4f4f6; --tape-ink: #111114; --float: 0 12px 36px rgba(0,0,0,.6); --deep: 0 24px 80px rgba(0,0,0,.75); --scrim: rgba(0,0,0,.68); color-scheme: dark;
 }
 * { box-sizing: border-box; min-width: 0; }
 [hidden] { display: none !important; }
@@ -1802,9 +1800,9 @@ h1, h2, h3, h4 { letter-spacing: -0.01em; line-height: 1.25; }
 h1 { font-size: 20px; } h2 { font-size: 18px; } h3 { font-size: 15px; font-weight: 650; } h4 { font-size: 14px; }
 button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; } button:disabled { cursor: default; }
-a { color: var(--accent); }
+a { color: var(--text); }
 code { font-family: var(--mono); font-size: .9em; overflow-wrap: anywhere; }
-:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+:focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
 h1:focus, h2:focus, h3:focus { outline: none; }
 .wrap { max-width: 1280px; margin: 0 auto; padding: 14px 20px 56px; }
 .i { flex: none; width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
@@ -1813,29 +1811,33 @@ h1:focus, h2:focus, h3:focus { outline: none; }
 
 /* ---- Header, buttons, tabs ---- */
 header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 6px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
-.brand { display: flex; align-items: center; gap: 10px; margin-right: auto; } .brand > .i { width: 28px; height: 28px; color: var(--accent); }
+.brand { display: flex; align-items: center; gap: 10px; margin-right: auto; } .brand > .i { width: 28px; height: 28px; color: var(--text); }
 .brand-t { display: flex; align-items: center; gap: 9px; } .subtitle { color: var(--muted); font-size: 13px; }
 .header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
-.dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; flex: none; }
-.btn, .btn-primary, .btn-quiet { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 34px; padding: 4px 13px; border-radius: 8px; font-size: 13.5px; font-weight: 600; white-space: nowrap; text-decoration: none; border: 1px solid var(--border); background: var(--surface); color: var(--text); transition: background .15s, border-color .15s, color .15s; }
+/* A live status is a solid dot and a word. A rule or a choice that you made is a quiet gray tag, `.badge`. */
+.lv { display: inline-flex; align-items: baseline; gap: 6px; font-size: 12.5px; font-weight: 400; line-height: 1.4; color: var(--muted); white-space: nowrap; } .lv > span > b { font-weight: 600; }
+.dot { position: relative; top: -1px; flex: none; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--off); }
+.lv.green b { color: var(--green); } .lv.yellow b { color: var(--yellow); } .lv.orange b { color: var(--orange); }
+.lv.green .dot { background: var(--green-dot); } .lv.yellow .dot { background: var(--yellow-dot); } .lv.orange .dot { background: var(--orange-dot); }
+.btn, .btn-primary, .btn-quiet { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 34px; padding: 4px 13px; border-radius: 8px; font-size: 13.5px; font-weight: 600; white-space: nowrap; text-decoration: none; border: 1px solid var(--wire); background: var(--surface); color: var(--text); transition: background .15s, border-color .15s, color .15s; }
 .btn:hover { border-color: var(--edge); background: var(--surface-2); }
-.btn-primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; } .btn-primary:not(:disabled):hover { background: var(--accent-hover); } .btn-primary:disabled, .btn:disabled { opacity: .6; }
-.btn-quiet { border-color: transparent; background: none; color: var(--accent); padding: 4px 9px; } .btn-quiet:hover { background: var(--accent-soft); color: var(--accent-hover); }
+.btn-primary { background: var(--text); color: var(--surface); border-color: transparent; } .btn-primary:not(:disabled):hover { opacity: .86; } .btn-primary:disabled, .btn:disabled { opacity: .6; }
+.btn-quiet { border-color: transparent; background: none; color: var(--text); padding: 4px 9px; } .btn-quiet:hover { background: var(--surface-2); }
 .btn .i, .btn-primary .i, .btn-quiet .i { width: 15px; height: 15px; }
 .btn.sm { min-height: 29px; padding: 2px 10px; font-size: 12.5px; border-radius: 7px; }
-.btn.sm.go { color: var(--accent); } .btn.sm.go:hover { background: var(--accent-soft); }
-.btn-agent { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 36px; padding: 4px 14px; border: 1px solid transparent; border-radius: 8px; background: var(--accent-soft); color: var(--accent); font-size: 13.5px; font-weight: 650; white-space: nowrap; transition: background .15s, border-color .15s; }
-.btn-agent:hover { border-color: var(--edge); } .btn-agent .i { width: 16px; height: 16px; }
+.btn-agent { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 36px; padding: 4px 14px; border: 1px solid transparent; border-radius: 8px; background: var(--accent); color: var(--accent-ink); font-size: 13.5px; font-weight: 650; white-space: nowrap; transition: background .15s; }
+.btn-agent:hover { background: var(--accent-hover); } .btn-agent .i { width: 16px; height: 16px; }
 .icon-btn { display: inline-grid; place-items: center; flex: none; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 9px; background: none; color: var(--muted); }
-.icon-btn:hover { color: var(--accent); background: var(--accent-soft); }
-.link-btn { min-height: 24px; border: 0; background: none; padding: 0; color: var(--accent); font-weight: 600; font-size: 13px; text-align: left; text-decoration: none; }
-.link-btn:hover { color: var(--accent-hover); text-decoration: underline; text-underline-offset: 3px; }
-.tab-nav { display: flex; align-items: center; gap: 4px; height: 46px; margin-bottom: 8px; }
+.icon-btn:hover { color: var(--text); background: var(--surface-2); }
+.link-btn { min-height: 24px; border: 0; background: none; padding: 0; font-size: 13px; text-align: left; }
+.link-btn, .api-l a { color: var(--text); font-weight: 500; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 3px; } .link-btn:hover { text-decoration-color: currentColor; }
+/* Tabs, filters and modes: a white pill on a soft track. */
+.tab-nav { display: flex; align-items: center; gap: 4px; height: 40px; margin: 3px 0 11px; padding: 3px; border-radius: 10px; background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--line); }
 .tab-btn { flex: 1 1 auto; min-height: 34px; padding: 3px 14px; border: 0; border-radius: 8px; background: none; color: var(--muted); font-size: 14.5px; font-weight: 600; white-space: nowrap; transition: background .15s, color .15s; }
-.tab-btn:hover, .stage-nav a:hover, .filters button:hover { background: var(--surface-2); color: var(--text); }
-.tab-btn[aria-selected="true"], .filters button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+.tab-btn:hover, .filters button:hover { color: var(--text); } .stage-nav a:hover { background: var(--surface-2); color: var(--text); }
+.tab-btn[aria-selected="true"], .filters button[aria-pressed="true"], .seg button[aria-pressed="true"] { background: var(--pressed); color: var(--text); box-shadow: var(--pressed-ring); }
 .tab-btn:focus-visible { outline-offset: -3px; }
-.banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 10px; padding: 9px 14px; border-radius: 10px; background: var(--ask-soft); color: var(--ask); font-size: 13.5px; } .banner > span { flex: 1 1 260px; }
+.banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 10px; padding: 9px 14px; border-radius: 10px; background: var(--surface-2); color: var(--muted); font-size: 13.5px; } .banner > span { flex: 1 1 260px; }
 
 /* ---- One grid for all three tabs. The tabs and a summary stay in view on the left. ---- */
 .workbench { display: grid; grid-template-columns: 430px minmax(0, 1fr); gap: 20px; align-items: start; }
@@ -1849,150 +1851,147 @@ header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
 svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 118px); min-height: 420px; margin-inline: auto; font: 12.5px var(--sans); }
 .arch text { fill: var(--text); pointer-events: none; }
 .arch .h { font-weight: 650; font-size: 13px; } .arch .s, .arch .e { fill: var(--muted); }
-.arch .j { fill: var(--info); font-weight: 650; font-size: 13px; } .arch .x { fill: var(--muted); }
-.arch .n { fill: var(--accent); font-weight: 700; font-size: 11.5px; } .nb { fill: var(--accent-soft); stroke: var(--frame); }
-.frame { fill: var(--surface-2); stroke: var(--frame); stroke-width: 1.35; }
+.arch .j { font-weight: 650; font-size: 13px; } .arch .x { fill: var(--muted); }
+.arch .n { fill: var(--muted); font-weight: 700; font-size: 11.5px; } .nb { fill: var(--surface); stroke: var(--wire); }
+.dg-g { fill: var(--green-dot); } .dg-y { fill: var(--yellow-dot); } .dg-o { fill: var(--orange-dot); }
+.frame { fill: var(--surface-2); stroke: var(--wire); stroke-width: 1.2; }
 .tag { fill: var(--surface); }
-.bx { fill: var(--surface); stroke: var(--border); stroke-width: 1.35; transition: stroke .15s, fill .15s; } .bx.dim { stroke-dasharray: 4 4; fill: none; }
-.jail { fill: color-mix(in srgb, var(--info) 7%, transparent); stroke: var(--info); stroke-width: 1.5; stroke-dasharray: 5 4; }
-.sp { fill: var(--accent-soft); }
+.bx { fill: var(--surface); stroke: var(--wire); stroke-width: 1.2; transition: stroke .15s, fill .15s; } .bx.dim { stroke-dasharray: 4 4; fill: none; }
+.jail { fill: color-mix(in srgb, var(--text) 4%, var(--surface-2)); stroke: var(--edge); stroke-width: 1.2; stroke-dasharray: 5 4; }
+.sp { fill: var(--surface-2); }
 .g { fill: none; stroke: var(--muted); stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
-.g.m { stroke: var(--accent); } .g.b { stroke: var(--info); } .g.o { opacity: .6; } .g.w { stroke: var(--accent); stroke-width: 2.2; }
+.g.o { opacity: .6; } .g.w { stroke-width: 2.2; }
 .ln { fill: none; stroke: var(--wire); stroke-width: 1.35; } .wire { pointer-events: none; }
-.wire.now .ln { stroke: var(--accent); stroke-width: 1.75; } .arch .wire.now .e { fill: var(--accent); }
-.mk-dim { fill: var(--wire); } .mk-now { fill: var(--accent); }
+.wire.now .ln { stroke: var(--muted); stroke-width: 1.5; } .arch .wire.now .e { fill: var(--text); }
+.mk-dim { fill: var(--edge); } .mk-now { fill: var(--muted); }
 .node { cursor: pointer; outline: none; }
 .node:hover .bx, .node:hover .frame { stroke: var(--edge); }
 /* Only the active stage has a solid badge. */
-.node.now .nb, .wire.now .nb { fill: var(--accent); stroke: var(--accent); } .arch .node.now .n { fill: var(--accent-ink); } .wire.now .g.w { stroke: var(--accent-ink); }
-.node.now .bx, .node.now .frame { stroke: var(--accent); stroke-width: 1.6; } .node.now .jail { stroke: var(--info); stroke-width: 1.9; }
-.node:focus-visible .bx, .node:focus-visible .frame, .node:focus-visible .jail { stroke: var(--accent); stroke-width: 3; }
+.node.now .nb { fill: var(--accent); stroke: var(--accent); } .arch .node.now .n { fill: var(--accent-ink); } .wire.now .nb { stroke: var(--muted); } .wire.now .g.w { stroke: var(--text); }
+.node.now .bx, .node.now .frame, .node.now .jail { stroke: var(--accent); stroke-width: 1.6; }
+/* The boxes of stage 4 that are inside, or outside, its own frame stay quiet. */
+.node.now .jail ~ .bx:not(:nth-of-type(4)), .node.now[data-act="retention"] .bx { stroke: var(--wire); stroke-width: 1.2; }
+.node:focus-visible .bx, .node:focus-visible .frame, .node:focus-visible .jail { stroke: var(--text); stroke-width: 3; }
 .status-strip { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; margin-top: 6px; padding: 6px 4px 0; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--muted); }
-.status-strip span { display: inline-flex; align-items: center; gap: 6px; } .status-strip .live .dot { color: var(--good); } .status-strip .ask { color: var(--ask); }
 
 .stage-bar { position: sticky; top: 0; z-index: 8; margin: 0 0 8px; padding: 6px 0; background: var(--bg); }
 /* On a phone the links wrap to two rows, so nothing hides behind a sideways scroll. */
 .stage-nav { display: flex; flex-wrap: wrap; gap: 4px; }
 .stage-nav a { flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 34px; padding: 3px 10px 3px 8px; border-radius: 8px; color: var(--muted); font-size: 13px; font-weight: 600; text-decoration: none; white-space: nowrap; transition: background .15s, color .15s; }
 /* The active stage is a solid pill, and its number is inverted. */
-.stage-nav a[aria-current="true"] { background: var(--accent); color: var(--accent-ink); } .stage-nav a[aria-current="true"]:hover { background: var(--accent-hover); }
+.stage-nav a[aria-current="true"], .stage-nav a[aria-current="true"]:hover { background: var(--accent); color: var(--accent-ink); }
 
 .stage, .card { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 9px 18px 4px; }
 .stage + .stage { margin-top: 10px; } .card { padding-top: 0; }
 .stage-head { display: flex; align-items: center; gap: 9px; min-height: 34px; margin-bottom: 5px; }
-.num { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-size: 13px; font-weight: 700; transition: background .15s, color .15s; }
-.num.now, .sr.next .num { background: var(--accent); color: var(--accent-ink); } .stage-nav a[aria-current="true"] .num { background: var(--accent-ink); color: var(--accent); } .stage-nav .num { width: 20px; height: 20px; font-size: 11.5px; }
+.num { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border: 1px solid var(--wire); border-radius: 50%; background: var(--surface); color: var(--muted); font-size: 13px; font-weight: 650; transition: background .15s, color .15s; }
+.num.now, .sr.next .num { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); } .stage-nav a[aria-current="true"] .num { background: var(--accent-ink); border-color: transparent; color: var(--accent); } .stage-nav .num { width: 20px; height: 20px; font-size: 11.5px; }
 
 /* One setting is one row. */
 .row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 18px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
 .stage-body > .row:first-child, .card > .row:first-child, .stage-body > .fold-c:first-child { border-top-color: transparent; }
-.ttl { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; } .ttl > .i { color: var(--accent); }
+.ttl { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; } .ttl > .i { color: var(--muted); }
 .d { font-size: 13px; color: var(--muted); } .row .d { margin-top: 2px; } .row > .full, .full { grid-column: 1 / -1; }
 .d b, .rule b { font-weight: 650; color: var(--text); }
 .gap { margin-top: 7px; }
 .tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
-.etag { font-size: 12.5px; padding: 1px 8px; border-radius: 6px; background: var(--surface-2); }
-.etag.rev { background: var(--accent-soft); color: var(--accent); }
-.badge { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; padding: 0 8px; border-radius: 6px; font-size: 12px; font-weight: 600; line-height: 1.65; } .badge .i { width: 12px; height: 12px; stroke-width: 2.2; }
-.b-good { background: var(--good-soft); color: var(--good-ink); } .b-info { background: var(--info-soft); color: var(--info); } .b-ask { background: var(--ask-soft); color: var(--ask); }
-.b-main { background: var(--accent-soft); color: var(--accent); } .b-warn { background: var(--warn-soft); color: var(--warn); } .b-bad { background: color-mix(in srgb, var(--danger) 10%, var(--surface)); color: var(--danger); } .b-off { background: var(--surface-2); color: var(--muted); }
-.note { display: flex; align-items: flex-start; gap: 7px; font-size: 13px; color: var(--muted); } .note .i { width: 15px; height: 15px; margin-top: 2px; } .note.ask { color: var(--ask); } .note.good { color: var(--good-ink); } .note.warn { color: var(--warn); }
+.etag { font-size: 12.5px; padding: 1px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--muted); }
+.etag.rev, .stage-body .row:first-child .etag { background: var(--surface-2); } .etag.rev { color: var(--text); }
+.badge { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); color: var(--muted); font-size: 12px; font-weight: 500; line-height: 1.55; } .badge .i { width: 12px; height: 12px; stroke-width: 2.2; }
+.b-warn { border-color: var(--wire); color: var(--text); font-weight: 650; }
+.note { display: flex; align-items: flex-start; gap: 7px; font-size: 13px; color: var(--muted); } .note .i { width: 15px; height: 15px; margin-top: 2px; } .note.ask > .i { color: var(--orange); }
 
 .info { position: relative; flex: none; display: inline-grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 1.2px solid var(--off); border-radius: 50%; background: none; color: var(--muted); font: italic 700 11.5px/1 Georgia, serif; }
-.info::before { content: ""; position: absolute; inset: -10px; } .info:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.info::before { content: ""; position: absolute; inset: -10px; } .info:hover { border-color: var(--text); color: var(--text); background: var(--surface-2); }
 .pop { position: fixed; inset: auto; margin: 0; max-width: min(360px, calc(100vw - 24px)); padding: 11px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text); box-shadow: var(--float); font-size: 13.5px; }
 .pop b { font-weight: 650; } .pop .trade { display: block; margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--line); color: var(--muted); }
 
 /* Model status */
 .eng { display: inline-flex; align-items: center; gap: 7px; min-height: 30px; max-width: 100%; padding: 2px 10px 2px 4px; border: 0; border-radius: 8px; background: var(--surface-2); color: var(--text); font-size: 13px; font-weight: 600; line-height: 1.2; white-space: nowrap; transition: background .15s, opacity .15s; }
-.route.on .eng, .route.on .b-main { background: var(--surface); } .eng:hover, .eng[aria-expanded="true"] { background: var(--accent-soft); } .route.on .eng:hover { background: var(--surface-2); }
-.tile { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: var(--accent-soft); color: var(--accent); } .eng .tile { background: var(--surface); } .tile .i { width: 14px; height: 14px; }
-.nm { overflow: hidden; text-overflow: ellipsis; } .nm.m { font-family: var(--mono); font-size: 12.3px; letter-spacing: -.01em; }
-.st { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--good-ink); } .st .dot { color: var(--good); } .st.ask, .st.ask .dot { color: var(--ask); } .st.idle, .st.idle .dot { color: var(--muted); }
-.eng .ch { width: 11px; height: 11px; color: var(--muted); stroke-width: 2.6; } .eng:hover .ch { color: var(--accent); } .eng[aria-expanded="true"] .ch { transform: rotate(90deg); }
+.eng:hover, .eng[aria-expanded="true"] { background: var(--line); }
+.tile { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: var(--surface-2); color: var(--muted); } .eng .tile { background: none; } .tile .i { width: 14px; height: 14px; }
+.eng .ch { width: 11px; height: 11px; color: var(--muted); stroke-width: 2.6; } .eng:hover .ch { color: var(--text); } .eng[aria-expanded="true"] .ch { transform: rotate(90deg); }
 
 .seg { display: flex; gap: 2px; padding: 3px; border-radius: 8px; background: var(--surface-2); }
 .seg button { flex: 1 1 auto; min-height: 28px; padding: 2px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 13px; font-weight: 600; line-height: 1.2; white-space: nowrap; transition: background .15s, color .15s; }
 .seg button:not([aria-pressed="true"]):not(:disabled):hover { color: var(--text); }
-.seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
-/* Off is quiet, "ask first" is a soft plum, and on is solid. */
-.seg button[data-tone="off"][aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: 0 0 0 1px var(--border); } .seg button[data-tone="ask"][aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); box-shadow: inset 0 0 0 1px var(--edge); }
 .seg button:disabled, .switch:disabled { opacity: .55; }
 .seg.sm { padding: 2px; } .seg.sm button { min-height: 24px; padding: 1px 9px; font-size: 12.5px; }
 .switch { flex: none; position: relative; width: 42px; height: 25px; padding: 0; border: 0; border-radius: 99px; background: var(--off); transition: background .18s; }
 .switch::before { content: ""; position: absolute; inset: -9px; }
 .switch::after { content: ""; position: absolute; top: 3.5px; left: 3.5px; width: 18px; height: 18px; border-radius: 50%; background: var(--knob); transition: transform .18s; }
-.switch[aria-checked="true"] { background: var(--accent); } .switch[aria-checked="true"]::after { transform: translateX(17px); }
+.switch[aria-checked="true"] { background: var(--accent); } .switch[aria-checked="true"]::after { background: var(--knob-on); transform: translateX(17px); }
 
-.radio { flex: none; display: block; width: 16px; height: 16px; border: 1.5px solid var(--off); border-radius: 50%; background: var(--surface); }
+.radio { flex: none; display: block; width: 16px; height: 16px; border: 1.5px solid var(--edge); border-radius: 50%; background: var(--surface); }
 [aria-checked="true"] > .radio { border: 5px solid var(--accent); }
 /* A list inside a card has hairlines, not a second box. Its tint reaches past the text, so all text keeps one left edge. */
 .routes { margin-inline: -10px; } .route, .ag { position: relative; padding-inline: 10px; border-radius: 8px; }
 .route + .route::before, .ag + .ag::before { content: ""; position: absolute; inset: 0 10px auto; border-top: 1px solid var(--line); }
 .route { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 3px 10px; transition: background .15s; }
-.route:not(.static):hover { background: var(--surface-2); } .route.on, .route.on:hover { background: var(--accent-soft); }
-.route.on::before, .route.on + .route::before { border-color: transparent; }
+/* A choice is a white card. Yours has a purple border. */
+.routes[role="radiogroup"] { display: grid; gap: 8px; margin-inline: 0; } .routes[role="radiogroup"] .route { border-radius: 10px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); } .routes[role="radiogroup"] .route::before { content: none; }
+.routes[role="radiogroup"] .route:hover { box-shadow: inset 0 0 0 1px var(--edge); } .routes[role="radiogroup"] .route.on { box-shadow: inset 0 0 0 1.5px var(--accent); }
 .route-b { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: center; gap: 10px; min-height: 42px; padding: 6px 0; border: 0; background: none; text-align: left; }
 .route-s { display: grid; grid-template-columns: 22px minmax(0, 1fr); align-items: center; gap: 10px; min-height: 42px; padding: 6px 0; } .route.off .tile { background: var(--surface-2); color: var(--muted); }
-.route-t { display: flex; flex-wrap: wrap; align-items: center; gap: 1px 8px; font-size: 13px; color: var(--muted); } .route-t b { font-size: 14px; font-weight: 650; color: var(--text); } .route-t b.m { font-family: var(--mono); font-size: 13px; }
-.route > .seg, .route > .badge { justify-self: end; } .route > .full { padding: 0 0 9px 32px; }
+.route-t { display: flex; flex-wrap: wrap; align-items: center; gap: 1px 8px; font-size: 13px; color: var(--muted); } .route-t > b { font-size: 14px; font-weight: 650; color: var(--text); } .route-t > b.m { font-family: var(--mono); font-size: 13px; }
+.route > .seg, .route > .btn { justify-self: end; } .route > .full { padding: 0 0 9px 32px; }
 /* Settings that belong to the switch above them. */
 .nest { margin: 11px 0 2px 7px; padding-left: 16px; border-left: 1px solid var(--line); } .nest > .mini { margin-top: 0; }
 
-.tokens { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; width: 100%; min-height: 36px; padding: 4px 4px 4px 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); } .tokens:focus-within { outline: 3px solid var(--accent); outline-offset: 1px; }
-.tokens input { flex: 1 1 130px; min-height: 26px; padding: 0 5px; border: 0; outline: none; background: none; font-size: 13.5px; } .tokens input::placeholder, .line-in::placeholder { color: var(--muted); opacity: 1; }
+.tokens { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; width: 100%; min-height: 36px; padding: 4px 4px 4px 6px; border: 1px solid var(--wire); border-radius: 8px; background: var(--surface); } .tokens:focus-within { outline: 3px solid var(--text); outline-offset: 1px; }
+.tokens input { flex: 1 1 130px; min-height: 26px; padding: 0 5px; border: 0; outline: none; background: none; font-size: 13.5px; } .tokens input::placeholder, .line-in::placeholder { color: var(--faint); opacity: 1; }
 .word { display: inline-flex; align-items: center; max-width: 100%; padding: 0 1px 0 9px; border-radius: 6px; background: var(--surface-2); font-size: 13px; overflow-wrap: anywhere; } .word.pat { font-family: var(--mono); font-size: 12.3px; }
 .word button { position: relative; min-width: 24px; min-height: 24px; padding: 3px 8px; border: 0; background: none; color: var(--muted); font-size: 15px; line-height: 1; } .word button:hover { color: var(--text); } .word button::before { content: ""; position: absolute; inset: -4px -2px; }
-.line-in { width: 100%; min-height: 32px; padding: 2px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font-family: var(--mono); font-size: 12.5px; }
+.line-in { width: 100%; min-height: 32px; padding: 2px 10px; border: 1px solid var(--wire); border-radius: 8px; background: var(--surface); font-family: var(--mono); font-size: 12.5px; }
 .add-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; } .add-form .line-in { flex: 1 1 220px; width: auto; }
 
 /* Folders */
 .fold-c { padding: 10px 0; border-top: 1px solid var(--line); }
 .fold-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; font-size: 13.5px; } .fold-h > .i { width: 16px; height: 16px; color: var(--muted); } .fold-h .end { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-left: auto; font-size: 12.5px; color: var(--muted); }
-.fold-n { min-height: 26px; padding: 0; border: 0; background: none; font-size: 14px; font-weight: 650; text-align: left; overflow-wrap: anywhere; } .fold-n:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+.fold-n { min-height: 26px; padding: 0; border: 0; background: none; font-size: 14px; font-weight: 650; text-align: left; overflow-wrap: anywhere; } .fold-n:hover { text-decoration: underline; text-underline-offset: 3px; }
 .fold-h .icon-btn { width: 28px; height: 28px; } .fold-h .icon-btn .i { width: 14px; height: 14px; }
 .cnts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 7px; }
 .cnt { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 4px 11px; border: 0; border-radius: 8px; background: var(--surface-2); font-size: 13px; color: var(--muted); text-align: left; transition: background .15s; } .cnt b { font-weight: 650; color: var(--text); font-variant-numeric: tabular-nums; } .cnt .line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cnt:hover, .cnt[aria-expanded="true"] { background: var(--accent-soft); } .cnt .ch { width: 11px; height: 11px; margin-left: auto; stroke-width: 2.6; transition: transform .15s; } .cnt[aria-expanded="true"] .ch { transform: rotate(90deg); }
-.cnt .dot { color: var(--off); } .cnt.private .dot { color: var(--accent); } .cnt.blocked .dot { color: var(--text); }
-.explorer { margin: 6px 0 2px; padding: 8px 12px 4px; border-radius: 9px; background: color-mix(in srgb, var(--surface-2) 60%, transparent); }
-.ex-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 4px; } .ex-bar .seg { background: var(--surface); } .ex-bar form { flex: 1 1 180px; display: flex; gap: 6px; }
+.cnt:hover, .cnt[aria-expanded="true"] { background: var(--line); } .cnt .ch { width: 11px; height: 11px; margin-left: auto; stroke-width: 2.6; transition: transform .15s; } .cnt[aria-expanded="true"] .ch { transform: rotate(90deg); }
+.cnt .i:first-child { width: 14px; height: 14px; }
+.explorer { margin: 6px 0 2px; padding: 8px 12px 4px; border-radius: 9px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); }
+.ex-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 4px; } .ex-bar form { flex: 1 1 180px; display: flex; gap: 6px; }
 .files { max-height: 420px; padding: 0; overflow-y: auto; list-style: none; }
-.files li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 12px; min-height: 38px; font-size: 13px; } .files li + li { border-top: 1px solid var(--border); } .files code { font-size: 12.5px; } .files em { margin-left: 8px; font-style: normal; color: var(--muted); } .files .seg { background: var(--surface); }
+.files li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 12px; min-height: 38px; font-size: 13px; } .files li + li { border-top: 1px solid var(--border); } .files code { font-size: 12.5px; } .files em { margin-left: 8px; font-style: normal; color: var(--muted); }
 
 /* Safe Tools: every tool has the same row. */
 .tool { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 2px 12px; align-items: start; padding: 12px 0; border-top: 1px solid var(--line); }
-.tool-i { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px; background: var(--accent-soft); color: var(--accent); transition: background .15s, color .15s; } .tool.off .tool-i { background: var(--surface-2); color: var(--muted); }
-.tool-h { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; min-height: 34px; } .tool-h h3 { margin-right: 2px; } .tool .d { margin-top: -4px; } .tool.off .eng, .tool.off .eng .st, .tool.off .eng .i, .tool.off .eng .dot { color: var(--muted); }
-.rule { display: flex; align-items: flex-start; gap: 7px; margin-top: 4px; font-size: 13px; color: var(--muted); } .rule .i { width: 14px; height: 14px; margin-top: 3px; color: var(--accent); }
+.tool-i { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px; background: var(--surface-2); color: var(--muted); }
+.tool-h { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; min-height: 34px; } .tool-h h3 { margin-right: 2px; } .tool .d { margin-top: -4px; } .tool.off .eng { color: var(--muted); }
+.rule { display: flex; align-items: flex-start; gap: 7px; margin-top: 4px; font-size: 13px; color: var(--muted); } .rule .i { width: 14px; height: 14px; margin-top: 3px; }
 .tool .seg { margin-top: 1px; } .tool-x { grid-column: 2 / -1; } .tool-p { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 5px 0 2px; } .tool-x .d { margin-top: 2px; }
 .lead { font-size: 13.5px; color: var(--text); } .setup .lead { margin: 0 0 8px; } .stage-body > .lead { padding: 1px 0 10px; }
 
 /* Guided setup and commands */
-.guide { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 14px; align-items: center; margin: 6px 0 8px; padding: 10px 12px 11px; border-radius: 10px; background: color-mix(in srgb, var(--accent-soft) 60%, var(--surface)); font-size: 13px; }
+.guide { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 14px; align-items: center; margin: 6px 0 8px; padding: 10px 12px 11px; border-radius: 10px; background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--line); font-size: 13px; }
 .guide b { font-weight: 650; font-size: 13.8px; } .guide .d, .tool .guide .d { margin-top: 1px; } .guide > .icon-btn { width: 28px; height: 28px; align-self: start; } .guide > .icon-btn .i { width: 15px; height: 15px; }
 .guide-r { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 7px 10px; } .guide-r .end { margin-left: auto; } .guide-r > .full { flex: 1 1 100%; } .route > .guide { margin: 0 0 10px; }
-.cmd { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; min-height: 34px; padding: 3px 3px 3px 11px; border-radius: 8px; background: var(--surface-2); font-family: var(--mono); font-size: 12px; line-height: 1.45; } .guide .cmd { background: var(--surface); } .cmd > span { overflow-wrap: anywhere; } .cmd .btn { flex: none; font-family: var(--sans); }
+.cmd { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; min-height: 34px; padding: 3px 3px 3px 11px; border-radius: 8px; background: var(--surface-2); font-family: var(--mono); font-size: 12px; line-height: 1.45; } .guide .cmd { background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); } .cmd > span { overflow-wrap: anywhere; } .cmd .btn { flex: none; font-family: var(--sans); }
 .cmds { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
-/* A connected private cloud is one green line. Its commands stay behind the small toggle. */
-.route > .tee-on { padding-left: 26px; } .tee-on { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; } .tee-on .badge { white-space: normal; overflow-wrap: anywhere; } .tee-on .link-btn { display: inline-flex; align-items: center; gap: 6px; } .tee-on .ch { width: 11px; height: 11px; stroke-width: 2.6; transition: transform .15s; } .tee-on [aria-expanded="true"] .ch { transform: rotate(90deg); }
+/* A connected private cloud is one live status. Its commands stay behind the small toggle. */
+.route > .tee-on { padding-left: 26px; } .tee-on { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; } .tee-on .lv { white-space: normal; overflow-wrap: anywhere; } .tee-on .link-btn { display: inline-flex; align-items: center; gap: 6px; } .tee-on .ch { width: 11px; height: 11px; stroke-width: 2.6; transition: transform .15s; } .tee-on [aria-expanded="true"] .ch { transform: rotate(90deg); }
 .fields { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; } .fields label { display: grid; gap: 3px; font-size: 12.5px; font-weight: 600; color: var(--muted); } .fields .wide { grid-column: 1 / -1; }
 .need-s { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 5px 8px; }
 .steps { display: grid; gap: 5px; } .steps > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-height: 32px; }
-.bar { grid-column: 1 / -1; height: 5px; border-radius: 99px; background: var(--surface-2); overflow: hidden; } .bar i { display: block; height: 100%; width: 38%; border-radius: 99px; background: var(--accent); animation: slide 1.1s ease-in-out infinite; }
+.bar { grid-column: 1 / -1; height: 5px; border-radius: 99px; background: var(--line); overflow: hidden; } .bar i { display: block; height: 100%; width: 38%; border-radius: 99px; background: var(--accent); animation: slide 1.1s ease-in-out infinite; }
 /* The gateway knows how far it is: a still bar that grows. */
-.bar.at i { width: 0; min-width: 5px; animation: none; transition: width .6s ease-out; } .fold-c > .bar { margin: 7px 0 2px; } .sync-t, .dirs .sync-t { color: var(--accent); font-weight: 600; font-variant-numeric: tabular-nums; }
-.sync-e { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 5px; font-size: 13px; color: var(--ask); } .sync-e > .i { width: 15px; height: 15px; color: var(--ask); } .sync-e > span { flex: 1 1 200px; } .sync-e code { color: var(--muted); }
+.bar.at i { width: 0; min-width: 5px; animation: none; transition: width .6s ease-out; } .fold-c > .bar { margin: 7px 0 2px; } .sync, .fold-h .lv { font-variant-numeric: tabular-nums; }
+.sync-e { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 5px; font-size: 13px; color: var(--muted); } .sync-e > .i { width: 15px; height: 15px; color: var(--orange); } .sync-e > span { flex: 1 1 200px; } .sync-e code { color: var(--muted); }
 @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(270%); } }
 .prompt { margin: 8px 0 0; padding: 10px 13px; max-height: 340px; overflow: auto; border: 1px solid var(--border); border-radius: 9px; background: var(--bg); font-family: var(--mono); font-size: 12.3px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
 
-/* Cloud provider privacy: one short checklist for each AI provider, and one line when it is done. Plum is your own tick, green is a check by Privacy Shield, amber needs you. */
+/* Cloud provider privacy: one short checklist for each AI provider, and one line when it is done. A tick is quiet, and an empty box is what is left. */
 .ret { padding: 9px 0 8px; } .ret + .ret { border-top: 1px solid var(--line); } .ret h4 { font-size: 14px; font-weight: 650; }
 .cks { margin: 1px 0 0; padding: 0; list-style: none; font-size: 13.5px; } .cks > li { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0 10px; } .cks .ck { margin-top: 7.5px; } .ck-t, .ck-b > span + span { padding: 6px 0; line-height: 20px; } .cks .btn { margin-top: 1.5px; } .cks .d { white-space: nowrap; } .cks .hint { display: block; white-space: normal; overflow-wrap: anywhere; } .cks .ck-n { flex: 1 1 100%; margin: -3px 0 6px 27px; }
-.ck { flex: none; display: grid; place-items: center; width: 17px; height: 17px; border: 1.5px solid var(--off); border-radius: 5px; background: var(--surface); color: transparent; transition: background .15s, border-color .15s; } .ck .i { width: 11px; height: 11px; stroke-width: 3.2; }
-.ck.auto { border-color: transparent; background: var(--good-soft); color: var(--good-ink); } .ck.need { border-color: var(--ask); } [aria-checked="true"] > .ck { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
-.ck-t { flex: 1 1 150px; } .ck-b { flex: 1 1 230px; display: flex; align-items: flex-start; gap: 10px; padding: 0; border: 0; background: none; text-align: left; } .ck-b:not(:disabled):hover > .ck { border-color: var(--accent); }
-.ret > summary { display: flex; align-items: center; gap: 10px; min-height: 28px; cursor: pointer; list-style: none; font-size: 13px; } .ret > summary .ok { flex: none; color: var(--good-ink); font-weight: 600; } .ret-x { flex: none; display: inline-flex; align-items: center; gap: 6px; margin-left: auto; font-weight: 600; color: var(--muted); } .ret > summary:hover .ret-x { color: var(--text); }
+.ck { flex: none; display: grid; place-items: center; width: 17px; height: 17px; border: 1.5px solid var(--edge); border-radius: 5px; background: var(--surface); color: transparent; transition: background .15s, border-color .15s; } .ck .i { width: 11px; height: 11px; stroke-width: 3.2; }
+.ck.auto, [aria-checked="true"] > .ck { border-color: var(--wire); background: var(--surface-2); color: var(--muted); }
+.ck-t { flex: 1 1 150px; } .ck-b { flex: 1 1 230px; display: flex; align-items: flex-start; gap: 10px; padding: 0; border: 0; background: none; text-align: left; } .ck-b:not(:disabled):hover > .ck { border-color: var(--text); }
+.ret > summary { display: flex; align-items: center; gap: 10px; min-height: 28px; cursor: pointer; list-style: none; font-size: 13px; } .ret > summary .ok { flex: none; color: var(--muted); font-weight: 500; } .ret-x { flex: none; display: inline-flex; align-items: center; gap: 6px; margin-left: auto; font-weight: 600; color: var(--muted); } .ret > summary:hover .ret-x { color: var(--text); }
 .ret-d > summary, .ret-more > summary { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; cursor: pointer; list-style: none; font-size: 13px; font-weight: 600; color: var(--muted); } .ret-d > summary:hover, .ret-more > summary:hover { color: var(--text); }
 .ret-d { margin-left: 27px; } .ret-d ul { display: grid; gap: 5px; margin: 1px 0 4px; padding: 0; list-style: none; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; } .ret-more { padding: 5px 0; border-top: 1px solid var(--line); }
 .ret-u { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; } .ret-u > .note { flex: 1 1 200px; } .mini.ret-m { align-items: center; margin-top: 14px; padding-top: 11px; border-top: 1px solid var(--line); } .ret-m .btn-quiet, #retention .btn-quiet { margin-left: auto; } .btn-quiet.sm { min-height: 26px; padding: 2px 9px; font-size: 12.5px; }
@@ -2004,68 +2003,68 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .side { overflow: hidden; } .side-h { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 46px; padding: 6px 10px 6px 16px; } .side-h h2 { font-size: 16px; }
 .side > .d { padding: 9px 16px 11px; text-wrap: balance; } .side-h + .d { padding-top: 0; } .side-n { padding: 0 16px 11px; }
 .stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; border-block: 1px solid var(--line); background: var(--line); }
-.stats > span { padding: 12px 16px 13px; background: var(--surface); font-size: 13px; line-height: 1.3; } .stats b { display: block; font-size: 24px; font-weight: 700; line-height: 1.2; font-variant-numeric: tabular-nums; } .stats .blocked b { color: var(--warn); } .stats .none b { color: var(--muted); }
+.stats > span { padding: 12px 16px 13px; background: var(--surface); font-size: 13px; line-height: 1.3; } .stats b { display: block; font-size: 24px; font-weight: 700; line-height: 1.2; font-variant-numeric: tabular-nums; } .stats .none b { color: var(--muted); }
 .facts { display: grid; gap: 0 28px; padding: 5px 16px; border-block: 1px solid var(--line); } .facts > div { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 32px; font-size: 13px; } .facts dt { color: var(--muted); }
 .jumps { display: grid; gap: 2px; padding: 8px; } .jumps a { display: block; padding: 6px 8px 7px; border-radius: 8px; color: var(--text); font-size: 14px; font-weight: 600; line-height: 1.35; text-decoration: none; transition: background .15s; } .jumps a .d { display: block; font-size: 12.5px; font-weight: 400; }
-.jumps a:hover { background: var(--surface-2); } .jumps a[aria-current="true"] { background: var(--accent-soft); color: var(--accent); }
+.jumps a:hover { background: var(--surface-2); } .jumps a[aria-current="true"] { background: var(--surface-2); color: var(--text); }
 .adv + .adv { margin-top: 14px; } .adv .top-row h3 { font-size: 17px; }
-.sub-head { margin: 18px 0 7px; font-size: 13px; font-weight: 650; color: var(--muted); letter-spacing: 0; } .top-row + .sub-head { margin-top: 0; }
-.filters { display: flex; flex-wrap: wrap; gap: 5px; } .filters button { min-height: 32px; padding: 3px 12px; border: 0; border-radius: 8px; background: none; color: var(--muted); font-size: 13px; font-weight: 600; transition: background .15s, color .15s; }
+.sub-head { margin: 18px 0 7px; font-size: 13px; font-weight: 650; color: var(--faint); letter-spacing: 0; } .top-row + .sub-head { margin-top: 0; }
+.filters { display: flex; flex-wrap: wrap; gap: 5px; padding: 3px; border-radius: 10px; background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--line); } .filters button { min-height: 32px; padding: 3px 12px; border: 0; border-radius: 8px; background: none; color: var(--muted); font-size: 13px; font-weight: 600; transition: background .15s, color .15s; }
 .feed { padding: 0; list-style: none; } .feed > li { display: grid; grid-template-columns: 62px minmax(0, 1fr) auto; gap: 2px 14px; align-items: start; padding: 11px 0; } .feed > li + li { border-top: 1px solid var(--line); }
-.feed .t { padding-top: 1px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; } .feed h3 { overflow-wrap: anywhere; } .feed .end { display: grid; justify-items: end; gap: 4px; }
-.feed .outs { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 3px; font-size: 13px; } .feed .outs span { display: inline-flex; align-items: center; gap: 5px; } .feed .outs .i { width: 14px; height: 14px; color: var(--muted); } .feed .outs .bad .i { color: var(--warn); }
-.feed .day { display: block; padding: 11px 0 5px; font-size: 12.5px; font-weight: 650; color: var(--muted); }
+.feed .t { padding-top: 1px; color: var(--faint); font-size: 13px; font-variant-numeric: tabular-nums; } .feed h3 { overflow-wrap: anywhere; } .feed .end { display: grid; justify-items: end; gap: 4px; }
+.feed .outs { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 3px; font-size: 13px; } .feed .outs span { display: inline-flex; align-items: center; gap: 5px; } .feed .outs .i { width: 14px; height: 14px; color: var(--muted); } .feed .outs .bad .i { color: var(--text); }
+.feed .day { display: block; padding: 11px 0 5px; font-size: 12.5px; font-weight: 650; color: var(--faint); }
 .feed details { margin-top: 4px; } .feed summary { display: inline-flex; align-items: center; gap: 6px; min-height: 26px; cursor: pointer; list-style: none; font-size: 12.8px; font-weight: 600; color: var(--muted); } .feed summary:hover { color: var(--text); }
 .feed .hid { padding: 2px 0 4px; list-style: none; font-size: 12.8px; color: var(--muted); } .feed .hid li { padding: 2px 0; }
 summary::-webkit-details-marker { display: none; } summary .ch { width: 11px; height: 11px; stroke-width: 2.6; transition: transform .15s; } [open] > summary .ch { transform: rotate(90deg); }
-.empty { display: grid; justify-items: center; gap: 6px; padding: 42px 20px 46px; text-align: center; color: var(--muted); } .empty .i { width: 30px; height: 30px; color: var(--accent); } .empty b { font-size: 15px; color: var(--text); }
+.empty { display: grid; justify-items: center; gap: 6px; padding: 42px 20px 46px; text-align: center; color: var(--muted); } .empty .i { width: 30px; height: 30px; color: var(--text); } .empty b { font-size: 15px; color: var(--text); }
 
 .modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
-.mode { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 3px 9px; align-content: start; padding: 11px 13px 12px; border: 1px solid transparent; border-radius: 10px; background: color-mix(in srgb, var(--surface-2) 70%, transparent); font-size: 13px; color: var(--muted); text-align: left; } .mode b { font-size: 14px; font-weight: 650; color: var(--text); } .mode > span:last-child { grid-column: 2; } .mode .radio { margin-top: 2px; }
-.mode:hover { border-color: var(--border); } .mode[aria-checked="true"] { border-color: var(--edge); background: var(--accent-soft); }
+.mode { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 3px 9px; align-content: start; padding: 11px 13px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); font-size: 13px; color: var(--muted); text-align: left; } .mode b { font-size: 14px; font-weight: 650; color: var(--text); } .mode > span:last-child { grid-column: 2; } .mode .radio { margin-top: 2px; }
+.mode:hover { border-color: var(--edge); } .mode[aria-checked="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 .5px var(--accent); }
 .lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px 18px; } .lists h4 { display: flex; align-items: center; gap: 7px; margin-bottom: 4px; font-size: 13px; font-weight: 650; } .lists .tokens input { flex-basis: 84px; }
 .more-card > summary { display: flex; align-items: center; gap: 8px; min-height: 46px; cursor: pointer; list-style: none; font-weight: 650; } .more-card > summary .d { font-weight: 400; } .more-card form { padding: 2px 0 14px; } .more-card + .more-card { margin-top: 10px; }
 .api-l { display: grid; gap: 10px; padding: 2px 0 14px; list-style: none; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; } .api-l b, .api-l span { display: block; } .api-l b { color: var(--text); font-weight: 650; }
-.dg { padding: 12px 0 8px; border-top: 1px solid var(--line); } .dg:first-child { border-top: 0; } .dg-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; } .dg-h > .i { color: var(--accent); } .dg .d { margin-top: 2px; } .dg-a { display: flex; flex-wrap: wrap; gap: 7px; margin: 9px 0 4px; } .dg .bar { margin: 9px 0 6px; }
+.dg { padding: 12px 0 8px; border-top: 1px solid var(--line); } .dg:first-child { border-top: 0; } .dg-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; } .dg-h > .i { color: var(--muted); } .dg .d { margin-top: 2px; } .dg-a { display: flex; flex-wrap: wrap; gap: 7px; margin: 9px 0 4px; } .dg .bar { margin: 9px 0 6px; }
 .dg details { margin-top: 2px; } .dg summary { display: inline-flex; align-items: center; gap: 7px; min-height: 32px; cursor: pointer; list-style: none; font-size: 13px; font-weight: 600; color: var(--muted); } .dg summary:hover { color: var(--text); }
-.checks { display: grid; padding: 0 0 6px 19px; list-style: none; font-size: 13px; } .checks li { display: flex; gap: 8px; padding: 3px 0; } .checks .i { width: 14px; height: 14px; margin-top: 3px; color: var(--good); stroke-width: 2.4; } .checks .bad .i { color: var(--danger); } .checks .idle .i { color: var(--muted); } .checks .maybe .i { color: var(--ask); }
+.checks { display: grid; padding: 0 0 6px 19px; list-style: none; font-size: 13px; } .checks li { display: flex; gap: 8px; padding: 3px 0; } .checks .i { width: 14px; height: 14px; margin-top: 3px; color: var(--muted); stroke-width: 2.4; } .checks .bad .i { color: var(--orange); } .checks .maybe .i { color: var(--yellow); }
 
 /* ---- Setup modal ---- */
 .veil { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; padding: 18px 20px; background: var(--scrim); opacity: 0; visibility: hidden; transition: opacity .2s ease, visibility 0s .2s; }
 .veil.open { opacity: 1; visibility: visible; transition: opacity .2s ease; }
 .setup { display: flex; flex-direction: column; width: min(1180px, 100%); max-height: 100%; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); box-shadow: var(--deep); overflow: hidden; transform: translateY(14px) scale(.985); transition: transform .24s cubic-bezier(.2,.8,.3,1); }
 .veil.open .setup { transform: none; }
-.setup-h { display: flex; align-items: center; gap: 12px; padding: 10px 14px 9px 22px; } .setup-h > .i { width: 28px; height: 28px; color: var(--accent); } .setup-h h2 { font-size: 20px; } #setup-sum { margin-right: auto; } #setup-sum .badge { font-size: 13px; } .setup-h .icon-btn .i { width: 20px; height: 20px; }
+.setup-h { display: flex; align-items: center; gap: 12px; padding: 10px 14px 9px 22px; } .setup-h > .i { width: 28px; height: 28px; color: var(--text); } .setup-h h2 { font-size: 20px; } #setup-sum { margin-right: auto; } #setup-sum .badge { font-size: 13px; } .setup-h .icon-btn .i { width: 20px; height: 20px; }
 .setup-b { flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; border-block: 1px solid var(--line); --tint: color-mix(in srgb, var(--surface-2) 60%, var(--surface)); }
 .heads, .sr { display: grid; grid-template-columns: minmax(0, 1.06fr) minmax(0, 1fr); }
 .heads { position: sticky; top: 0; z-index: 2; border-bottom: 1px solid var(--line); font-size: 13px; font-weight: 650; } .heads span { padding: 6px 22px; background: var(--surface); color: var(--muted); } .heads span + span { background: var(--tint); border-left: 1px solid var(--line); }
 .sr + .sr { border-top: 1px solid var(--line); }
 .sr-l { padding: 14px 22px 15px; } .sr-r { padding: 14px 22px 15px; background: var(--tint); border-left: 1px solid var(--line); }
-.sr.next .sr-h .b-main { background: var(--accent); color: var(--accent-ink); }
+.sr.next .sr-h .b-main { border-color: var(--edge); background: var(--surface); color: var(--text); }
 .sr.next .sr-l { box-shadow: inset 3px 0 0 var(--accent); }
 .sr-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; min-height: 26px; margin-bottom: 8px; } .sr-h .num .i { width: 14px; height: 14px; stroke-width: 3; } .sr:not(.next):not(.done) .num { background: var(--surface-2); color: var(--muted); }
 .sr-r h3 { min-height: 22px; font-size: 16px; } .sr-r p { margin-top: 4px; font-size: 13.6px; line-height: 1.48; } .sr-r p b { font-weight: 650; }
-.sr-r .live { color: var(--good-ink); font-weight: 600; font-size: 13px; } .sr-r .live.ask { color: var(--ask); } .sr-r .live.idle { color: var(--muted); font-weight: 400; }
+.sr-r .live { color: var(--muted); font-size: 13px; } .sr-r .live.ask::before { content: ""; position: relative; top: -1px; display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 50%; background: var(--yellow-dot); }
 .sr .routes { margin-top: 0; } .cta { min-height: 40px; padding: 6px 18px; font-size: 14.5px; white-space: normal; }
 .do { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 8px 0 2px; } .do > b { font-size: 13px; font-weight: 650; }
 .mini { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 7px; margin: 12px 0 4px; font-size: 13px; } .mini b { font-weight: 650; } .mini span:not(.badge) { color: var(--muted); } .sr-h + .mini { margin-top: 0; }
-.tl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 14px; margin: 0 0 4px; padding: 0; list-style: none; font-size: 13.5px; } .tl li { display: flex; align-items: center; gap: 8px; } .tl .i { width: 16px; height: 16px; color: var(--accent); }
-.dirs { display: grid; margin: 0 0 8px; padding: 0; list-style: none; } .dirs li { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 9px; min-height: 34px; padding: 3px 0; font-size: 13.5px; } .dirs li + li { border-top: 1px solid var(--line); } .dirs .i { width: 15px; height: 15px; color: var(--accent); } .dirs .d { margin-left: auto; } .dirs .i.ask { color: var(--ask); } .dirs .bar { flex: 1 1 100%; margin-bottom: 4px; } .dirs .sync-e { flex: 1 1 100%; margin: 0 0 4px 24px; } .dirs .sync-e > .i { display: none; } .dirs + .d { margin: -2px 0 8px; }
+.tl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 14px; margin: 0 0 4px; padding: 0; list-style: none; font-size: 13.5px; } .tl li { display: flex; align-items: center; gap: 8px; } .tl .i { width: 16px; height: 16px; color: var(--muted); }
+.dirs { display: grid; margin: 0 0 8px; padding: 0; list-style: none; } .dirs li { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 9px; min-height: 34px; padding: 3px 0; font-size: 13.5px; } .dirs li + li { border-top: 1px solid var(--line); } .dirs .i { width: 15px; height: 15px; color: var(--muted); } .dirs .d { margin-left: auto; } .dirs .i.ask { color: var(--orange); } .dirs .bar { flex: 1 1 100%; margin-bottom: 4px; } .dirs .sync-e { flex: 1 1 100%; margin: 0 0 4px 24px; } .dirs .sync-e > .i { display: none; } .dirs + .d { margin: -2px 0 8px; }
 /* The proof line: a small worked example that follows your choices. */
 .proof { margin-top: 8px; padding: 6px 12px; border-radius: 8px; background: var(--surface); font-size: 12.8px; line-height: 1.75; }
 .ex { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 0 10px; } .ex dt { color: var(--muted); }
 .hl { padding: 1px 3px; border-radius: 4px; background: var(--surface-2); }
-.tok { display: inline-block; padding: 0 6px; border-radius: 5px; background: var(--accent-soft); color: var(--accent); font-family: var(--mono); font-size: 11.3px; line-height: 1.6; white-space: nowrap; } .tok.gone { background: none; border: 1px dashed currentColor; color: var(--muted); font-family: var(--sans); font-weight: 600; }
-.leak { border-bottom: 2px solid var(--ask); color: var(--ask); font-weight: 600; }
-.hop { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; } .hop span { display: inline-flex; align-items: center; gap: 6px; } .hop .i { width: 15px; height: 15px; color: var(--accent); } .hop .no, .hop .no .i, .hop .ar { color: var(--muted); }
+.tok { display: inline-block; padding: 0 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface-2); color: var(--text); font-family: var(--mono); font-size: 11.3px; line-height: 1.6; white-space: nowrap; } .tok.gone { background: none; border: 1px dashed currentColor; color: var(--muted); font-family: var(--sans); font-weight: 600; }
+.leak { border-bottom: 2px solid var(--orange); color: var(--orange); font-weight: 600; }
+.hop { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; } .hop span { display: inline-flex; align-items: center; gap: 6px; } .hop .i { width: 15px; height: 15px; color: var(--muted); } .hop .no, .hop .ar { color: var(--muted); }
 .setup-f { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 11px 22px 12px; box-shadow: 0 -8px 18px -12px rgba(0,0,0,.28); z-index: 3; } .setup-f .btn, .setup-f .btn-primary { min-height: 40px; padding: 5px 18px; font-size: 14.5px; }
 
 dialog.askbox { width: min(460px, calc(100vw - 28px)); padding: 18px 20px 16px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); color: var(--text); box-shadow: var(--deep); } dialog.askbox::backdrop { background: var(--scrim); }
-.askbox h2 { display: flex; align-items: center; gap: 9px; } .askbox h2 .i { color: var(--ask); } .askbox p { margin-top: 8px; font-size: 14px; } .askbox .do { justify-content: flex-end; margin-top: 14px; } .btn-danger, .btn-danger:hover { background: var(--danger); color: var(--surface); border-color: transparent; }
+.askbox h2 { display: flex; align-items: center; gap: 9px; } .askbox h2 .i { color: var(--orange); } .askbox p { margin-top: 8px; font-size: 14px; } .askbox .do { justify-content: flex-end; margin-top: 14px; } .btn-danger, .btn-danger:hover { background: var(--danger); color: var(--surface); border-color: transparent; }
 .toast { position: fixed; left: 50%; bottom: 22px; z-index: 80; max-width: calc(100vw - 32px); padding: 9px 16px; border-radius: 10px; background: var(--tape); color: var(--tape-ink); font-size: 13.5px; font-weight: 600; box-shadow: var(--float); opacity: 0; transform: translate(-50%, 10px); pointer-events: none; transition: opacity .18s, transform .18s; } .toast.show { opacity: 1; transform: translate(-50%, 0); }
-.foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; margin-top: 26px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--muted); }
+.foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; margin-top: 26px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--faint); }
 
-@media (max-width: 1180px) { .cnt .line { white-space: normal; } .cnt .dot, .cnt .ch { flex: none; } }
+@media (max-width: 1180px) { .cnt .line { white-space: normal; } .cnt .ch { flex: none; } }
 @media (max-width: 1100px) { .workbench { grid-template-columns: 360px minmax(0, 1fr); gap: 16px; } .modes { grid-template-columns: minmax(0, 1fr); } .stage-nav { gap: 2px; } .stage-nav a { gap: 5px; padding: 3px 5px 3px 4px; } }
 /* One column: the tabs stay on top, then the summary, then the content. Nothing sticks over the page. */
 @media (max-width: 979px) {
@@ -2085,7 +2084,8 @@ dialog.askbox { width: min(460px, calc(100vw - 28px)); padding: 18px 20px 16px; 
   .setup-h { flex-wrap: wrap; padding: 11px 10px 9px 14px; } .setup-h > .i { display: none; } .setup-h h2 { margin-right: auto; } #setup-sum { order: 2; flex: 1 1 100%; } .setup-h .btn-agent { order: 3; flex: 1 1 100%; } .sr-l, .sr-r { padding-left: 14px; padding-right: 14px; } .setup-f { padding: 10px 14px; } .setup-f > * { flex: 1 1 auto; }
   .ttl > h3 { max-width: calc(100% - 26px); } .ex, .tl, .fields, .cnts { grid-template-columns: minmax(0, 1fr); }
   .tool { grid-template-columns: 34px minmax(0, 1fr); } .tool > .seg, .tool-x { grid-column: 1 / -1; } .tool > .seg { margin-top: 7px; }
-  .route { grid-template-columns: minmax(0, 1fr); } .route-s { padding-bottom: 2px; } .route > .seg, .route > .badge, .route > .need-s, .route > .eng { justify-self: start; margin: 0 0 9px 32px; } .route > .eng { margin-left: 26px; } .need-s { justify-content: flex-start; }
+  .route { grid-template-columns: minmax(0, 1fr); } .route-s { padding-bottom: 2px; } .route > .seg, .route > .btn, .route > .eng { justify-self: start; margin: 0 0 9px 32px; } .route > .eng { margin-left: 26px; } .need-s { justify-content: flex-start; }
+  .lv { white-space: normal; } .dirs .d.sync { margin-left: 24px; }
   .row.stackable { grid-template-columns: minmax(0, 1fr); } .row.stackable > .seg { width: 100%; flex-wrap: wrap; }
   .ck-b { flex-basis: 100%; } .ck-b + .btn { margin: 0 0 6px 27px; }
   .ag { grid-template-columns: 34px minmax(0, 1fr); } .ag > .badge { grid-column: 2; justify-self: start; } .ag .cmds { grid-column: 1 / -1; }
@@ -2138,7 +2138,7 @@ _DASHBOARD_JS = r"""
   var folders = { state: LIVE ? "loading" : "ready", items: [], error: "" };
   var files = Object.create(null), work = Object.create(null), diags = Object.create(null);
   var feed = { state: LIVE ? "loading" : "ready", threads: [], error: "" };
-  var U = { tab: "config", spy: 1, modal: false, guide: "", adding: "", filter: "all", copied: "", errors: Object.create(null), busy: Object.create(null), prompt: false, tools: false, skip: false, agent: "t3", notice: "", bug: null, touched: false, tee: "", teeShut: false, probed: false };
+  var U = { tab: "config", spy: 1, modal: false, guide: "", adding: "", filter: "all", copied: "", errors: Object.create(null), busy: Object.create(null), prompt: false, tools: false, skip: false, agent: "t3", notice: "", bug: null, touched: false, tee: "", teeShut: false, probed: false, perm: "" };
 
   // ---- Safe text. Every value from the gateway goes through escHtml before it becomes markup. ----
   function escHtml(s) { return String(s === undefined || s === null ? "" : s).replace(/[&<>"']/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; }); }
@@ -2170,7 +2170,10 @@ _DASHBOARD_JS = r"""
     return open + (m ? (m[0] ? '<path d="' + m[0] + '"></path>' : "") + (m[1] ? '<path class="solid" d="' + m[1] + '"></path>' : "") : '<path d="' + ICONS[name] + '"></path>') + "</svg>";
   }
   function act(name, v, extra) { return ' data-act="' + escHtml(name) + '"' + (v !== undefined ? ' data-v="' + escHtml(v) + '"' : "") + (extra ? " " + extra : ""); }
-  function badge(cls, text, icon) { return '<span class="badge b-' + cls + '">' + (icon ? ic(icon) : "") + escHtml(text) + "</span>"; }
+  // A live status is a dot and a word, never a check mark. A configured rule is a neutral tag.
+  function lv(tone, word, detail, extra) { return '<span class="lv ' + tone + '"' + (extra || "") + '><i class="dot"></i><span><b>' + escHtml(word) + "</b>" + (detail ? " \u00b7 " + escHtml(detail) : "") + "</span></span>"; }
+  function tone(st) { return /^(Loading|Checking|Applying|Restart)/.test(st[1]) ? "yellow" : st[1] === "Not checked yet" ? "idle" : st[0] === "ask" ? "orange" : st[0] ? "idle" : "green"; }
+  function badge(cls, text, icon) { var live = lookup({ live: "green", part: "yellow", ask: "orange" }, cls, ""); if (live) return lv(live, text); return '<span class="badge b-' + cls + '">' + (icon ? ic(icon) : "") + escHtml(text) + "</span>"; }
   // A setting that Lock all prompts holds in place cannot change until the lock is off.
   var LOCKED = ["web_search_policy_mode", "image_policy_mode", "comms_personal_mode", "browser_interaction_mode", "desktop_control_mode", "sandbox_git_mode", "sandbox_allow_subagents", "sandbox_subagent_max_parallel", "sandbox_allow_edits", "sandbox_allow_exec", "sandbox_action_approval", "private_files_mode", "mask_third_party_details"];
   function held(key) { return cfg("lockdown") === true && LOCKED.indexOf(key) >= 0; }
@@ -2240,19 +2243,20 @@ _DASHBOARD_JS = r"""
     if (id === "gliner") return ner.gliner === true || cap("gliner_learner").installed === true;
     if (id === "chat" || id === "vision") return health(id)[0] === "";
     if (id === "browser") return cap("browser_driver").available === true || C.capabilities.browser_driver_available === true;
-    if (id === "perm") return cap("desktop_driver").available === true || (permission("screen_recording") && permission("accessibility"));
+    if (id === "perm") return U.perm !== "restart" && (cap("desktop_driver").available === true || (permission("screen_recording") && permission("accessibility")));
     if (id === "tee") return teeState()[0] === "";
     return false;
   }
   function modelName(id) { return id === "tee" ? teeModel() || "private model" : cfg("local_" + id + "_model") || "local model"; }
   function markOf(name) { var m = /gemma|qwen|gliner|holo/i.exec(name); return m ? m[0].toLowerCase() : "chip"; }
   function browserModel() { return list(obj(C.model_health.local_vision).models).filter(function (m) { return /holo/i.test(m); })[0] || modelName("vision"); }
+  var APPLYING = "Applying permission\u2026";
   var PARTS = {
     chat: function () { return [modelName("chat"), health("chat"), markOf(modelName("chat"))]; },
     vision: function () { return [modelName("vision"), health("vision"), markOf(modelName("vision"))]; },
     eyes: function () { return [browserModel(), health("vision"), markOf(browserModel())]; },
-    browser: function () { var b = cap("browser_driver"); return ready("browser") ? [b.name || "Browser driver", ["", "Ready"], "web"] : ["Browser driver", ["ask", "Not installed"], "web"]; },
-    perm: function () { return ["macOS permission", ready("perm") ? ["", "On"] : ["ask", "Needed"], "lock"]; },
+    browser: function () { var b = cap("browser_driver"); return ready("browser") ? [b.name || "Browser driver", ["", "Live"], "web"] : ["Browser driver", ["ask", "Not installed"], "web"]; },
+    perm: function () { return ["macOS", U.perm === "applying" ? ["idle", APPLYING] : ready("perm") ? ["", "Allowed"] : U.perm === "restart" ? ["idle", "Restart needed"] : ["ask", "Permission needed"], "lock"]; },
     tee: function () { return [modelName("tee"), teeState(), "tee"]; }
   };
   // One guide is open at a time. The setup of Private Cloud AI also opens by itself, but only when it is your choice and the check found a missing part.
@@ -2260,13 +2264,13 @@ _DASHBOARD_JS = r"""
   // The status of a model, driver or permission. Select it to open its setup right there.
   function pill(id, where) {
     var p = PARTS[id](), key = (id === "eyes" ? "vision" : id) + "|" + where, st = p[1];
-    return '<button type="button" class="eng"' + act("guide", key) + ' aria-expanded="' + shown(key) + '" title="Status and setup"><span class="tile">' + ic(p[2]) + '</span><span class="nm' + (id === "browser" || id === "perm" ? "" : " m") + '">' + escHtml(p[0]) + '</span><span class="st ' + st[0] + '"><span class="dot"></span>' + escHtml(st[1]) + "</span>" + ic("right", "ch") + "</button>";
+    return '<button type="button" class="eng"' + act("guide", key) + ' aria-expanded="' + shown(key) + '" title="Status and setup"><span class="tile">' + ic(p[2]) + '</span>' + lv(tone(st), st[1], p[0]) + ic("right", "ch") + "</button>";
   }
 
   // Connected: one green line. The commands and the other providers stay behind the toggle.
   function teeOn(where) {
     var key = "tee|" + where, model = teeModel();
-    return '<div class="full tee-on">' + badge("good", TEES[teeId()].name + " connected" + (model ? " \u00b7 " + model : ""), "check") + '<button type="button" class="link-btn"' + act("guide", key) + ' aria-expanded="' + shown(key) + '">Setup &amp; switch provider' + ic("right", "ch") + "</button></div>";
+    return '<div class="full tee-on">' + lv("green", TEES[teeId()].name + " connected", model) + '<button type="button" class="link-btn"' + act("guide", key) + ' aria-expanded="' + shown(key) + '">Setup &amp; switch provider' + ic("right", "ch") + "</button></div>";
   }
 
   // ---- Guided setup: one short step for every part that can be missing ----
@@ -2279,7 +2283,7 @@ _DASHBOARD_JS = r"""
     var h = obj(C.model_health["local_" + kind]), found = list(h.models).slice(0, 8), key = "local_" + kind;
     return '<form class="full" data-form="endpoint:' + kind + '"><div class="cmds">' + cmdBox("ollama pull gemma4:12b") + '<span class="d">or use a model you already run.' + escHtml(RUN_ON_HOST) + '</span></div><div class="cmds gap"><span class="d">Fill in for:</span>' + LOCAL_APPS.map(function (a) { return '<button type="button" class="btn sm"' + act("fill:" + kind, a[1]) + ">" + a[0] + "</button>"; }).join("") + '</div><div class="fields gap">' +
       field("url", "Address " + ON_HOST, cfg(key + "_url"), "http://127.0.0.1:11434") + field("model", "Model name", cfg(key + "_model"), "gemma4:12b") + "</div>" + (found.length ? '<div class="cmds gap"><span class="d">Found:</span>' + found.map(function (m) { return '<button type="button" class="btn sm"' + act("pickmodel:" + kind, m) + ">" + escHtml(m) + "</button>"; }).join("") + "</div>" : "") +
-      errorOf(key) + '<div class="guide-r gap"><span class="st ' + health(kind)[0] + '" role="status"><span class="dot"></span>' + escHtml(health(kind)[1]) + '</span><button type="submit" class="btn-primary end"' + (U.busy.probe ? " disabled" : "") + ">Save and check</button></div></form>";
+      errorOf(key) + '<div class="guide-r gap">' + lv(tone(health(kind)), health(kind)[1], "", ' role="status"') + '<button type="submit" class="btn-primary end"' + (U.busy.probe ? " disabled" : "") + ">Save and check</button></div></form>";
   }
   function recheck(id, label) { return '<button type="button" class="btn-primary end"' + act("recheck", id) + (U.busy.caps ? " disabled" : "") + ">" + (U.busy.caps ? "Checking\u2026" : label || "Check again") + "</button>"; }
   var GUIDES = {
@@ -2291,16 +2295,15 @@ _DASHBOARD_JS = r"""
     perm: function () {
       // From another computer, the question of macOS would open unseen on the screen of the host. So you get the steps, and no button.
       var d = cap("desktop_driver"), target = "**" + (d.grant_target_name || "Python") + "**";
-      // macOS caches CGPreflightScreenCaptureAccess() per process, so an in-place LaunchAgent restart is needed after toggling Screen Recording on.
-      var srHint = (d.available === true || permission("screen_recording")) ? "" : '<div class="full d">After turning on Screen Recording, macOS needs a quick restart of Privacy Shield ' + ON_HOST + ' before <b>Check again</b> turns green.</div>' + cmdBox("launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway");
-      return ["Allow Desktop Control in macOS", REMOTE ? "Open System Settings on the host Mac (for example via Screen Sharing) \u2192 Privacy & Security \u2192 turn on " + target + " under Screen Recording and Accessibility, then select **Check again**." : "In System Settings \u203a Privacy & Security, turn on " + target + " for both.", '<div class="full steps">' + [["screen_recording", "Screen Recording"], ["accessibility", "Accessibility"]].map(function (p) {
-        return "<div><span>" + p[1] + "</span>" + (permission(p[0]) ? badge("good", "On", "check") : REMOTE ? badge("ask", "Needed") : '<button type="button" class="btn sm go"' + act("permit", p[0]) + (d.can_request_permission === false ? " disabled" : "") + ">Allow in macOS</button>") + "</div>";
-      }).join("") + "</div>" + srHint + recheck("perm")];
+      return ["Allow Desktop Control in macOS", REMOTE ? "Open System Settings \u2192 Privacy & Security on the host Mac (for example via Screen Sharing), turn on " + target + " under Screen Recording and Accessibility, then select **Check again** below." : "In System Settings \u203a Privacy & Security, turn on " + target + " for both, then select **Check again**.", '<div class="full steps">' + [["screen_recording", "Screen Recording"], ["accessibility", "Accessibility"]].map(function (p) {
+        var waits = p[0] === "screen_recording" && U.perm;
+        return "<div><span>" + p[1] + "</span>" + (waits ? lv("yellow", U.perm === "applying" ? APPLYING : "Restart needed", "", ' role="status"') : permission(p[0]) ? badge("live", "Allowed") : REMOTE ? badge("ask", "Permission needed") : '<button type="button" class="btn sm go"' + act("permit", p[0]) + (d.can_request_permission === false ? " disabled" : "") + ">Allow in macOS</button>") + "</div>";
+      }).join("") + "</div>" + (U.perm === "restart" ? '<div class="full d" role="status">' + rich("Screen Recording is allowed \u2014 restart `privacy-kit serve` once to activate it.") + "</div>" : "") + recheck("perm")];
     },
     tee: function () {
       var id = teeId(), t = TEES[id], opts = [["tinfoil", "Tinfoil"], ["maple", "Maple"], ["custom_tee_proxy", "Custom proxy"]].concat(legacyTee() ? [["openrouter_tee", "OpenRouter", "ask"]] : []);
       return ["Private Cloud AI (TEE)", legacyTee() ? "OpenRouter can read the text before it reaches the enclave. Pick Tinfoil or Maple for sensitive files." : t.d, '<div class="full">' + seg("Private Cloud AI provider", "provider", id, opts, "sm") + (t.cmds.length ? '<div class="cmds gap">' + t.cmds.map(cmdBox).join("") + "</div>" : "") +
-        (id === "custom_tee_proxy" ? '<form class="add-form gap" data-form="teeurl"><input class="line-in" type="text" name="q" value="' + escHtml(cfg("tee_proxy_url") || "") + '" placeholder="http://127.0.0.1:3301/v1" aria-label="Proxy address" autocomplete="off" spellcheck="false"><button type="submit" class="btn sm">Save</button></form>' : "") + errorOf("tee") + '</div><span class="st ' + teeState()[0] + '" role="status"><span class="dot"></span>' + escHtml(teeState()[1]) + "</span>" +
+        (id === "custom_tee_proxy" ? '<form class="add-form gap" data-form="teeurl"><input class="line-in" type="text" name="q" value="' + escHtml(cfg("tee_proxy_url") || "") + '" placeholder="http://127.0.0.1:3301/v1" aria-label="Proxy address" autocomplete="off" spellcheck="false"><button type="submit" class="btn sm">Save</button></form>' : "") + errorOf("tee") + '</div>' + lv(tone(teeState()), teeState()[1], "", ' role="status"') +
         (legacyTee() ? "" : '<button type="button" class="btn-primary end"' + act("teecheck") + (U.busy.doctor || U.busy.probe ? " disabled" : "") + ">" + (U.busy.doctor || U.busy.probe ? "Checking\u2026" : "Check again") + "</button>")];
     }
   };
@@ -2323,10 +2326,15 @@ _DASHBOARD_JS = r"""
     bits.push(g.scheduled ? "nightly local scan" : "local scan");
     return { text: bits.join(" \u00b7 "), last: last ? "Last run " + last : "", run: g.can_run_now === true || busy, busy: busy };
   }
+  // What the gateway found: missing, installed, in use, or scanning now. With auto-mask off a detector does not run, so it is only installed.
+  function detLive(id) {
+    if (id === "gliner" && gliner().busy) return lv("yellow", "Scanning\u2026");
+    return ready(id) ? lv("green", runs(id) ? "Active" : "Installed") : lv("orange", "Not installed");
+  }
   function detRow(id, where) {
     var nm = id === "newmean", name = nm ? "newmean-pii" : "GLiNER", g = nm ? null : gliner();
-    return '<div class="route static' + (runs(id) ? "" : " off") + '" data-item="' + id + '"><div class="route-s"><span class="tile">' + ic(nm ? "user" : "gliner") + '</span><div class="route-t"><b' + (nm ? ' class="m"' : "") + ">" + name + "</b>" + (nm ? badge("main", "Recommended") : badge("off", "Optional")) + "<span>" + (nm ? "11 MB \u00b7 catches unlabeled names, companies &amp; places" : escHtml(g.text)) + "</span></div></div>" +
-      (ready(id) ? seg(name, "det:" + id, detOn(id) ? "on" : "off", ONOFF, "sm") : '<span class="need-s">' + badge("ask", "Not installed") + goBtn(id, where, nm ? "Install 11 MB" : "Install ~1 GB") + "</span>") +
+    return '<div class="route static' + (runs(id) ? "" : " off") + '" data-item="' + id + '"><div class="route-s"><span class="tile">' + ic(nm ? "user" : "gliner") + '</span><div class="route-t"><b' + (nm ? ' class="m"' : "") + ">" + name + "</b>" + detLive(id) + (nm ? badge("main", "Recommended") : badge("off", "Optional")) + "<span>" + (nm ? "11 MB \u00b7 catches unlabeled names, companies &amp; places" : escHtml(g.text)) + "</span></div></div>" +
+      (ready(id) ? seg(name, "det:" + id, detOn(id) ? "on" : "off", ONOFF, "sm") : goBtn(id, where, nm ? "Install 11 MB" : "Install ~1 GB")) +
       (g && ready(id) && g.run ? '<div class="full"><button type="button" class="btn sm"' + act("gliner") + (g.busy || !autoMask() ? " disabled" : "") + ">" + (g.busy ? "Learning names\u2026" : "Run now") + "</button>" + (g.last ? ' <span class="d">' + escHtml(g.last) + "</span>" : "") + errorOf("gliner") + "</div>" : "") + guide(id, where) + "</div>";
   }
   function detectors() {
@@ -2362,8 +2370,9 @@ _DASHBOARD_JS = r"""
   function syncDone(p) { return num(p.total_files) ? Math.min(100, num(p.percent)) : 0; }
   function syncText(p) {
     var total = num(p.total_files);
-    return !total ? "Scanning folder\u2026" : (p.phase === "committing" ? "Finishing\u2026 " : "Syncing\u2026 ") + Math.min(num(p.processed_files), total).toLocaleString("en-US") + " / " + total.toLocaleString("en-US") + " \u00b7 " + syncDone(p) + "%";
+    return !total ? "Scanning folder\u2026" : (p.phase === "committing" ? "Finishing " : "Syncing ") + syncDone(p) + "% \u00b7 " + Math.min(num(p.processed_files), total).toLocaleString("en-US") + " / " + total.toLocaleString("en-US") + " files";
   }
+  function syncLive(p) { var t = syncText(p).split(" \u00b7 "); return lv("yellow", t[0], t[1]); }
   function syncBar(m) {
     var p = progress(m), done = syncDone(p), counted = num(p.total_files) > 0;
     return '<div class="bar' + (counted ? " at" : "") + '" role="progressbar" aria-label="Sync of ' + escHtml(m.project_id) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + done + '" aria-valuetext="' + escHtml(syncText(p)) + '"><i' + (counted ? ' style="width:' + done + '%"' : "") + "></i></div>";
@@ -2407,13 +2416,13 @@ _DASHBOARD_JS = r"""
   function folderBlock(m) {
     var id = m.project_id, c = counts(m), x = files[id], show = x && x.show, w = work[id], live = syncing(m), off = w ? " disabled" : "", name = { normal: "Normal", private: "Sensitive", blocked: "Blocked" };
     var to = { normal: "masked copy", private: privReady() ? privName() : "", blocked: "never read by AI" };
-    var state = live ? '<span class="sync-t">' + escHtml(syncText(progress(m))) + "</span>" : escHtml(w === "sync" ? "Syncing\u2026" : m.last_sync_at ? "Synced " + ago(m.last_sync_at) : "Not synced yet");
+    var state = live ? syncLive(progress(m)) : w === "sync" ? lv("yellow", "Syncing\u2026") : escHtml(m.last_sync_at ? "Synced " + ago(m.last_sync_at) : "Not synced yet");
     return '<div class="fold-c" data-key="f-' + escHtml(id) + '"><div class="fold-h">' + ic("folder") + '<button type="button" class="fold-n"' + act("explore", id + "\nall") + ' title="Show the files">' + escHtml(id) + "</button>" + (m.encrypted ? badge("good", "Encrypted", "lock") : "") + '<span class="end">' + state +
       // While a folder syncs, its row shows only the count. The buttons come back after that.
       (live || stopped(m) ? "" : '<button type="button" class="btn sm"' + act("resync", id) + off + ">Resync</button>") + (live ? "" : '<button type="button" class="icon-btn"' + act("unsync", id) + off + ' aria-label="Stop syncing ' + escHtml(id) + '" title="Stop syncing">' + ic("close") + "</button>") + "</span></div>" + (live ? syncBar(m) : stopped(m) ? syncError(m) : "") +
       // A folder that is new has no numbers yet.
       ((live || stopped(m)) && !m.last_sync_at ? "" : '<div class="cnts">' + ["normal", "private", "blocked"].map(function (k) {
-        return '<button type="button" class="cnt ' + k + '" aria-expanded="' + (show === k) + '"' + act("explore", id + "\n" + k) + '><span class="dot"></span><span class="line">' + name[k] + " <b>" + c[k].toLocaleString("en-US") + "</b>" + (to[k] ? " \u00b7 " + to[k] : "") + "</span>" + ic("right", "ch") + "</button>";
+        return '<button type="button" class="cnt ' + k + '" aria-expanded="' + (show === k) + '"' + act("explore", id + "\n" + k) + ">" + ic(k === "normal" ? "mirror" : k === "private" ? "filelock" : "lock") + '<span class="line">' + name[k] + " <b>" + c[k].toLocaleString("en-US") + "</b>" + (to[k] ? " \u00b7 " + to[k] : "") + "</span>" + ic("right", "ch") + "</button>";
       }).join("") + "</div>") + errorOf("folder:" + id) + explorer(m) + "</div>";
   }
   function addFolder(where) {
@@ -2488,7 +2497,7 @@ _DASHBOARD_JS = r"""
   function lastSeen() { return feed.threads.reduce(function (t, x) { return x.last_at && x.last_at > t ? x.last_at : t; }, ""); }
   function stage4() {
     var seen = lastSeen();
-    return row({ ico: "term", t: "Connected agents", b: seen ? badge("good", "Last active " + ago(seen), "check") : badge("ask", "No agent seen yet"), d: "Every agent works in the Full Sandbox. It sees only the masked copy and the Safe Tools.", full: '<div class="routes gap">' + ["t3", "term"].map(function (k) {
+    return row({ ico: "term", t: "Connected agents", b: seen ? badge(/just now|min ago/.test(ago(seen)) ? "live" : "off", "Last active " + ago(seen)) : badge("ask", "No agent seen yet"), d: "Every agent works in the Full Sandbox. It sees only the masked copy and the Safe Tools.", full: '<div class="routes gap">' + ["t3", "term"].map(function (k) {
       var a = AGENTS[k];
       return '<div class="ag"><span class="tool-i">' + ic(a.ico) + "</span><div><h4>" + escHtml(a.t) + '</h4><div class="d">' + escHtml(a.d) + "</div></div>" + badge("good", "Full Sandbox", "shield") + '<div class="cmds">' + a.cmds.map(cmdBox).join("") + "</div></div>";
     }).join("") + "</div>" }) +
@@ -2499,7 +2508,7 @@ _DASHBOARD_JS = r"""
   function scanOn() { return cfg("reconciler_review_mode") !== "off"; }
   function scanModel() { return ready("chat") ? "Instant local risk rules and `" + modelName("chat") + "` check each edit." : "Instant local risk rules work now. The model scan joins when Local AI runs."; }
   function stage5() {
-    return row({ ico: "loop", t: "Review & Apply", ctl: cfg("sandbox_allow_edits") === false ? badge("ask", "Paused: no edits") : badge("good", "Always on", "lock"), d: "Your AI edits a safe copy first. You approve before real files change\u2014edits are never auto-applied." }) +
+    return row({ ico: "loop", t: "Review & Apply", ctl: cfg("sandbox_allow_edits") === false ? badge("off", "Paused: no edits") : badge("good", "Always on", "lock"), d: "Your AI edits a safe copy first. You approve before real files change\u2014edits are never auto-applied." }) +
       row({ ico: "check", cls: "stackable", t: "Safety scan before you apply", ctl: seg("Safety scan before you apply", "scan", scanOn() ? "on" : "off", [["off", "Off", "off"], ["on", "On (Recommended)"]]), full: '<div class="d">Before you approve edits, ' + THIS_MAC + ' automatically scans for hidden prompt injections\u2014such as secret grabs, unexpected uploads, or edits outside your request. Instant local risk rules always run, even if no local model is running.</div><div class="tool-p gap">' + pill("chat", "s5") + "</div>" + guide("chat", "s5") + (scanOn() ? "" : note("ask", "warn", "The model scan is off. Only the instant risk rules check your edits.")) });
   }
 
@@ -2527,9 +2536,10 @@ _DASHBOARD_JS = r"""
     return { known: every.length > 0, mine: mine, others: every.filter(function (p) { return p.connected !== true; }), done: mine.filter(retOk).length };
   }
   function retReady() { var r = retention(); return r.known && r.done === r.mine.length; }
-  function retBadge() { var r = retention(); return !r.mine.length ? "" : retReady() ? badge("good", "All set", "check") : badge("ask", r.done + " of " + r.mine.length + " done"); }
+  function retBadge() { var r = retention(); return !r.mine.length ? "" : retReady() ? badge("good", "All set", "check") : badge("part", retLeft(r)); }
   // The same status in a few words, for the map. It is empty when no provider is connected.
-  function retShort() { var r = retention(); return !r.mine.length ? "" : retReady() ? "all set" : r.done + "/" + r.mine.length; }
+  function retLeft(r) { return plural(r.mine.length - r.done, "setting left", "settings left"); }
+  function retShort() { var r = retention(); return !r.mine.length ? "" : retReady() ? "all set" : retLeft(r); }
   // Saving, fixing and checking need the gateway, so these buttons are off in a preview.
   function retOff() { return !LIVE || U.busy.retcheck || U.busy.retfix ? " disabled" : ""; }
   function retCheck() { return retention().mine.length ? '<button type="button" class="btn-quiet sm"' + act("retcheck") + retOff() + ">" + (U.busy.retcheck ? "Checking\u2026" : "Recheck") + "</button>" : ""; }
@@ -2591,8 +2601,9 @@ _DASHBOARD_JS = r"""
     function T(x, y, c, t, anchor) { return '<text x="' + x + '" y="' + y + '" class="' + c + '"' + (anchor ? ' text-anchor="' + anchor + '"' : "") + ">" + escHtml(t) + "</text>"; }
     function R(r, c, rx) { return '<rect class="' + c + '" x="' + r[0] + '" y="' + r[1] + '" width="' + r[2] + '" height="' + r[3] + '" rx="' + (rx || 8) + '"></rect>'; }
     function G(n, x, y, z, c) { return '<path class="g ' + (c || "") + '" d="' + ICONS[n] + '" transform="translate(' + x + " " + y + ") scale(" + z / 24 + ')"></path>'; }
+    function L(x, y, t) { return Array.isArray(t) ? '<circle class="dg-' + t[0].charAt(0) + '" cx="' + (x + 3.5) + '" cy="' + (y - 4.2) + '" r="3.5"></circle>' + T(x + 12, y, "s", t[1]) : T(x, y, "s", t); }
     function N(n, r) { return '<circle class="nb" cx="' + (r[0] + 1) + '" cy="' + (r[1] + 1) + '" r="9.5"></circle>' + T(r[0] + 1, r[1] + 5.2, "n", String(n), "middle"); }
-    function B(r, i, title, lines, n, c) { return R(r, "bx " + (c || "")) + G(i, r[0] + 9, r[1] + 10, 15, "m") + T(r[0] + 28, r[1] + 22, "h", title) + lines.map(function (t, k) { return T(r[0] + 12, r[1] + 41 + k * 16, "s", t); }).join("") + (n ? N(n, r) : ""); }
+    function B(r, i, title, lines, n, c) { return R(r, "bx " + (c || "")) + G(i, r[0] + 9, r[1] + 10, 15, "m") + T(r[0] + 28, r[1] + 22, "h", title) + lines.map(function (t, k) { return L(r[0] + 12, r[1] + 41 + k * 16, t); }).join("") + (n ? N(n, r) : ""); }
     var now = U.spy;
     function spot(n, action, label, parts) { return '<g class="node' + (n === now ? " now" : "") + '" role="link" tabindex="0"' + action + ' aria-label="' + escHtml(label) + '">' + parts + "</g>"; }
     function node(n, label, parts) { return spot(n, act("stage", n), "Go to stage " + n + ", " + STAGES[n].short + ". " + label, parts); }
@@ -2602,24 +2613,25 @@ _DASHBOARD_JS = r"""
     }
     var on = folders.items.map(function (m) { return m.project_id; }), dirs = !on.length ? "no folders yet" : on.length > 2 ? on[0] + ", + " + (on.length - 1) + " more" : on.join(", ");
     var ok = privReady(), tee = privMode() === "tee" && ok, lane = route(), words = terms("custom_strip_terms").length, edits = cfg("sandbox_allow_edits") !== false;
-    var modes = { off: "off", read_only: "view only", inspect: "view only", interactive_confirm: "ask first", interactive_auto: "automatic" }, web = lookup({ off: "off", confirm_first: "ask each time", auto_minimize: "auto" }, toolNow(TOOLS[0]), "off");
+    var web = lookup({ off: "off", confirm_first: "ask each time", auto_minimize: "auto" }, toolNow(TOOLS[0]), "off");
     var where = !ok ? "Wait " + ON_HOST : tee ? "Private Cloud AI" : "Local AI only", masked = !autoMask() ? "names plain" : finds() ? "names masked" : "labeled names masked";
-    function hand(i) { var m = missing(TOOLS[i])[0]; return !m ? lookup(modes, toolNow(TOOLS[i]), "off") : m === "perm" ? "needs OK" : "needs setup"; }
+    function hand(i, name) { var m = missing(TOOLS[i])[0]; return toolNow(TOOLS[i]) === "off" ? name + ": off" : !m ? ["green", name + ": live"] : ["orange", name + (m === "perm" ? ": needs OK" : ": needs setup")]; }
+    var moving = folders.items.filter(syncing)[0];
     var waiting = toolsOn().filter(function (t) { return missing(t).length; }).length, count = toolsOn().length;
     var cloud = lane === "off" ? retShort() : "", tall = cloud ? 66 : 54;  // The cloud box is higher when it has a second line.
     var P = [29, 128, 186, 42], small = [20, 598, 186, tall], right = [214, 598, 186, tall], wide = [20, 598, 380, tall], out = "", front = "", wires = "", head = "Secrets blocked \u00b7 " + masked + " \u00b7 " + words + " on list";
     if (lane === "local") out = B(tee ? right : wide, "cloud", tee ? "Regular cloud AI: off" : "Cloud AI: off", ["prompts stay " + ON_HOST], 0, "dim");
     else if (lane === "tee") out = B(wide, "tee", "Private Cloud AI (TEE)", [ready("tee") ? "all prompts, encrypted " + ON_HOST : legacyTee() ? "all prompts, not verified by " + THIS_MAC : "not checked yet"], 0);
-    else front = spot(4, act("retention"), "Go to Cloud provider privacy in stage 4. Frontier (Masked) sees stand-ins only." + (cloud ? " Cloud privacy: " + cloud + "." : ""), B(tee ? right : wide, "cloud", "Frontier (Masked)", ["sees stand-ins only"].concat(cloud ? "cloud privacy: " + cloud : []), 0) + G("right", 376, 609, 13));
-    if (tee && lane !== "tee") { out += B(small, "tee", "Private Cloud (TEE)", ["sensitive files, encrypted"], 0); wires += wire("enclave", "M190 544V595", [181, 575, "sensitive files", "end"], null, 1); }
+    else front = spot(4, act("retention"), "Go to Cloud provider privacy in stage 4. Frontier (Masked) sees stand-ins only." + (cloud ? " Cloud privacy: " + cloud + "." : ""), B(tee ? right : wide, "cloud", "Frontier (Masked)", ["sees stand-ins only"].concat(!cloud ? [] : retReady() ? "cloud privacy: all set \u2713" : [["yellow", cloud]]), 0) + G("right", 376, 609, 13));
+    if (tee && lane !== "tee") { out += B(small, "tee", "Private Cloud (TEE)", ["sensitive files, encrypted"].concat(cloud ? [["green", TEES[teeId()].name + " connected"]] : []), 0); wires += wire("enclave", "M190 544V595", [181, 575, "sensitive files", "end"], null, 1); }
     if (lane !== "local") wires += wire("cloud", "M300 544V595", [311, 575, lane === "tee" ? "masked" : "stand-ins only"], null, 1);
     return '<svg class="arch" viewBox="0 0 420 ' + (606 + tall) + '" role="group" aria-label="Privacy Shield flow with five stages"><defs>' + ["dim", "now"].map(function (k) { return '<marker id="mk-' + k + '" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="mk-' + k + '" d="M0 0L10 5L0 10z"></path></marker>'; }).join("") + "</defs>" +
       node(1, "Secrets always blocked, " + words + " on your blocklist", R([11, 11, 398, 508], "frame", 14) + G("shield", 26, 19, 18, "m") + T(50, 33, "h", "Privacy Shield \u00b7 " + ON_HOST) + R([24, 41, 34 + head.length * 6.15, 23], "tag", 11) + G("lock", 31, 45, 14, "m") + T(50, 57, "s", head) + N(1, [11, 11])) +
-      node(2, dirs + ". Sensitive files: " + where, B([20, 74, 204, 104], "folder", "Your folders", [clip(dirs, 29)], 2) + R(P, "sp", 10) + G(tee ? "tee" : ok ? "chip" : "lock", 38, 141, 16, "m") + T(61, 145, "s", "Sensitive files") + T(61, 162, "h", where)) +
+      node(2, dirs + ". Sensitive files: " + where, B([20, 74, 204, 104], "folder", "Your folders", [clip(dirs, moving ? 14 : 29)], 2) + (moving ? L(129, 115, ["yellow", syncText(progress(moving)).split(" \u00b7 ")[0]]) : "") + R(P, "sp", 10) + G(tee ? "tee" : ok ? "chip" : "lock", 38, 141, 16, "m") + T(61, 145, "s", "Sensitive files") + T(61, 162, "h", where)) +
       node(4, "Your AI agent in an offline sandbox, then the Final Outbound Guard",
         R([20, 306, 380, 110], "jail", 12) + G("box", 54, 313, 16, "b") + T(75, 326, "j", "Full Sandbox, offline") + T(236, 326, "x", "\u2715 internet") + B([30, 338, 196, 66], "term", "Your AI agent", ["works on a masked copy", cfg("sandbox_allow_subagents") !== false ? "subagents allowed" : "no subagents"], 0) + N(4, [20, 306]) +
         B([20, 456, 96, 56], "user", "You", ["your prompt"], 0) + B([164, 456, 236, 84], "gate", "Final Outbound Guard", ["last check " + ON_HOST, "blocks any surviving secret", "always on"], 0) + out) +
-      node(3, count + " of 5 on", B([238, 74, 162, 104], "plug", "Safe Tools", [], 3) + T(390, 96, "s", waiting ? count - waiting + " ready" : count + " on", "end") + TOOLS.map(function (t, i) { return G(t.ico, 250 + i * 29, 103, 18, toolNow(t) === "off" || missing(t).length ? "o" : "m"); }).join("") + T(250, 139, "s", "Web: " + web) + T(250, 154, "s", "Browser: " + hand(3)) + T(250, 169, "s", "Desktop: " + hand(4)) + B([236, 338, 154, 66], "plug", "Tool results", ["local or logged-out,", "then masked"], 0)) +
+      node(3, count + " of 5 on", B([238, 74, 162, 104], "plug", "Safe Tools", [], 3) + T(390, 96, "s", waiting ? count - waiting + " ready" : count + " on", "end") + TOOLS.map(function (t, i) { return G(t.ico, 250 + i * 29, 103, 18, toolNow(t) === "off" || missing(t).length ? "o" : "m"); }).join("") + T(250, 139, "s", "Web: " + web) + L(250, 154, hand(3, "Browser")) + L(250, 169, hand(4, "Desktop")) + B([236, 338, 154, 66], "plug", "Tool results", ["local or logged-out,", "then masked"], 0)) +
       node(5, "Safety scan " + (scanOn() ? "on" : "off"), B([20, 208, 170, 70], "loop", "Review & Apply", edits ? ["you approve first", "safety scan: " + (scanOn() ? "On" : "Off")] : ["read-only mode", "no edits"], 5)) + front +
       T(20, 539, "s", "Outside " + THIS_MAC) +
       wire("copy", "M208 178V335", [224, 232, "masked copy"], [208, 228, "shield"]) + wire("conn", "M350 178V335", [334, 264, "masked", "end"], [350, 260, "shield"]) +
@@ -2631,7 +2643,7 @@ _DASHBOARD_JS = r"""
   function configRail() {
     var t = today(), h = health("chat");
     return '<figure class="loop" aria-label="Flow map">' + mapSvg() +
-      '<div class="status-strip"><span class="' + (h[0] || "live") + '"><span class="dot"></span>Local AI: ' + escHtml(h[1].toLowerCase()) + '</span><span><span class="dot"></span>Today: ' + t.items.toLocaleString("en-US") + " masked, " + t.blocked + ' blocked</span></div></figure>';
+      '<div class="status-strip">' + lv(tone(h), "Local AI: " + h[1].toLowerCase()) + '<span>Today: ' + t.items.toLocaleString("en-US") + " masked, " + t.blocked + ' blocked</span></div></figure>';
   }
   function config() {
     return '<div class="stage-bar"><nav class="stage-nav" id="stage-nav" aria-label="Go to stage">' + [1, 2, 3, 4, 5].map(function (n) {
@@ -2660,7 +2672,7 @@ _DASHBOARD_JS = r"""
     var done = stepsDone(), all = done.length, left = done.filter(function (d) { return !d; }).length, skip = skipped() ? 1 : 0, ok = all - left - skip;
     if (ok === all) return badge("good", "All " + all + " steps set up", "check");
     if (left === all) return badge("main", all + " quick steps");
-    return badge(left ? "main" : "good", ok + " of " + all + " set up" + (skip ? " \u00b7 1 skipped" : "") + (left ? " \u00b7 " + left + " left to finish" : ""), left ? "" : "check");
+    return badge(left ? "part" : "good", ok + " of " + all + " set up" + (skip ? " \u00b7 1 skipped" : "") + (left ? " \u00b7 " + left + " left to finish" : ""), left ? "" : "check");
   }
   function setupRows() {
     var done = stepsDone(), next = done.indexOf(false), arrow = '<span class="ar">\u2192</span>';
@@ -2672,13 +2684,13 @@ _DASHBOARD_JS = r"""
     }
     var ex = sample(), tee = privMode() === "tee", ok = privReady(), soft = !autoMask() ? "and entries on your blocklist" : finds() ? "emails, and names" : "emails, and clearly labeled names";
     var one = !ready("newmean") ? '<div class="do"><button type="button" class="' + (finds() ? "btn" : "btn-primary cta") + '"' + act("guide", "newmean|setup") + ' aria-expanded="' + (U.guide === "newmean|setup") + '">Install newmean-pii (11 MB)</button><span class="d">Recommended extra local detector. Catches unlabeled names, companies, and places.</span></div>' + guide("newmean", "setup") :
-      runs("newmean") ? '<div class="do"><b>newmean-pii is on</b><button type="button" class="link-btn"' + act("det:newmean", "off") + ">Turn off</button></div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("det:newmean", "on") + '>Turn on newmean-pii</button><span class="d">' + (autoMask() ? "Installed extra local detector. Catches unlabeled names, companies, and places." : "Installed. This also turns on auto-mask.") + "</span></div>";
+      runs("newmean") ? '<div class="do"><b>newmean-pii</b>' + detLive("newmean") + '<button type="button" class="link-btn"' + act("det:newmean", "off") + ">Turn off</button></div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("det:newmean", "on") + '>Turn on newmean-pii</button><span class="d">' + (autoMask() ? "Installed extra local detector. Catches unlabeled names, companies, and places." : "Installed. This also turns on auto-mask.") + "</span></div>";
     // Folders that sync or need you come first, so the short list never hides them.
     var dirs = folders.items.filter(function (m) { return syncing(m) || stopped(m); }), rest = folders.items.filter(function (m) { return dirs.indexOf(m) < 0; });
     var found = folders.items.length ? '<ul class="dirs">' + dirs.concat(rest).slice(0, 6).map(function (m) {
       var c = counts(m), live = syncing(m), bad = stopped(m);
       return '<li data-key="d-' + escHtml(m.project_id) + '">' + ic(live ? "loop" : bad ? "warn" : "check", bad ? "ask" : "") + "<b>" + escHtml(m.project_id) + "</b>" +
-        (bad ? syncError(m) : '<span class="d' + (live ? " sync-t" : "") + '">' + (live ? escHtml(syncText(progress(m))) : work[m.project_id] ? "Syncing\u2026" : plural(c.normal, "file", "files") + " masked \u00b7 Sensitive " + c.private.toLocaleString("en-US") + (ok ? " \u00b7 " + privName() : "")) + "</span>" + (live ? syncBar(m) : "")) + errorOf("folder:" + m.project_id) + "</li>";
+        (bad ? syncError(m) : '<span class="d' + (live ? " sync" : "") + '">' + (live ? syncLive(progress(m)) : work[m.project_id] ? "Syncing\u2026" : plural(c.normal, "file", "files") + " masked \u00b7 Sensitive " + c.private.toLocaleString("en-US") + (ok ? " \u00b7 " + privName() : "")) + "</span>" + (live ? syncBar(m) : "")) + errorOf("folder:" + m.project_id) + "</li>";
     }).join("") + (folders.items.length > 6 ? '<li><span class="d">and ' + (folders.items.length - 6) + " more</span></li>" : "") + "</ul>" + (dirs.some(syncing) ? '<div class="d">This runs in the background. You can go on with the next step.</div>' : "") : "";
     var two = found + (folders.state === "off" ? folderNote() : folders.items.length && U.adding !== "modal" ? addFolder("modal") : '<form class="add-form" data-form="folder"><input class="line-in" type="text" name="q" autocomplete="off" spellcheck="false" placeholder="~/Projects/my-folder" aria-label="Folder path"' + (U.busy.onboard ? " disabled" : "") + '><button type="submit" class="btn-primary"' + (U.busy.onboard ? " disabled" : "") + ">" + (U.busy.onboard ? "Scanning\u2026" : "Add folder") + "</button></form>") + errorOf("folder") +
       '<div class="mini"><b>Sensitive file handling</b><span>Health, tax, banking, and legal files are found for you.</span></div>' + privList("setup");
@@ -2687,7 +2699,7 @@ _DASHBOARD_JS = r"""
     var three = '<p class="lead">The sandbox cuts off your regular internet and MCP tools, so they cannot leak your files. These five safe replacements take their place:</p><ul class="tl">' + [["find", "Web search, logged-out"], ["image", "Images, read " + ON_HOST], ["table", "Spreadsheets, local SQL"], ["web", "Websites, view only"], ["desk", "Mac apps, view only"]].map(function (t) { return "<li>" + ic(t[0]) + "<span>" + t[1] + "</span></li>"; }).join("") + "</ul>" +
       (recommended() ? '<div class="do"><b>Recommended Safe Tools are on</b>' + (gaps.length && !U.tools ? '<button type="button" class="btn-primary cta"' + act("safetools") + ">Finish local setup (" + gaps.length + ")</button>" : "") + "</div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("safetools") + (cfg("lockdown") === true ? " disabled" : "") + ">Set up recommended Safe Tools (download local models)</button>" + (U.skip ? "" : '<button type="button" class="btn-quiet"' + act("skiptools") + ">Skip for now</button>") + "</div>") +
       (U.tools ? gaps.length ? gaps.map(function (g) { return guideBox(g); }).join("") : note("good", "check", "All local parts are ready.") : "");
-    var four = '<div class="do">' + (scanOn() ? "<b>On, automatic</b>" : badge("ask", "Model scan off") + '<button type="button" class="btn-primary cta"' + act("scan", "on") + ">Turn on</button>") + '</div><div class="d">' + rich(tee ? "Nothing to choose here. Instant local risk rules always run. The model scan uses only Local AI " + ON_HOST + ", so your edits never go to the enclave." : "Nothing to choose here. It uses the Local AI from Step 2, and instant local risk rules always run.") + "</div>";
+    var four = '<div class="do">' + (scanOn() ? "<b>On, automatic</b>" : badge("off", "Model scan off") + '<button type="button" class="btn-primary cta"' + act("scan", "on") + ">Turn on</button>") + '</div><div class="d">' + rich(tee ? "Nothing to choose here. Instant local risk rules always run. The model scan uses only Local AI " + ON_HOST + ", so your edits never go to the enclave." : "Nothing to choose here. It uses the Local AI from Step 2, and instant local risk rules always run.") + "</div>";
     var a = AGENTS[U.agent], five = seg("Connect your agent", "agent", U.agent, [["t3", "T3 Code"], ["term", "Terminal / MCP agents"]], "sm") + '<div class="d gap">' + (U.agent === "t3" ? "Add this command once as an MCP server in T3 Code. The Private Airlock then masks what your agent reads and sends." : "Run the line for your agent. For OpenCode or Antigravity, add the last one to the MCP settings." + RUN_ON_HOST) + '</div><div class="cmds gap">' + a.cmds.map(cmdBox).join("") + "</div>" +
       '<div class="mini ret-m"><b>Cloud provider privacy</b><span>Once for each AI account.</span>' + retBadge() + retCheck() + "</div>" + retList();
     return step(1, "Smart Name Masking", "", '<div class="mini"><b>Auto-mask names, companies &amp; contacts</b><span>' + (autoMask() ? "On" : "Off") + "</span></div>" + one + '<div class="mini"><b>Personal blocklist</b><span>Optional. Always masked, everywhere.</span></div>' + blocklist("Add a name, client, or codename"),
@@ -2823,7 +2835,7 @@ _DASHBOARD_JS = r"""
     var sec = cap("pseudonym_security"), on = cfg("encrypt_pseudonym_maps") === true, plainMaps = unencrypted(), can = sec.encryption_available === true, store = lookup({ macos_keychain: "macOS Keychain", secret_tool: "secret-tool", linux_secret_tool: "secret-tool" }, sec.keystore_backend, "system keychain");
     return row({ id: "adv-encrypt", ico: "lock", cls: "stackable", t: "Encrypt saved maps (AES-256-GCM)", tip: ["The maps turn stand-ins back into your real names. Encryption turns on automatically with `ai-privacy-kit[recommended]`: the key goes to macOS Keychain, or to `secret-tool` on Linux. You do nothing extra.", "Without the key in your keychain, the maps cannot be read. Then you sync the folders again."],
       d: on && !plainMaps ? "On. The key stays in your " + store + "." : can ? on ? plural(plainMaps, "folder still has", "folders still have") + " an unencrypted map." : "Off. The maps are readable for anyone who can read your files." : "Not available yet. Install `ai-privacy-kit[recommended]`." + INSTALL_AT,
-      ctl: on && !plainMaps ? '<span class="need-s">' + badge("good", "Encrypted", "lock") + '<button type="button" class="link-btn"' + act("encrypt", "off") + (U.busy.encrypt ? " disabled" : "") + ">Turn off</button></span>" : can ? '<button type="button" class="btn-primary"' + act("encrypt", "on") + (U.busy.encrypt ? " disabled" : "") + ">" + (U.busy.encrypt ? "Encrypting\u2026" : "Encrypt now") + "</button>" : badge("ask", "Not encrypted"),
+      ctl: on && !plainMaps ? '<span class="need-s">' + badge("good", "Encrypted", "lock") + '<button type="button" class="link-btn"' + act("encrypt", "off") + (U.busy.encrypt ? " disabled" : "") + ">Turn off</button></span>" : can ? '<button type="button" class="btn-primary"' + act("encrypt", "on") + (U.busy.encrypt ? " disabled" : "") + ">" + (U.busy.encrypt ? "Encrypting\u2026" : "Encrypt now") + "</button>" : badge("part", "Not encrypted"),
       full: errorOf("encrypt") + (can || on ? "" : '<div class="cmds gap">' + cmdBox(installCmd("uv tool install", "recommended")) + "</div>") });
   }
   function choose(name, label, value, opts) { return "<label>" + label + '<select class="line-in" name="' + name + '">' + opts.map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === value ? " selected" : "") + ">" + o[1] + "</option>"; }).join("") + "</select></label>"; }
@@ -2845,7 +2857,7 @@ _DASHBOARD_JS = r"""
   var CHECKS = { pass: ["check", ""], fail: ["close", "bad"], warn: ["warn", "maybe"], info: ["note", "idle"], skipped: ["right", "idle"] };
   function diag(id, ico, title, d, tip) {
     var r = diags[id], busy = U.busy[id], cmd = "privacy-kit " + id, done = U.copied === cmd, fails = r ? num(r.failed) : 0, warns = r ? num(r.warn) : 0;
-    return '<section class="dg" aria-labelledby="diag-' + id + '"><div class="dg-h">' + ic(ico) + '<h3 id="diag-' + id + '">' + title + "</h3>" + info("diag-" + id, title, tip) + '<span role="status">' + (busy ? badge("off", "Running\u2026") : r ? badge(fails ? "bad" : warns ? "ask" : "good", fails ? plural(fails, "check", "checks") + " failed" : num(r.passed) + " passed" + (warns ? ", " + plural(warns, "warning", "warnings") : ""), fails ? "close" : "check") : badge("off", "Not run yet")) + '</span></div><div class="d">' + d + '</div><div class="dg-a"><button type="button" class="btn-primary"' + act("diag", id) + (busy ? " disabled" : "") + ">" + (busy ? "Running\u2026" : "Run now") + '</button><button type="button" class="btn"' + act("copy", cmd) + ' title="' + cmd + '">' + (done ? ic("check") + "Copied" : "Copy command") + "</button></div>" + (busy ? '<div class="bar"><i></i></div>' : "") + errorOf(id) +
+    return '<section class="dg" aria-labelledby="diag-' + id + '"><div class="dg-h">' + ic(ico) + '<h3 id="diag-' + id + '">' + title + "</h3>" + info("diag-" + id, title, tip) + '<span role="status">' + (busy ? badge("part", "Running\u2026") : r ? badge(fails ? "ask" : warns ? "part" : "live", fails ? plural(fails, "check", "checks") + " failed" : num(r.passed) + " passed" + (warns ? ", " + plural(warns, "warning", "warnings") : ""), fails ? "close" : "check") : badge("off", "Not run yet")) + '</span></div><div class="d">' + d + '</div><div class="dg-a"><button type="button" class="btn-primary"' + act("diag", id) + (busy ? " disabled" : "") + ">" + (busy ? "Running\u2026" : "Run now") + '</button><button type="button" class="btn"' + act("copy", cmd) + ' title="' + cmd + '">' + (done ? ic("check") + "Copied" : "Copy command") + "</button></div>" + (busy ? '<div class="bar"><i></i></div>' : "") + errorOf(id) +
       (r ? "<details" + (fails ? " open" : "") + "><summary>" + ic("right", "ch") + "Show the checks</summary>" + '<ul class="checks">' + list(r.checks).map(function (c) { var k = lookup(CHECKS, c.status, CHECKS.info); return '<li class="' + k[1] + '">' + ic(k[0]) + "<span>" + escHtml(plain(c.summary || c.id)) + "</span></li>"; }).join("") + "</ul></details>" : "") + "</section>";
   }
   function bugCard() {
@@ -2859,9 +2871,9 @@ _DASHBOARD_JS = r"""
     var on = cfg("encrypt_pseudonym_maps") === true, plainMaps = unencrypted(), n = folders.items.length;
     var facts = [
       ["Engine", lookup({ local: ["good", "Local AI only"], tee: ["main", "Private Cloud AI (TEE)"] }, route(), ["info", "Frontier (Masked)"])],
-      ["Access mode", lookup({ blocklist: ["ask", "Blocklist"], allowlist_only: ["off", "Allowlist only"] }, cfg("browser_desktop_access_mode"), ["off", "Ask first"])],
-      ["Encryption", on ? plainMaps ? ["ask", plural(plainMaps, "folder", "folders") + " not encrypted"] : ["good", "Encrypted"] : ["ask", "Not encrypted"]],
-      ["Masked folders", !LIVE && !D.is_demo ? ["off", "Not in this copy"] : folders.state === "loading" ? ["off", "Loading\u2026"] : folders.state === "off" ? ["ask", "Not set up"] : folders.state === "error" && !n ? ["ask", "Not available"] : n ? ["off", plural(n, "folder", "folders")] : ["ask", "None yet"]]
+      ["Access mode", lookup({ blocklist: ["off", "Blocklist"], allowlist_only: ["off", "Allowlist only"] }, cfg("browser_desktop_access_mode"), ["off", "Ask first"])],
+      ["Encryption", on ? plainMaps ? ["part", plural(plainMaps, "folder", "folders") + " not encrypted"] : ["good", "Encrypted"] : ["part", "Not encrypted"]],
+      ["Masked folders", !LIVE && !D.is_demo ? ["off", "Not in this copy"] : folders.state === "loading" ? ["part", "Loading\u2026"] : folders.state === "off" ? ["ask", "Not set up"] : folders.state === "error" && !n ? ["ask", "Not available"] : n ? ["off", plural(n, "folder", "folders")] : ["part", "None yet"]]
     ];
     return '<section class="side" aria-labelledby="side-t"><div class="side-h"><h2 id="side-t">Your settings now</h2></div><p class="d">The defaults are safe. Change these only if you need to.</p>' + (LIVE || D.is_demo ? "" : '<div class="side-n">' + note("", "lock", "A shared copy does not show your lists of words, websites, apps, and files.") + "</div>") + '<dl class="facts">' + facts.map(function (f) { return "<div><dt>" + f[0] + "</dt><dd>" + badge(f[1][0], f[1][1]) + "</dd></div>"; }).join("") + "</dl>" +
       '<nav class="jumps" aria-label="Go to a part of Advanced">' + PLACES.map(function (p, i) { return '<a href="#part-' + p[0] + '"' + act("jump", i + 1) + (U.spy === i + 1 ? ' aria-current="true"' : "") + ">" + escHtml(p[1]) + '<span class="d">' + escHtml(p[2]) + "</span></a>"; }).join("") + "</nav></section>";
@@ -3087,7 +3099,34 @@ _DASHBOARD_JS = r"""
   // A new provider or address: the old answer about the proxy says nothing about it.
   function newModels(ok) { if (!ok || !LIVE) return; delete C.model_health.tee; loadHealth(); }
   function keepRetention(r) { if (list(obj(r).providers).length) C.cloud_retention = r; }
-  function loadCaps() { return LIVE ? request(BASE + "/capabilities").then(function (r) { C.capabilities = r; }) : preview()(); }
+  function loadCaps(fresh) { return LIVE ? request(BASE + "/capabilities" + (fresh === true ? "?refresh=1" : "")).then(function (r) { C.capabilities = r; }) : preview()(); }
+  // macOS gives Screen Recording only to a process that starts after you allow it. The gateway looks with a new process, and restarts itself when that is
+  // all that is missing. The page then waits for it. A gateway that you started by hand cannot do this, so the page asks you. An older one only looks.
+  function checkDesktop() {
+    if (!LIVE) return preview()();
+    U.perm = "";
+    return request(BASE + "/desktop/check", {}).catch(function (e) { if (e.status === 404 || e.status === 405) return {}; throw e; }).then(function (r) {
+      if (r.restarting === true) { U.perm = "applying"; render(); return pause(700).then(function () { return comesBack(6); }); }
+      if (r.restart_required === true) U.perm = "restart";
+      return loadCaps(true);
+    });
+  }
+  function pause(ms) { return new Promise(function (done) { setTimeout(done, ms); }); }
+  // Asks again every half second while the gateway restarts. A gateway that refuses the token of this page is the new one.
+  function comesBack(tries) {
+    return loadCaps(true).then(function () { return permission("screen_recording") || tries === 1; }, function (e) {
+      if (e.code === "invalid_control_token") return true;
+      if (tries === 1) { U.perm = ""; throw new Error("Privacy Shield is still starting. Wait a moment, then select **Check again**."); }
+      return false;
+    }).then(function (back) {
+      if (!back) return pause(500).then(function () { return comesBack(tries - 1); });
+      U.perm = ""; render();
+      // The new gateway has a new token. The activity needs the token, so its answer says if this page must load again before it can save.
+      return (U.notice ? Promise.resolve() : loadActivity()).then(function () { return U.notice ? loadAgain() : true; });
+    });
+  }
+  // Loads the page again in the same place.
+  function loadAgain() { kept("resume", U.modal ? "setup" : U.guide || "page"); if (U.modal) history.replaceState(null, "", "#setup"); U.notice = ""; location.reload(); return new Promise(function () { /* This page ends here. */ }); }
   function loadFiles(id, show, q) {
     var x = files[id] || (files[id] = { files: [], q: "", seq: 0, show: "" }), mine = ++x.seq;
     x.show = show; x.q = q === undefined ? x.q : q; x.state = "loading"; x.error = "";
@@ -3246,7 +3285,7 @@ _DASHBOARD_JS = r"""
         if (!U.errors.tee) focusOn((U.modal ? "#setup" : "#app") + " .tee-on button");
       });
     },
-    recheck: function (id) { run("caps", "caps", loadCaps, function () { toast(ready(id) ? "Ready" : LIVE ? "Not found yet. Finish the step, then check again." : "A preview cannot check your Mac."); if (ready(id)) U.guide = ""; }).then(function () { if (U.errors.caps) { toast(U.errors.caps); delete U.errors.caps; } }); },
+    recheck: function (id) { run("caps", "caps", id === "perm" ? checkDesktop : loadCaps, function () { if (id === "perm" && U.perm === "restart") return; toast(ready(id) ? "Ready" : LIVE ? "Not found yet. Finish the step, then check again." : "A preview cannot check your Mac."); if (ready(id)) U.guide = ""; }).then(function () { if (U.errors.caps) { toast(U.errors.caps); delete U.errors.caps; } }); },
     permit: function (v) { if (!LIVE) { toast("A preview cannot ask macOS."); return; } request(BASE + "/desktop/request-permission", { permission: v }).then(function () { toast("Follow the question from macOS, then select **Check again**."); return loadCaps().then(render); }).catch(function (e) { toast(e.message); }); },
     fill: function (v, kind, node) { var f = node.closest("form"); f.elements.url.value = v; if (/:11434$/.test(v) && !f.elements.model.value) f.elements.model.value = "gemma4:12b"; f.elements.model.focus(); },
     pickmodel: function (v, kind, node) { node.closest("form").elements.model.value = v; },
@@ -3377,7 +3416,11 @@ _DASHBOARD_JS = r"""
   setTheme(kept("theme") || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
   U.tee = LIVE && Date.now() - Number(kept("tee-at")) < 864e5 ? kept("tee") : "";  // One day; then check again.
   U.skip = LIVE && kept("tools-skipped") === "1";
+  // The page loaded itself again after a restart of the gateway: go on where you were.
+  var back = LIVE ? kept("resume") : "";
+  if (back) { kept("resume", ""); if (back === "setup") U.tools = true; else if (back !== "page" && !(ready("perm") && /^perm\|/.test(back))) U.guide = back; }
   render();
+  if (back && ready("perm")) toast("Ready");
   if (location.hash === "#setup") openSetup();
   if (location.hash === "#retention") showRetention("auto");
   loadFolders().then(function (known) {

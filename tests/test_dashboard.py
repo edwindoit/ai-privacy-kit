@@ -399,7 +399,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "assert.deepStrictEqual([...page.matchAll(/<section class=\"adv\" id=\"(part-\\w+)\".*?<h3 class=\"part-t\"[^>]*>([^<]+)</g)].map(m => [m[1], m[2]]), links);",
             "U.spy = 3; assert.ok(/data-v=\"3\" aria-current=\"true\"/.test(advancedRail())); U.spy = 1;",
             # The summary follows the settings.
-            "const facts = () => [...advancedRail().matchAll(/<dt>([^<]+)<\\/dt><dd><span[^>]*>([^<]+)</g)].map(m => m[2]);",
+            "const facts = () => [...advancedRail().matchAll(/<dt>[^<]+<\\/dt><dd>(.*?)<\\/dd>/g)].map(m => m[1].replace(/<[^>]*>/g, ''));",
             "C.settings.default_engine = 'frontier_masked'; C.settings.lockdown = false; C.settings.browser_desktop_access_mode = 'ask_first'; C.settings.encrypt_pseudonym_maps = true;",
             "folders.items = [{ project_id: 'a', encrypted: true }, { project_id: 'b', encrypted: true }]; assert.deepStrictEqual(facts(), ['Frontier (Masked)', 'Ask first', 'Encrypted', '2 folders']);",
             "folders.items[1].encrypted = false; C.settings.default_engine = 'tee_or_zdr'; C.settings.browser_desktop_access_mode = 'blocklist'; assert.deepStrictEqual(facts(), ['Private Cloud AI (TEE)', 'Blocklist', '1 folder not encrypted', '2 folders']);",
@@ -589,11 +589,11 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             " assert.deepStrictEqual([...map.matchAll(/<g class=\"node now\"[^>]*data-v=\"(\\d)\"/g)].map(m => Number(m[1])), [n]);",
             "}",
         )
-        self.assertRegex(_DASHBOARD_CSS, r"\.num \{[^}]*background: var\(--accent-soft\); color: var\(--accent\);")
-        self.assertRegex(_DASHBOARD_CSS, r"\.num\.now,[^{]*\{ background: var\(--accent\); color: var\(--accent-ink\); \}")
+        self.assertRegex(_DASHBOARD_CSS, r"\n\.num \{[^}]*border: 1px solid var\(--wire\);[^}]*background: var\(--surface\); color: var\(--muted\);")
+        self.assertIn(".num.now, .sr.next .num { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }", _DASHBOARD_CSS)
         # In the stage bar the active stage is a solid pill, so its number is inverted.
-        self.assertIn('.stage-nav a[aria-current="true"] { background: var(--accent); color: var(--accent-ink); }', _DASHBOARD_CSS)
-        self.assertIn('.stage-nav a[aria-current="true"] .num { background: var(--accent-ink); color: var(--accent); }', _DASHBOARD_CSS)
+        self.assertIn('.stage-nav a[aria-current="true"], .stage-nav a[aria-current="true"]:hover { background: var(--accent); color: var(--accent-ink); }', _DASHBOARD_CSS)
+        self.assertIn('.stage-nav a[aria-current="true"] .num { background: var(--accent-ink); border-color: transparent; color: var(--accent); }', _DASHBOARD_CSS)
 
     def test_palette_is_readable_in_both_themes_and_each_hue_has_one_meaning(self) -> None:
         def tokens(selector: str) -> dict[str, str]:
@@ -612,28 +612,86 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
         light = tokens(":root")
         dark = {**light, **tokens(':root[data-theme="dark"]')}
-        self.assertEqual((light["--accent"], light["--good"], light["--info"], light["--ask"]), ("#3b1782", "#085e40", "#2f2b52", "#653803"))
-        self.assertEqual((dark["--accent"], dark["--good"], dark["--info"], dark["--ask"]), ("#d1bcff", "#5ee6a9", "#d0cce3", "#ffd08a"))
+        names = ("--bg", "--surface", "--surface-2", "--border", "--wire", "--text", "--muted", "--faint", "--accent")
+        self.assertEqual([light[n] for n in names], ["#f7f7f9", "#ffffff", "#f2f2f5", "#e4e4e8", "#d4d4d8", "#111114", "#52525b", "#71717a", "#5b21b6"])
+        self.assertEqual([dark[n] for n in names], ["#0d0d10", "#16161b", "#1f1f26", "#2c2c35", "#3f3f4a", "#f4f4f6", "#a1a1aa", "#8e8e99", "#a78bfa"])
+        status = ("--green", "--yellow", "--orange", "--green-dot", "--yellow-dot", "--orange-dot")
+        self.assertEqual([light[n] for n in status], ["#15803d", "#a16207", "#c2410c", "#16a34a", "#eab308", "#ea580c"])
+        self.assertEqual([dark[n] for n in status], ["#4ade80", "#facc15", "#fb923c"] * 2)
         for theme in (light, dark):
-            pairs = [(ink, paper) for ink in ("--text", "--muted", "--accent") for paper in ("--bg", "--surface", "--surface-2", "--accent-soft")]
-            pairs += [(ink, paper) for ink in ("--good-ink", "--info", "--ask", "--danger") for paper in ("--bg", "--surface")]
-            pairs += [("--info", "--info-soft"), ("--info", "--surface-2"), ("--ask", "--ask-soft"), ("--ask", "--surface-2"), ("--accent-ink", "--accent"), ("--accent-ink", "--accent-hover"), ("--surface", "--danger"), ("--tape-ink", "--tape")]
-            for ink, paper in pairs:
-                self.assertGreaterEqual(contrast(rgb(theme[ink]), rgb(theme[paper])), 7.0, f"{theme[ink]} {ink} on {paper}")  # AAA
-            self.assertGreaterEqual(contrast(rgb(theme["--good-ink"]), rgb(theme["--good-soft"])), 4.5)  # A green badge is AA.
-            self.assertGreaterEqual(contrast(rgb(theme["--knob"]), rgb(theme["--off"])), 3.0)
-            self.assertGreaterEqual(contrast(rgb(theme["--knob"]), rgb(theme["--accent"])), 3.0)
-            for mark in ("--good", "--off", "--edge", "--wire", "--frame"):  # Dots, icons, switches and map lines are not text.
-                self.assertGreaterEqual(contrast(rgb(theme[mark]), rgb(theme["--surface"])), 3.0, mark)
-            tint = [0.1 * d + 0.9 * s for d, s in zip(rgb(theme["--danger"]), rgb(theme["--surface"]))]  # `.b-bad`
-            self.assertGreaterEqual(contrast(rgb(theme["--danger"]), tint), 7.0)
-        # Red is only for a failed check and a button that you cannot undo. Green text always uses the readable green.
+            for name in names[:-1]:  # Gray is gray: no lavender in the page, the cards, the lines or the text.
+                channels = rgb(theme[name])
+                self.assertLessEqual(max(channels) - min(channels), 12 / 255, name)
+            pairs = [(ink, paper, 6.3) for ink in ("--text", "--muted") for paper in ("--bg", "--surface", "--surface-2")]
+            pairs += [(ink, paper, 4.5) for ink in ("--faint", "--accent", "--green", "--yellow", "--orange", "--danger") for paper in ("--bg", "--surface")]
+            pairs += [("--accent-ink", "--accent", 4.5), ("--accent-ink", "--accent-hover", 4.5), ("--surface", "--text", 7), ("--surface", "--danger", 4.5), ("--tape-ink", "--tape", 7)]
+            # A status in a model button is on the soft gray. The word is bold, and its dot and its text say the same.
+            pairs += [(ink, "--surface-2", 4.4) for ink in ("--green", "--yellow", "--orange")]
+            # Borders of a choice and switches are not text.
+            pairs += [("--edge", "--surface", 3), ("--off", "--surface", 3), ("--knob", "--off", 3), ("--knob-on", "--accent", 3)]
+            for ink, paper, least in pairs:
+                self.assertGreaterEqual(contrast(rgb(theme[ink]), rgb(theme[paper])), least, f"{theme[ink]} {ink} on {paper}")
         rules = re.findall(r"([^{}]+)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", _DASHBOARD_CSS, flags=re.S))
-        self.assertEqual({s.strip() for s, body in rules if "var(--danger)" in body}, {".b-bad", ".checks .bad .i", ".btn-danger, .btn-danger:hover"})
-        self.assertEqual({s.strip() for s, body in rules if "color: var(--good);" in body}, {".status-strip .live .dot", ".st .dot", ".checks .i"})
+        def users(token: str) -> set[str]:
+            return {s.strip() for s, body in rules if f"var({token})" in body}
+        # Purple is only for what is active, for progress, and for the one main action. Red is only for a button that you cannot undo.
+        self.assertEqual(users("--accent"), {
+            ".btn-agent", '.stage-nav a[aria-current="true"], .stage-nav a[aria-current="true"]:hover', '.stage-nav a[aria-current="true"] .num', ".num.now, .sr.next .num", ".sr.next .sr-l",
+            ".node.now .nb", ".node.now .bx, .node.now .frame, .node.now .jail", '.switch[aria-checked="true"]', '[aria-checked="true"] > .radio',
+            '.routes[role="radiogroup"] .route.on', '.mode[aria-checked="true"]', ".bar i",
+        })
+        self.assertEqual(users("--danger"), {".btn-danger, .btn-danger:hover"})
+        # Green and yellow words are only a live status or the result of a check. A quiet tag has no color.
+        self.assertEqual(users("--green"), {".lv.green b"})
+        self.assertEqual(users("--green-dot"), {".lv.green .dot", ".dg-g"})
+        self.assertEqual(users("--yellow"), {".lv.yellow b", ".checks .maybe .i"})
+        self.assertRegex(_DASHBOARD_CSS, r"\n\.badge \{[^}]*background: var\(--surface-2\); color: var\(--muted\);")
+        self.assertRegex(_DASHBOARD_CSS, r"\.btn-primary \{ background: var\(--text\); color: var\(--surface\);")
+        for gone in ("--accent-soft", "--good", "--info", "--ask", "#3b1782", "#e3dbf6", "#eeeaf8", "#f7f5fc"):
+            self.assertNotIn(gone, _DASHBOARD_CSS)
         # The kinds of secrets are plain chips in the normal state.
         self._views(self.demo, "for (const t of ['Passwords', 'API keys', 'Encoded secrets', 'IBANs', 'National IDs', 'Cards']) assert.ok(stage1().includes('<span class=\"etag \">' + t + '</span>'), t);")
-        self.assertRegex(_DASHBOARD_CSS, r"\n\.etag \{[^}]*border-radius: 6px; background: var\(--surface-2\); \}")
+        self.assertRegex(_DASHBOARD_CSS, r"\n\.etag \{[^}]*border: 1px solid var\(--line\); border-radius: 6px; background: var\(--surface\); color: var\(--muted\); \}")
+
+    # A live status in some markup, as [tone, text], in page order.
+    STATUS = "const live = html => [...html.matchAll(/<span class=\"lv (\\w+)\"[^>]*><i class=\"dot\"><\\/i><span>(.*?)<\\/span><\\/span>/g)].map(m => [m[1], m[2].replace(/<[^>]*>/g, '')]);"
+
+    def test_a_live_status_is_a_dot_and_a_rule_is_a_quiet_tag(self) -> None:
+        page = render_dashboard_html([], **self.LIVE, control_state={
+            "settings": control_center.ControlCenterSettings.from_dict({"browser_interaction_mode": "read_only", "desktop_control_mode": "inspect", "local_chat_model": "gemma4:12b", "local_vision_model": "gemma4:12b"}).to_dict(),
+            "capabilities": {"browser_driver": {"available": True, "name": "Example Browser"}, "desktop_driver": {"available": False}},
+            "model_health": {k: {"status": "online"} for k in ("local_chat", "local_vision")},
+        })
+        self._views(
+            page,
+            self.STATUS,
+            "const tool = k => live(stage3().split('data-tool=').find(x => x.startsWith('\"' + k + '\"')));",
+            "assert.deepStrictEqual(tool('browser'), [['green', 'Live \u00b7 Example Browser'], ['green', 'Running \u00b7 gemma4:12b']]); assert.deepStrictEqual(tool('desktop')[1], ['orange', 'Permission needed \u00b7 macOS']);",
+            "assert.ok(/<circle class=\"dg-g\"[^>]*><\\/circle><text[^>]*>Browser: live</.test(mapSvg()) && /<circle class=\"dg-o\"[^>]*><\\/circle><text[^>]*>Desktop: needs OK</.test(mapSvg()));",
+            "assert.deepStrictEqual(live(configRail()), [['green', 'Local AI: running']]);",
+            "for (const [s, tone, text] of [['loading', 'yellow', 'Loading'], ['offline', 'orange', 'Not running'], ['', 'idle', 'Not checked yet']]) { C.model_health.local_vision.status = s; assert.deepStrictEqual(tool('image'), [[tone, text + ' \u00b7 gemma4:12b']]); }",
+            # What you set, and what always holds, never has a dot.
+            "for (const text of ['Always blocked', 'Always on', 'Full Sandbox', 'Recommended', 'Optional']) { const html = every(); assert.ok(new RegExp('<span class=\"badge b-\\\\w+\">(<svg.*?</svg>)?' + text + '</span>').test(html), text); assert.ok(!live(html).some(l => l[1].startsWith(text)), text); }",
+            "assert.ok(!/class=\"badge[^>]*>[^<]*<i class=\"dot\"/.test(every()));",
+        )
+
+    def test_each_detector_shows_if_it_is_there_and_if_it_works(self) -> None:
+        self._views(
+            self.demo,
+            self.STATUS,
+            "const det = id => live(stage1().split('data-item=').find(x => x.startsWith('\"' + id + '\"'))), both = () => [det('newmean'), det('gliner')];",
+            "assert.deepStrictEqual(both(), [[['green', 'Active']], [['green', 'Active']]]);",
+            # Off, but the check found it on the disk. In the setup too.
+            "C.settings.newmean_pii_enabled = false; C.settings.gliner_auto_learn_enabled = false; assert.deepStrictEqual(both(), [[['green', 'Installed']], [['green', 'Installed']]]);",
+            "C.settings.newmean_pii_enabled = true; C.settings.gliner_auto_learn_enabled = true; assert.ok(live(setupRows()).some(l => l[1] === 'Active'));",
+            # With auto-mask off nothing scans, so the page never says that a detector is active.
+            "C.settings.mask_third_party_details = false; assert.deepStrictEqual(both(), [[['green', 'Installed']], [['green', 'Installed']]]); C.settings.mask_third_party_details = true;",
+            # A scan from this page, or one that the gateway reports.
+            "U.busy.gliner = true; assert.deepStrictEqual(both(), [[['green', 'Active']], [['yellow', 'Scanning\u2026']]]); delete U.busy.gliner;",
+            "C.capabilities.gliner_learner.status = 'running'; assert.deepStrictEqual(det('gliner'), [['yellow', 'Scanning\u2026']]);",
+            "C.capabilities.ner_backends = { stdlib: true, newmean_pii: false, gliner: false }; C.capabilities.gliner_learner = {}; assert.deepStrictEqual(both(), [[['orange', 'Not installed']], [['orange', 'Not installed']]]);",
+            "assert.ok(stage1().includes('>Install 11 MB</button>') && stage1().includes('>Install ~1 GB</button>'));",
+        )
 
     def test_name_detectors_are_two_independent_switches(self) -> None:
         self._views(
@@ -748,21 +806,22 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self._actions(
             self._live(),
             *self.SYNC_JS,
+            self.STATUS,
             "const rows = m => { folders = { state: 'ready', items: [m, notes({ project_id: 'other' })], error: '' }; return { fold: folderBlock(m), dirs: setupRows().split('<ul class=\"dirs\">')[1].split('</ul>')[0], page: every() }; };",
             "const bar = html => /<div class=\"(bar[^\"]*)\" role=\"progressbar\" aria-label=\"Sync of notes\" aria-valuemin=\"0\" aria-valuemax=\"100\" aria-valuenow=\"(\\d+)\" aria-valuetext=\"([^\"]*)\"><i( style=\"width:\\d+%\")?><\\/i><\\/div>/.exec(html);",
-            "const shown = (m, cls, now, text, style) => { const r = rows(m); for (const html of [r.fold, r.dirs]) { const b = bar(html); assert.ok(b, html); assert.deepStrictEqual(b.slice(1), [cls, now, text, style]); assert.ok(html.includes('>' + text + '</span>'), html); assert.strictEqual(html.split('role=\"progressbar\"').length, 2); } return r; };",
-            "let r = shown(notes({ sync_progress: busy(620, 2064) }), 'bar at', '30', 'Syncing\u2026 620 / 2,064 \u00b7 30%', ' style=\"width:30%\"');",
+            "const shown = (m, cls, now, text, style) => { const r = rows(m); for (const html of [r.fold, r.dirs]) { const b = bar(html); assert.ok(b, html); assert.deepStrictEqual(b.slice(1), [cls, now, text, style]); assert.deepStrictEqual(live(html), [['yellow', text]]); assert.strictEqual(html.split('role=\"progressbar\"').length, 2); } return r; };",
+            "let r = shown(notes({ sync_progress: busy(620, 2064) }), 'bar at', '30', 'Syncing 30% \u00b7 620 / 2,064 files', ' style=\"width:30%\"');",
             # The rest of the row and of the page stays usable. Only this folder waits.
             "assert.ok(r.fold.includes('Sensitive <b>9</b>') && !/resync|unsync|disabled/.test(r.fold) && folderBlock(folders.items[1]).includes('>Resync</button>') && !/disabled/.test(folderBlock(folders.items[1])) && !/disabled/.test(addFolder('dash')));",
             "assert.ok(r.page.includes('You can go on with the next step.'));",
             "shown(notes({ sync_progress: busy(0, 0) }), 'bar', '0', 'Scanning folder\u2026', undefined);",
-            "shown(notes({ sync_progress: busy(2064, 2064, { phase: 'committing', percent: 99 }) }), 'bar at', '99', 'Finishing\u2026 2,064 / 2,064 \u00b7 99%', ' style=\"width:99%\"');",
+            "shown(notes({ sync_progress: busy(2064, 2064, { phase: 'committing', percent: 99 }) }), 'bar at', '99', 'Finishing 99% \u00b7 2,064 / 2,064 files', ' style=\"width:99%\"');",
             # Numbers outside the range never break the bar.
-            "shown(notes({ sync_progress: busy(9e9, 10, { percent: 5000 }) }), 'bar at', '100', 'Syncing\u2026 10 / 10 \u00b7 100%', ' style=\"width:100%\"');",
-            "shown(notes({ sync_progress: busy('<b>', 10, { percent: -5 }) }), 'bar at', '0', 'Syncing\u2026 0 / 10 \u00b7 0%', ' style=\"width:0%\"');",
+            "shown(notes({ sync_progress: busy(9e9, 10, { percent: 5000 }) }), 'bar at', '100', 'Syncing 100% \u00b7 10 / 10 files', ' style=\"width:100%\"');",
+            "shown(notes({ sync_progress: busy('<b>', 10, { percent: -5 }) }), 'bar at', '0', 'Syncing 0% \u00b7 0 / 10 files', ' style=\"width:0%\"');",
             # A new folder has no numbers yet. A folder at rest has no bar and no note.
             "assert.ok(!rows(notes({ last_sync_at: '', sync_progress: busy(1, 10) })).fold.includes('class=\"cnts\"'));",
-            "for (const p of [undefined, null, 'syncing', [], {}, busy(5, 5, { state: 'idle', phase: 'done', percent: 100 }), { state: '<img>' }]) { const r = rows(notes({ sync_progress: p })); assert.ok(!/progressbar|Retry|sync-t/.test(r.fold + r.dirs) && r.fold.includes('>Resync</button>'), JSON.stringify(p)); }",
+            "for (const p of [undefined, null, 'syncing', [], {}, busy(5, 5, { state: 'idle', phase: 'done', percent: 100 }), { state: '<img>' }]) { const r = rows(notes({ sync_progress: p })); assert.ok(!/progressbar|Retry|class=\"lv/.test(r.fold + r.dirs) && r.fold.includes('>Resync</button>'), JSON.stringify(p)); }",
             # An error is calm: one line in the same row, with a button that syncs again.
             "r = rows(notes({ sync_progress: busy(8, 10, { state: 'error', phase: 'error', error_code: 'mirror_onboard_io_error' }) }));",
             "for (const html of [r.fold, r.dirs]) assert.ok(html.includes('The sync stopped before it was done.') && html.includes('<code>mirror_onboard_io_error</code>') && html.includes('data-act=\"resync\" data-v=\"notes\">Retry</button>') && !/progressbar|>Resync</.test(html), html);",
@@ -834,7 +893,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             self._actions(
                 page,
                 *self.SYNC_JS,
-                "await loadFolders(); assert.ok(!/progressbar|sync-t|class=\"bar/.test(every())); U.busy.onboard = true; assert.ok(!/progressbar|class=\"bar/.test(every())); delete U.busy.onboard;",
+                "await loadFolders(); assert.ok(!/progressbar|Syncing|class=\"bar/.test(every())); U.busy.onboard = true; assert.ok(!/progressbar|class=\"bar/.test(every())); delete U.busy.onboard;",
                 "folders.items = [notes({ sync_progress: busy(1, 2) })]; poll(); await loadFolders(); assert.strictEqual(open(), 0); assert.strictEqual(sent.length, 0);",
             )
 
@@ -938,27 +997,28 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         settings = control_center.ControlCenterSettings.from_dict({"private_files_mode": "tee_or_zdr", "tee_provider": "tinfoil"}).to_dict()
         return render_dashboard_html([], **self.LIVE, control_state={"settings": settings, "model_health": health})
 
-    def test_a_connected_private_cloud_is_one_green_line(self) -> None:
+    def test_a_connected_private_cloud_is_one_live_status(self) -> None:
         self._views(
             self._tee_page(),
+            self.STATUS,
             "U.probed = true; const install = /curl -fsSL|chmod 600|data-act=\"provider\"/;",
             "for (const where of ['s2', 'setup']) {",
             " const html = () => privList(where), toggle = () => new RegExp('data-act=\"guide\" data-v=\"tee\\\\|' + where + '\" aria-expanded=\"(\\\\w+)\">Setup &amp; switch provider').exec(html())[1];",
-            " assert.ok(/<span class=\"badge b-good\"><svg.*?<\\/svg>Tinfoil connected \u00b7 gemma4-31b<\\/span>/.test(html()), html());",
+            " assert.deepStrictEqual(live(html())[0], ['green', 'Tinfoil connected \u00b7 gemma4-31b']);",
             " assert.ok(!install.test(html()) && !html().includes('data-guide')); assert.strictEqual(toggle(), 'false');",
             # The commands are one click away, with a check in the same place.
             " U.guide = 'tee|' + where; assert.ok(install.test(html()) && html().includes('data-act=\"teecheck\">Check again<')); assert.strictEqual(toggle(), 'true'); U.guide = ''; }",
             "assert.ok(ready('tee') && !every().includes('Sensitive files stay blocked') && setupRows().includes('only a Tinfoil enclave can read them'));",
             # The name of the model is only text, and it comes from the settings when the check has none.
-            "C.model_health.tee.model = '<img src=x>'; assert.ok(!privList('s2').includes('<img') && privList('s2').includes('connected \u00b7 &#60;img'));",
-            "C.model_health.tee.model = ''; C.settings.openweight_zdr_model = 'my-model'; assert.ok(privList('s2').includes('Tinfoil connected \u00b7 my-model'));",
-            "C.settings.openweight_zdr_model = ''; C.curated_tee_providers = { tinfoil: { default_model: 'gemma4-31b' } }; assert.ok(privList('s2').includes('Tinfoil connected \u00b7 gemma4-31b'));",
+            "C.model_health.tee.model = '<img src=x>'; assert.ok(!privList('s2').includes('<img') && live(privList('s2'))[0][1].startsWith('Tinfoil connected \u00b7 &#60;img'));",
+            "C.model_health.tee.model = ''; C.settings.openweight_zdr_model = 'my-model'; assert.ok(live(privList('s2'))[0][1] === 'Tinfoil connected \u00b7 my-model');",
+            "C.settings.openweight_zdr_model = ''; C.curated_tee_providers = { tinfoil: { default_model: 'gemma4-31b' } }; assert.ok(live(privList('s2'))[0][1] === 'Tinfoil connected \u00b7 gemma4-31b');",
             # An answer about another provider, or about OpenRouter, never counts as connected.
             "C.settings.tee_provider = 'maple'; assert.ok(!ready('tee') && !privList('s2').includes(' connected'));",
             "C.settings.tee_provider = 'openrouter_tee'; C.model_health.tee.provider = 'openrouter_tee'; assert.ok(!ready('tee') && !privList('s2').includes(' connected') && !shown('tee|s2'));",
         )
         # A preview has no check of its own, so the example check is enough.
-        self._views(self.demo, "assert.ok(!privList('s2').includes(' connected')); U.tee = 'ok|' + teeKey(); assert.ok(privList('s2').includes('Tinfoil connected \u00b7 gemma4-31b') && !privList('s2').includes('curl'));")
+        self._views(self.demo, self.STATUS, "assert.ok(!privList('s2').includes(' connected')); U.tee = 'ok|' + teeKey(); assert.ok(live(privList('s2'))[0][1] === 'Tinfoil connected \u00b7 gemma4-31b' && !privList('s2').includes('curl'));")
 
     def test_private_cloud_setup_opens_by_itself_only_when_a_part_is_missing(self) -> None:
         cases = (
@@ -1005,83 +1065,103 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "answer = path => /settings/.test(path) ? {} : { refuse: 'busy' }; FORMS.teeurl({ elements: { q: { value: 'http://127.0.0.1:4000/v1' } } }); await settled(); assert.ok(!teeHealth() && !ready('tee'));",
         )
 
+    def _desktop_page(self, **driver: object) -> str:
+        return self._live(capabilities={"desktop_driver": {"available": False, "screen_recording_granted": False, "accessibility_granted": True, "grant_target_name": "Python", "can_request_permission": True, **driver}})
+
     def test_desktop_permission_from_another_computer_has_steps_and_no_dead_button(self) -> None:
-        page = render_dashboard_html([], **self.LIVE, control_state={"settings": control_center.ControlCenterSettings().to_dict(), "capabilities": {"desktop_driver": {"available": False, "screen_recording_granted": True, "accessibility_granted": False, "grant_target_name": "Python", "can_request_permission": True}}})
-        steps = "Open System Settings on the host Mac (for example via Screen Sharing) \u2192 Privacy &#38; Security \u2192 turn on <b>Python</b> under Screen Recording and Accessibility, then select <b>Check again</b>."
+        page = self._desktop_page(screen_recording_granted=True, accessibility_granted=False)
+        steps = "Open System Settings \u2192 Privacy &#38; Security on the host Mac (for example via Screen Sharing), turn on <b>Python</b> under Screen Recording and Accessibility, then select <b>Check again</b> below."
         for host, remote in (("127.0.0.1", False), ("host.tailnet.example", True)):
             with self.subTest(host=host):
                 self._node(
                     f"const location = {{ hostname: {json.dumps(host)} }}, PAYLOAD = {json.dumps(json.dumps(_page_payload(page)))};",
                     "const document = { getElementById: () => ({ textContent: PAYLOAD }), querySelector: () => null };",
                     _js_block("var ICONS = {", "  // ---- Drawing."),
+                    self.STATUS,
                     f"const html = guideBox('perm'), remote = {json.dumps(remote)}; assert.strictEqual(REMOTE, remote);",
                     f"assert.strictEqual(html.includes({json.dumps(steps)}), remote, html);",
                     "assert.strictEqual(html.split('data-act=\"permit\"').length - 1, remote ? 0 : 1); assert.strictEqual(html.includes('Allow in macOS'), !remote); assert.ok(!/ disabled/.test(html));",
                     # Both show which permission is still missing, and both can check again.
-                    "assert.ok(html.includes('data-act=\"recheck\" data-v=\"perm\"') && /Screen Recording<\\/span><span class=\"badge b-good\"/.test(html)); assert.strictEqual(html.includes('Needed'), remote);",
-                    # Screen Recording is already granted here, so the macOS Screen Recording restart hint is omitted.
-                    "assert.ok(!html.includes('launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway') && !html.includes('After turning on Screen Recording'), html);",
+                    "assert.ok(html.includes('data-act=\"recheck\" data-v=\"perm\"')); assert.deepStrictEqual(live(html), [['green', 'Allowed']].concat(remote ? [['orange', 'Permission needed']] : []));",
+                    # No commands for the terminal, in the guide, on the page or in the setup.
+                    "C.capabilities.desktop_driver.screen_recording_granted = false; U.guide = 'perm|s3-desktop'; U.tools = true;",
+                    "for (const part of [guideBox('perm'), stage3(), setupRows()]) { assert.ok(part.includes('Allow Desktop Control in macOS')); assert.ok(!/launchctl|kickstart|quick restart/.test(part), part); } assert.ok(!guideBox('perm').includes('class=\"cmd\"'));",
                 )
+        self.assertNotRegex(_DASHBOARD_JS, "launchctl|kickstart")
 
-    def test_desktop_permission_screen_recording_restart_hint_renders_when_missing(self) -> None:
-        restart_cmd = "launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway"
-        page = render_dashboard_html(
-            [],
-            **self.LIVE,
-            control_state={
-                "settings": control_center.ControlCenterSettings().to_dict(),
-                "capabilities": {
-                    "desktop_driver": {
-                        "available": False,
-                        "screen_recording_granted": False,
-                        "accessibility_granted": False,
-                        "grant_target_name": "Python",
-                        "can_request_permission": True,
-                    }
-                },
-            },
-        )
-        for host, expected_where in (("127.0.0.1", "on this Mac"), ("host.tailnet.example", "on the host Mac")):
-            with self.subTest(host=host):
-                self._node(
-                    f"const location = {{ hostname: {json.dumps(host)} }}, PAYLOAD = {json.dumps(json.dumps(_page_payload(page)))};",
-                    "const document = { getElementById: () => ({ textContent: PAYLOAD }), querySelector: () => null };",
-                    _js_block("var ICONS = {", "  // ---- Drawing."),
-                    f"const expectedHint = 'After turning on Screen Recording, macOS needs a quick restart of Privacy Shield {expected_where} before <b>Check again</b> turns green.';",
-                    f"const restartCmd = {json.dumps(restart_cmd)};",
-                    # 1. Direct guideBox('perm') renders the hint, copyable in-place restart command chip, and Check again button.
-                    "const box = guideBox('perm');",
-                    "assert.ok(box.includes(expectedHint), box);",
-                    "assert.ok(box.includes('data-act=\"copy\" data-v=\"' + restartCmd + '\"'), box);",
-                    "assert.ok(!box.includes('privacy-kit service install'), box);",
-                    "assert.ok(box.indexOf(expectedHint) < box.indexOf(restartCmd) && box.indexOf(restartCmd) < box.indexOf('data-act=\"recheck\" data-v=\"perm\"'), box);",
-                    # 2. Both Stage 3 and Quick-start modal include the hint when opened.
-                    "U.guide = 'perm|s3-desktop'; const s3 = stage3(); assert.ok(s3.includes(expectedHint) && s3.includes(restartCmd), s3);",
-                    "U.guide = ''; U.tools = true; const modal = setupRows(); assert.ok(modal.includes(expectedHint) && modal.includes(restartCmd), modal);",
-                )
+    # The page around a check: short waits that a test can count, a page that can load again, and the two places that show the guide.
+    CHECK_JS = (
+        "const waits = [], real = setTimeout; global.setTimeout = (fn, ms) => ms >= 500 ? (waits.push(ms), real(fn, 0)) : real(fn, ms); let loadedAgain = 0; const store = {};",
+        "globalThis.location = { reload() { loadedAgain += 1; } }; globalThis.history = { replaceState: (a, b, to) => { store.hash = to; } }; globalThis.localStorage = { getItem: k => store[k], setItem: (k, v) => { store[k] = v; } };",
+        "const paths = () => sent.map(s => (s.body ? 'POST ' : 'GET ') + s.path.replace('/v1/control/', '')), driver = more => ({ body: { desktop_driver: Object.assign({ available: true, screen_recording_granted: true, accessibility_granted: true }, more) } });",
+        "const none = driver({ available: false, screen_recording_granted: false }), look = 'GET capabilities?refresh=1', check = async () => { sent.length = said.length = waits.length = 0; ACTS.recheck('perm'); await new Promise(done => real(done, 60)); };",
+        "const pill = () => live(stage3().split('data-tool=\"desktop\"')[1])[1]; U.guide = 'perm|s3-desktop';",
+    )
 
-        # 3. When desktop_driver.available is True (even with screen_recording_granted absent), the restart hint is omitted.
-        avail_page = render_dashboard_html(
-            [],
-            **self.LIVE,
-            control_state={
-                "settings": control_center.ControlCenterSettings().to_dict(),
-                "capabilities": {
-                    "desktop_driver": {
-                        "available": True,
-                        "grant_target_name": "Python",
-                    }
-                },
-            },
+    def test_check_again_waits_for_the_restart_and_turns_green(self) -> None:
+        self._actions(
+            self._desktop_page(),
+            self.STATUS,
+            *self.CHECK_JS,
+            # The gateway is away twice, and then it is back with the permission.
+            "let n = 0, during; answer = path => { if (/desktop.check/.test(path)) return { body: { ok: true, restarting: true, restart_required: true } }; if (/activity/.test(path)) return { body: { threads: [] } }; n += 1; if (n === 1) during = [pill(), guideBox('perm')]; return n < 3 ? { refuse: 'away', status: 502 } : driver(); };",
+            "assert.deepStrictEqual(pill(), ['orange', 'Permission needed \u00b7 macOS']); await check();",
+            "assert.deepStrictEqual(sent[0], { path: '/v1/control/desktop/check', body: {}, ok: true }); assert.deepStrictEqual(paths(), ['POST desktop/check', look, look, look, 'GET activity?limit=100']); assert.deepStrictEqual(waits, [700, 500, 500]);",
+            "assert.deepStrictEqual(during[0], ['yellow', 'Applying permission\u2026 \u00b7 macOS']); assert.ok(/role=\"status\"><i class=\"dot\"><\\/i><span><b>Applying permission\u2026/.test(during[1]) && /data-act=\"recheck\" data-v=\"perm\" disabled/.test(during[1]));",
+            "assert.deepStrictEqual(pill(), ['green', 'Allowed \u00b7 macOS']); assert.deepStrictEqual(said, ['Ready']); assert.ok(U.guide === '' && !Object.keys(U.busy).length && loadedAgain === 0);",
         )
-        self._node(
-            f"const location = {{ hostname: '127.0.0.1' }}, PAYLOAD = {json.dumps(json.dumps(_page_payload(avail_page)))};",
-            "const document = { getElementById: () => ({ textContent: PAYLOAD }), querySelector: () => null };",
-            _js_block("var ICONS = {", "  // ---- Drawing."),
-            f"const restartCmd = {json.dumps(restart_cmd)};",
-            "const box = guideBox('perm');",
-            "assert.ok(!box.includes(restartCmd) && !box.includes('After turning on Screen Recording'), box);",
+
+    def test_check_again_loads_the_page_again_when_the_restart_changed_the_token(self) -> None:
+        old = "{ refuse: 'Bad token', status: 403 }"
+        for where, refused in (("this Mac", "activity"), ("another computer", "activity|capabilities")):
+            for modal in (False, True):
+                with self.subTest(where=where, modal=modal):
+                    self._actions(
+                        self._desktop_page(),
+                        self.STATUS,
+                        *self.CHECK_JS,
+                        # The words of the gateway for an old token.
+                        "const plainFetch = fetch; fetch = (path, opts) => plainFetch(path, opts).then(r => r.status === 403 ? Object.assign(r, { json: () => Promise.resolve({ error: { message: 'Bad token', code: 'invalid_control_token' } }) }) : r);",
+                        f"U.modal = {json.dumps(modal)}; answer = path => /desktop.check/.test(path) ? {{ body: {{ restarting: true }} }} : /{refused}/.test(path) ? {old} : driver();",
+                        "await check(); assert.strictEqual(loadedAgain, 1); assert.ok(sent.length <= 3 && !U.notice); assert.deepStrictEqual(said, []);",
+                        f"assert.deepStrictEqual([store['privacy-shield-resume'], store.hash], {json.dumps(['setup', '#setup'] if modal else ['perm|s3-desktop', None])}.map(x => x === null ? undefined : x));",
+                    )
+        start = _DASHBOARD_JS[_DASHBOARD_JS.index("  // ---- Start ----"):]
+        self.assertIn('if (back) { kept("resume", "");', start)
+        self.assertLess(start.index('kept("resume")'), start.index("  render();\n"))
+
+    def test_check_again_stops_after_six_looks(self) -> None:
+        self._actions(
+            self._desktop_page(),
+            self.STATUS,
+            *self.CHECK_JS,
+            "answer = path => /desktop.check/.test(path) ? { body: { restarting: true } } : { refuse: 'away', status: 502 }; await check();",
+            "assert.strictEqual(paths().filter(p => p === look).length, 6); assert.deepStrictEqual(waits, [700, 500, 500, 500, 500, 500]);",
+            "assert.deepStrictEqual(said, ['Privacy Shield is still starting. Wait a moment, then select **Check again**.']); assert.ok(!U.perm && !Object.keys(U.busy).length && !/ disabled/.test(guideBox('perm'))); assert.deepStrictEqual(pill()[0], 'orange');",
+            # It came back, but without the permission: the guide stays open.
+            "answer = path => /desktop.check/.test(path) ? { body: { restarting: true } } : /activity/.test(path) ? { body: { threads: [] } } : none; await check();",
+            "assert.strictEqual(paths().filter(p => p === look).length, 6); assert.ok(/^Not found yet/.test(said[0]) && U.guide === 'perm|s3-desktop' && !U.perm);",
         )
+
+    def test_check_again_without_a_restart(self) -> None:
+        self._actions(
+            self._desktop_page(),
+            self.STATUS,
+            *self.CHECK_JS,
+            # Started by hand in a terminal: one plain sentence, and no green before the restart.
+            "answer = path => /desktop.check/.test(path) ? { body: { restarting: false, restart_required: true } } : driver(); await check(); const box = guideBox('perm');",
+            "assert.deepStrictEqual(paths(), ['POST desktop/check', look]); assert.ok(box.includes('Screen Recording is allowed \u2014 restart <code>privacy-kit serve</code> once to activate it.') && !/launchctl|class=\"cmd\"/.test(box)); assert.deepStrictEqual([said, waits, loadedAgain], [[], [], 0]);",
+            "assert.deepStrictEqual(live(box)[0], ['yellow', 'Restart needed']); assert.deepStrictEqual(pill(), ['yellow', 'Restart needed \u00b7 macOS']); assert.ok(!ready('perm'));",
+            # A new check forgets the old answer.
+            "answer = path => /desktop.check/.test(path) ? { body: { ok: true, restarting: false } } : driver(); await check(); assert.ok(ready('perm') && U.guide === ''); assert.deepStrictEqual(said, ['Ready']);",
+            # An older gateway only looks.
+            "for (const status of [404, 405]) { U.guide = 'perm|s3-desktop'; answer = path => /desktop.check/.test(path) ? { refuse: 'Not found', status } : none; await check(); assert.deepStrictEqual(paths(), ['POST desktop/check', look]); assert.ok(/^Not found yet/.test(said[0]) && !ready('perm') && U.guide); }",
+            # Any other error keeps its own words.
+            "answer = () => ({ refuse: 'Not from here', status: 403 }); await check(); assert.deepStrictEqual([paths(), said], [['POST desktop/check'], ['Not from here']]);",
+            # The other checks do not ask for a restart.
+            "answer = () => none; sent.length = 0; ACTS.recheck('browser'); await settled(); assert.deepStrictEqual(paths(), ['GET capabilities']);",
+        )
+        self._actions(self.demo, *self.CHECK_JS[:1], "ACTS.recheck('perm'); await new Promise(done => real(done, 30)); assert.deepStrictEqual([sent, said], [[], ['A preview cannot check your Mac.']]);")
 
     def test_a_message_stays_above_the_buttons_of_the_setup_dialog(self) -> None:
         self._node(
@@ -1300,7 +1380,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "assert.strictEqual(page.split('id=\"retention\"').length, 2); assert.ok(four.indexOf('Final Outbound Guard') < four.indexOf('id=\"retention\"'));",
             "assert.ok(page.trim().endsWith('</section>') && !/data-step=\"6\"|Minimal Cloud Data Retention/.test(page + setup));",
             "for (const part of [four, five]) {",
-            " assert.ok(part.includes('Cloud provider privacy<') && part.includes(retList()) && part.includes('>1 of 4 done<'));",
+            " assert.ok(part.includes('Cloud provider privacy<') && part.includes(retList()) && part.includes('<b>3 settings left</b>'));",
             " assert.strictEqual(part.split('data-act=\"retcheck\"').length, 2, 'one Recheck for all providers');",
             " const cut = part.indexOf('class=\"ret-more\"'), ids = t => [...t.matchAll(/class=\"ret\" data-key=\"ret-(\\w+)\"/g)].map(m => m[1]);",
             " assert.deepStrictEqual(ids(part.slice(0, cut)), ['claude', 'openai', 'google', 'openrouter']); assert.deepStrictEqual(ids(part.slice(cut)), ['cursor', 'grok']);",
@@ -1358,7 +1438,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             # A tool that you do not have needs no check.
             "retention().mine[0].cli_check.status = 'not_installed'; assert.deepStrictEqual([rows('claude').length, retention().done], [1, 2]);",
             "C.settings.cloud_retention_checked_providers = ['openrouter']; assert.ok(of('claude').startsWith('<div class=\"ret\"'));",
-            "C.settings.cloud_retention_checked_providers = ['claude', 'openai', 'google', 'openrouter']; assert.ok(!retReady() && retBadge().includes('3 of 4 done'));",
+            "C.settings.cloud_retention_checked_providers = ['claude', 'openai', 'google', 'openrouter']; assert.ok(!retReady() && retBadge().includes('1 setting left'));",
             "retention().mine[2].cli_check.status = 'verified'; assert.ok(retReady() && retBadge().includes('b-good') && retBadge().includes('All set') && !/Fix<|class=\"ck need\"/.test(retList()));",
             "assert.strictEqual(retList().split('class=\"ret-more\"')[0].split('<details class=\"ret\"').length, 5);",
         )
@@ -1395,8 +1475,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self._views(
             self.demo,
             *parts,
-            "assert.ok(box().startsWith('<g class=\"node\" role=\"link\" tabindex=\"0\"') && /aria-label=\"Go to Cloud provider privacy in stage 4\\.[^\"]*Cloud privacy: 1\\/3\\.\"/.test(box()));",
-            "assert.deepStrictEqual(lines(), ['Frontier (Masked)', 'sees stand-ins only', 'cloud privacy: 1/3']);",
+            "assert.ok(box().startsWith('<g class=\"node\" role=\"link\" tabindex=\"0\"') && /aria-label=\"Go to Cloud provider privacy in stage 4\\.[^\"]*Cloud privacy: 2 settings left\\.\"/.test(box()));",
+            "assert.deepStrictEqual(lines(), ['Frontier (Masked)', 'sees stand-ins only', '2 settings left']);",
             # The box and the drawing grow for the second line, so nothing is cut off.
             "const y = Number([...box().matchAll(/<text x=\"\\d+\" y=\"(\\d+)\"/g)].pop()[1]), r = /<rect class=\"bx \" x=\"\\d+\" y=\"(\\d+)\" width=\"\\d+\" height=\"(\\d+)\"/.exec(box()), low = Number(r[1]) + Number(r[2]);",
             "assert.ok(low - y >= 8, 'text too close to the edge'); assert.strictEqual(view(), '0 0 420 ' + (low + 8));",
@@ -1409,8 +1489,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             self._live_retention(("claude", "openai", "google", "openrouter")),
             *parts,
             # Your accounts are done, but two local tools still send telemetry: that is not "all set".
-            "assert.strictEqual(lines()[2], 'cloud privacy: 2/4'); retention().mine.forEach(p => { if (p.cli_check.supported) p.cli_check.status = 'verified'; });",
-            "assert.strictEqual(lines()[2], 'cloud privacy: all set');",
+            "assert.strictEqual(lines()[2], '2 settings left'); retention().mine.forEach(p => { if (p.cli_check.supported) p.cli_check.status = 'verified'; });",
+            "assert.strictEqual(lines()[2], 'cloud privacy: all set \u2713');",
         )
         # No providers, or a shared copy that hides them: the link stays, without a status.
         for page in (self._live_retention(connected=False), render_dashboard_html([])):
@@ -1465,10 +1545,10 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             self.demo,
             "for (const html of [setupRows().split('data-step=\"5\"')[1], stage4()]) {",
             " const buttons = html.match(/<button[^>]*data-act=\"ret[^>]*>/g); assert.strictEqual(buttons.length, 6);",
-            " for (const b of buttons) assert.ok(/ disabled>/.test(b), b); assert.ok(html.includes('1 of 3 done') && html.includes('This is an example')); }",
+            " for (const b of buttons) assert.ok(/ disabled>/.test(b), b); assert.ok(html.includes('2 settings left') && html.includes('This is an example')); }",
             # The example shows each state: a fix, a passing check, and a provider that is done.
             "assert.ok(/>Fix</.test(retList()) && retList().includes('Auto-checked') && retList().split('<details class=\"ret\"').length === 2);",
-            "ACTS.retdone('claude'); ACTS.retcheck(); ACTS.retfix('claude'); await settled(); assert.deepStrictEqual([sent, said], [[], []]); assert.ok(retBadge().includes('1 of 3 done'));",
+            "ACTS.retdone('claude'); ACTS.retcheck(); ACTS.retfix('claude'); await settled(); assert.deepStrictEqual([sent, said], [[], []]); assert.ok(retBadge().includes('2 settings left'));",
         )
         state = {"settings": {"cloud_retention_checked_providers": ["claude"]}, "cloud_retention": self._retention(("claude",)), "nested": {"Cloud_Retention": self._retention()}}
         self.assertEqual(_page_payload(render_dashboard_html([], **self.LIVE, control_state=state))["control_state"], state)
@@ -1483,7 +1563,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
                     self.assertEqual(status["schema_version"], "cloud_retention.v1")
                     self.assertEqual((status["connected_provider_ids"], status["providers"], set(status["summary"].values())), ([], [], {0}))
                 self.assertNotIn("local_cli_dir", page)
-                self._views(page, "for (const html of [setupRows(), stage4()]) assert.ok(html.includes('A shared copy does not show which AI providers you use.') && !/data-act=\"ret|Nothing to do| done<|All set/.test(html));")
+                self._views(page, "for (const html of [setupRows(), stage4()]) assert.ok(html.includes('A shared copy does not show which AI providers you use.') && !/data-act=\"ret|Nothing to do|settings? left|All set/.test(html));")
         # A demo that starts from a real state shows only the made-up providers.
         self.assertEqual(_page_payload(render_dashboard_html([], control_state=state, is_demo=True))["control_state"]["cloud_retention"], SYNTHETIC_DEMO_CLOUD_RETENTION)
 
@@ -1518,13 +1598,13 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
     def test_a_preview_never_calls_the_gateway(self) -> None:
         self.assertIn("var LIVE = Boolean(TOKEN && D.control_api_base);", _DASHBOARD_JS)
         # Each call is behind LIVE: in the same statement, or because the function stops first.
-        for name in ("loadFolders", "loadActivity", "loadHealth", "refresh"):
+        for name in ("loadFolders", "loadActivity", "loadHealth", "refresh", "checkDesktop"):
             body = _js_block(f"function {name}() {{", "\n  }\n")
             self.assertLess(body.index("if (!LIVE)"), body.index("request("), name)
         files = _js_block("function loadFiles(", "\n  }\n")
         self.assertLess(files.index("render(); return;\n    }"), files.index("request("))
         rest = _DASHBOARD_JS
-        for name in ("function request(path, body) {", "function loadFolders() {", "function loadActivity() {", "function loadHealth() {", "function refresh() {", "function loadFiles("):
+        for name in ("function request(path, body) {", "function loadFolders() {", "function loadActivity() {", "function loadHealth() {", "function refresh() {", "function checkDesktop() {", "function loadFiles("):
             rest = rest.replace(_js_block(name, "\n  }\n"), "")
         for line in rest.splitlines():
             if "request(" in line and not line.strip().startswith("//"):
