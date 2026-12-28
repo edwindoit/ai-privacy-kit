@@ -424,7 +424,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "const titles = [...html.matchAll(/<h3 id=\"sr-(\\d)\">([^<]+)</g)].map(m => m[2]);",
             "assert.deepStrictEqual(titles, ['Smart Name Masking', 'Folders &amp; Sensitive File Handling', 'Safe Tools', 'Safety Checks', 'Connect your agent']);",
             "assert.strictEqual(html.split('class=\"sr-l\"').length, 6); assert.strictEqual(html.split('class=\"sr-r\"').length, 6);",
-            # One step is the next one. Safe Tools is one decision, not five switches.
+            # One step is the next one. Safe Tools is one decision, not a list of switches.
             "assert.strictEqual(html.split('Do this next').length, 2);",
             "const three = html.slice(html.indexOf('data-step=\"3\"'), html.indexOf('data-step=\"4\"'));",
             "assert.ok(three.includes('Set up recommended Safe Tools (download local models)') && three.includes('Skip for now'));",
@@ -914,7 +914,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertEqual(offered["web_search_policy_mode"], [("off", "Off"), ("confirm_first", "Ask each time"), ("auto_minimize", "Auto")])
         self.assertEqual(offered["browser_interaction_mode"], [("off", "Off"), ("read_only", "View only"), ("interactive_confirm", "Click, ask first")])
         self.assertEqual(offered["desktop_control_mode"], [("off", "Off"), ("inspect", "View only"), ("interactive_confirm", "Use, ask first")])
-        self.assertEqual(re.findall(r', t: "([^"]+)"', block), ["Public Web Search", "Image & Screenshot Reader", "Safe Spreadsheets & Tables", "Browser Control", "Desktop Control"])
+        self.assertEqual(re.findall(r', t: "([^"]+)"', block), ["Public Web Search", "Image & Screenshot Reader", "Document & Archive Reader", "Safe Spreadsheets & Tables", "Browser Control", "Desktop Control"])
         cta = _js_block("safetools: function () {", "\n    },")
         self.assertIn('web_search_policy_mode: "auto_minimize", sandbox_prefer_deterministic_tables: true, browser_interaction_mode: "read_only", desktop_control_mode: "inspect"', cta)
         picks = {key: {v for v, _ in opts} for key, opts in offered.items()}
@@ -931,10 +931,30 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
                 self.assertEqual(saved[key], value, key)
         self._views(
             self.demo,
-            "const five = stage3(); assert.strictEqual(five.split('data-tool=').length, 6);",
-            "assert.strictEqual(five.split('Safety rule:').length, 3);",
+            "const six = stage3(); assert.strictEqual(six.split('data-tool=').length, 7);",
+            "assert.strictEqual(six.split('Safety rule:').length, 3);",
             # A mode that only the command line can set is still shown as it is.
             "C.settings.browser_interaction_mode = 'interactive_auto'; assert.ok(/data-v=\"interactive_auto\"[^>]*aria-pressed=\"true\"/.test(stage3()));",
+        )
+
+    def test_document_reader_is_always_on_except_in_lockdown(self) -> None:
+        self._views(
+            self.demo,
+            self.STATUS,
+            "const card = k => clean(k, '<div data-tool=' + stage3().split('data-tool=').find(x => x.startsWith('\"' + k + '\"'))), count = () => /(\\d) of 6 on/.exec(mapSvg())[1];",
+            "Object.assign(C.settings, { lockdown: false, web_search_policy_mode: 'auto_minimize', enable_ocr_fallback: true, sandbox_prefer_deterministic_tables: true, browser_interaction_mode: 'read_only', desktop_control_mode: 'inspect' });",
+            "const on = card('docs'); assert.ok(on.includes('Document &#38; Archive Reader') && /<span class=\"badge b-good\">(<svg.*?<\\/svg>)?Always on<\\/span>/.test(on));",
+            "for (const ext of ['.pdf', '.docx', '.pptx', '.odt', '.odp', '.rtf', '.eml', '.zip', '.tar.gz']) assert.ok(on.includes(ext), ext);",
+            "assert.ok(on.includes(ON_HOST) && on.includes('masked before cloud AI sees them') && on.includes('scanned PDFs'));",
+            "assert.strictEqual(count(), '6'); assert.ok(!stage3().includes('class=\"tool off\" data-tool=\"docs\"'));",
+            "assert.ok(card('sheets').includes('for CSV, TSV, Excel, ODS, and read-only SQLite tables. Cloud AI sees only column structure and synthetic sample rows.'));",
+            "const three = setupRows(); assert.ok(three.includes('six safe replacements') && three.includes('Documents &#38; archives, masked locally'));",
+            # Lockdown turns the reader off in the gateway, so the row says so.
+            "C.settings.lockdown = true; const off = card('docs');",
+            "assert.ok(/<span class=\"badge b-off\">(<svg.*?<\\/svg>)?Off in Lockdown<\\/span>/.test(off) && !off.includes('Always on'));",
+            "assert.strictEqual(count(), '5'); assert.ok(stage3().includes('class=\"tool off\" data-tool=\"docs\"'));",
+            # A rule, not a choice: no switch, no button, and no live dot in either state.
+            "for (const html of [on, off]) assert.ok(!/data-act|<button|class=\"seg|role=\"switch\"/.test(html) && !live(html).length);",
         )
 
     def test_image_reader_switch_never_clears_the_vision_model_address(self) -> None:
@@ -949,7 +969,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             f"assert.strictEqual(cfg('local_vision_url'), {json.dumps(address)});",
             # Off stops only the offline text recognition. The model keeps its status and setup, and the text says so.
             "assert.ok(/data-v=\"off\"[^>]*aria-pressed=\"true\"/.test(card()) && card().includes('The vision model still reads images.') && card().includes('my-vision') && card().includes('Running'));",
-            "assert.ok(ready('vision') && !missing(TOOLS[3]).includes('vision') && !missing(TOOLS[4]).includes('vision'));",
+            "assert.ok(ready('vision') && !missing(TOOLS[4]).includes('vision') && !missing(TOOLS[5]).includes('vision'));",
             "C.model_health.local_vision.status = 'offline'; assert.ok(card().includes('only when the vision model runs'));",
             "U.guide = 'vision|s3-image'; assert.ok(card().includes('data-form=\"endpoint:vision\"'));",
             "await press('on'); assert.deepStrictEqual(sent[1].body, { enable_ocr_fallback: true });",

@@ -1964,7 +1964,7 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .tool-i { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px; background: var(--surface-2); color: var(--muted); }
 .tool-h { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; min-height: 34px; } .tool-h h3 { margin-right: 2px; } .tool .d { margin-top: -4px; } .tool.off .eng { color: var(--muted); }
 .rule { display: flex; align-items: flex-start; gap: 7px; margin-top: 4px; font-size: 13px; color: var(--muted); } .rule .i { width: 14px; height: 14px; margin-top: 3px; }
-.tool .seg { margin-top: 1px; } .tool-x { grid-column: 2 / -1; } .tool-p { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 5px 0 2px; } .tool-x .d { margin-top: 2px; }
+.tool .seg { margin-top: 1px; } .tool > .badge { margin-top: 7px; } .tool-x { grid-column: 2 / -1; } .tool-p { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 5px 0 2px; } .tool-x .d { margin-top: 2px; }
 .lead { font-size: 13.5px; color: var(--text); } .setup .lead { margin: 0 0 8px; } .stage-body > .lead { padding: 1px 0 10px; }
 
 /* Guided setup and commands */
@@ -2083,7 +2083,7 @@ dialog.askbox { width: min(460px, calc(100vw - 28px)); padding: 18px 20px 16px; 
   .header-actions { width: 100%; } .header-actions .btn-agent { flex: 1 1 auto; }
   .setup-h { flex-wrap: wrap; padding: 11px 10px 9px 14px; } .setup-h > .i { display: none; } .setup-h h2 { margin-right: auto; } #setup-sum { order: 2; flex: 1 1 100%; } .setup-h .btn-agent { order: 3; flex: 1 1 100%; } .sr-l, .sr-r { padding-left: 14px; padding-right: 14px; } .setup-f { padding: 10px 14px; } .setup-f > * { flex: 1 1 auto; }
   .ttl > h3 { max-width: calc(100% - 26px); } .ex, .tl, .fields, .cnts { grid-template-columns: minmax(0, 1fr); }
-  .tool { grid-template-columns: 34px minmax(0, 1fr); } .tool > .seg, .tool-x { grid-column: 1 / -1; } .tool > .seg { margin-top: 7px; }
+  .tool { grid-template-columns: 34px minmax(0, 1fr); } .tool > .seg, .tool-x { grid-column: 1 / -1; } .tool > .seg { margin-top: 7px; } .tool > .badge { grid-column: 2; justify-self: start; }
   .route { grid-template-columns: minmax(0, 1fr); } .route-s { padding-bottom: 2px; } .route > .seg, .route > .btn, .route > .eng { justify-self: start; margin: 0 0 9px 32px; } .route > .eng { margin-left: 26px; } .need-s { justify-content: flex-start; }
   .lv { white-space: normal; } .dirs .d.sync { margin-left: 24px; }
   .row.stackable { grid-template-columns: minmax(0, 1fr); } .row.stackable > .seg { width: 100%; flex-wrap: wrap; }
@@ -2454,16 +2454,17 @@ _DASHBOARD_JS = r"""
       row({ ico: "filelock", t: "Sensitive file handling", b: badge("main", plural(totalPrivate(), "sensitive file", "sensitive files")), d: privReady() ? "Health, tax, banking, and legal files never go to regular cloud AI, not even masked." : PRIV_BLOCKED, full: privList("s2") });
   }
 
-  // ---- Safe Tools: five rows with the same shape ----
+  // ---- Safe Tools: six rows with the same shape. A row without `opts` has no switch, only a quiet tag. ----
   var TOOLS_WHY = "Inside the sandbox, your AI cannot use your regular internet or MCP tools\u2014those could leak your files or cookies. Pick which privacy-checked replacements to give it instead.";
   var TOOLS = [
     { k: "web", ico: "find", t: "Public Web Search", set: "web_search_policy_mode", opts: [["off", "Off", "off"], ["confirm_first", "Ask each time", "ask"], ["auto_minimize", "Auto"]], pills: [], needs: [], keeps: "web search" },
     { k: "image", ico: "image", t: "Image & Screenshot Reader", set: "enable_ocr_fallback", opts: ONOFF, pills: ["vision"], needs: [], keeps: "image reading" },
+    { k: "docs", ico: "note", t: "Document & Archive Reader", pills: [], needs: [], keeps: "document reading" },
     { k: "sheets", ico: "table", t: "Safe Spreadsheets & Tables", set: "sandbox_prefer_deterministic_tables", opts: ONOFF, pills: [], needs: [], keeps: "spreadsheets" },
     { k: "browser", ico: "web", t: "Browser Control", set: "browser_interaction_mode", opts: [["off", "Off", "off"], ["read_only", "View only"], ["interactive_confirm", "Click, ask first", "ask"]], pills: ["browser", "eyes"], needs: ["browser", "vision"] },
     { k: "desktop", ico: "desk", t: "Desktop Control", set: "desktop_control_mode", opts: [["off", "Off", "off"], ["inspect", "View only"], ["interactive_confirm", "Use, ask first", "ask"]], pills: ["vision", "perm"], needs: ["perm", "vision"] }
   ];
-  function toolNow(t) { return t.k === "image" ? (cfg(t.set) === true ? "on" : "off") : t.k === "sheets" ? (cfg(t.set) !== false ? "on" : "off") : cfg(t.set) || "off"; }
+  function toolNow(t) { return t.k === "docs" ? (cfg("lockdown") === true ? "off" : "on") : t.k === "image" ? (cfg(t.set) === true ? "on" : "off") : t.k === "sheets" ? (cfg(t.set) !== false ? "on" : "off") : cfg(t.set) || "off"; }
   function toolsOn() { return TOOLS.filter(function (t) { return toolNow(t) !== "off"; }); }
   function missing(t) { return toolNow(t) === "off" ? [] : t.needs.filter(function (n) { return !ready(n); }); }
   function toolText(t) {
@@ -2471,7 +2472,8 @@ _DASHBOARD_JS = r"""
     if (t.k === "web") return "Searches and reads public pages logged-out, with no cookies or accounts. " + (now === "off" ? "Now off." : now === "confirm_first" ? "You see each cleaned query and approve it first." : "Private details leave each query first, then the search runs.");
     // The switch is only for offline text recognition (OCR). The vision model has its own status and setup next to it.
     if (t.k === "image") return "Reads images and screenshots " + ON_HOST + ", before anything reaches cloud AI. " + (now === "on" ? ready("vision") ? "The vision model reads them, and offline text recognition (OCR) is the backup." : "Offline text recognition (OCR) works now. The vision model also understands pictures." : "Offline text recognition (OCR) is off. " + (ready("vision") ? "The vision model still reads images." : "Images are read only when the vision model runs."));
-    if (t.k === "sheets") return "Runs SQL " + ON_HOST + " for CSV, Excel, and tables. Cloud AI sees only column structure and synthetic sample rows.";
+    if (t.k === "docs") return "Reads .pdf, .docx, .pptx, .odt, .odp, .rtf, and .eml files, and .zip and .tar.gz archives, " + ON_HOST + ". Private details are masked before cloud AI sees them. For scanned PDFs, it uses the vision model or OCR of the Image Reader.";
+    if (t.k === "sheets") return "Runs SQL " + ON_HOST + " for CSV, TSV, Excel, ODS, and read-only SQLite tables. Cloud AI sees only column structure and synthetic sample rows.";
     if (t.k === "browser") return "Lets your local model view or click websites.";
     return "Lets your local model view or use the Mac apps you allow.";
   }
@@ -2480,9 +2482,9 @@ _DASHBOARD_JS = r"""
     desktop: "Your folders disconnect while Desktop Control runs. Password managers, Terminal, and Finder stay blocked."
   };
   function stage3() {
-    return '<p class="lead">' + escHtml(TOOLS_WHY) + "</p>" + (cfg("lockdown") === true ? note("ask", "lock", "Lock all prompts is on, so web, browser, and desktop tools stay off. You can change that in Advanced.") : "") + TOOLS.map(function (t) {
-      var where = "s3-" + t.k, now = toolNow(t), opts = now === "interactive_auto" ? t.opts.concat([["interactive_auto", "Automatic", "ask"]]) : t.opts;
-      return '<div class="tool' + (now === "off" ? " off" : "") + '" data-tool="' + t.k + '"><span class="tool-i">' + ic(t.ico) + '</span><div><div class="tool-h"><h3>' + escHtml(t.t) + '</h3></div><div class="d">' + escHtml(toolText(t)) + "</div>" + errorOf(t.set) + "</div>" + seg(t.t, "set:" + t.set, now, opts) +
+    return '<p class="lead">' + escHtml(TOOLS_WHY) + "</p>" + (cfg("lockdown") === true ? note("ask", "lock", "Lock all prompts is on, so web, document, browser, and desktop tools stay off. You can change that in Advanced.") : "") + TOOLS.map(function (t) {
+      var where = "s3-" + t.k, now = toolNow(t), opts = !t.opts ? null : now === "interactive_auto" ? t.opts.concat([["interactive_auto", "Automatic", "ask"]]) : t.opts;
+      return '<div class="tool' + (now === "off" ? " off" : "") + '" data-tool="' + t.k + '"><span class="tool-i">' + ic(t.ico) + '</span><div><div class="tool-h"><h3>' + escHtml(t.t) + '</h3></div><div class="d">' + escHtml(toolText(t)) + "</div>" + (t.set ? errorOf(t.set) : "") + "</div>" + (opts ? seg(t.t, "set:" + t.set, now, opts) : now === "off" ? badge("off", "Off in Lockdown", "lock") : badge("good", "Always on", "lock")) +
         (t.pills.length ? '<div class="tool-x"><div class="tool-p">' + t.pills.map(function (p) { return pill(p, where); }).join("") + "</div>" + ["vision", "browser", "perm"].map(function (g) { return guide(g, where); }).join("") + (RULES[t.k] ? '<div class="rule">' + ic("shield") + "<span><b>Safety rule:</b> " + RULES[t.k] + "</span></div>" : "") + "</div>" : "") + "</div>";
     }).join("");
   }
@@ -2631,7 +2633,7 @@ _DASHBOARD_JS = r"""
       node(4, "Your AI agent in an offline sandbox, then the Final Outbound Guard",
         R([20, 306, 380, 110], "jail", 12) + G("box", 54, 313, 16, "b") + T(75, 326, "j", "Full Sandbox, offline") + T(236, 326, "x", "\u2715 internet") + B([30, 338, 196, 66], "term", "Your AI agent", ["works on a masked copy", cfg("sandbox_allow_subagents") !== false ? "subagents allowed" : "no subagents"], 0) + N(4, [20, 306]) +
         B([20, 456, 96, 56], "user", "You", ["your prompt"], 0) + B([164, 456, 236, 84], "gate", "Final Outbound Guard", ["last check " + ON_HOST, "blocks any surviving secret", "always on"], 0) + out) +
-      node(3, count + " of 5 on", B([238, 74, 162, 104], "plug", "Safe Tools", [], 3) + T(390, 96, "s", waiting ? count - waiting + " ready" : count + " on", "end") + TOOLS.map(function (t, i) { return G(t.ico, 250 + i * 29, 103, 18, toolNow(t) === "off" || missing(t).length ? "o" : "m"); }).join("") + T(250, 139, "s", "Web: " + web) + L(250, 154, hand(3, "Browser")) + L(250, 169, hand(4, "Desktop")) + B([236, 338, 154, 66], "plug", "Tool results", ["local or logged-out,", "then masked"], 0)) +
+      node(3, count + " of " + TOOLS.length + " on", B([238, 74, 162, 104], "plug", "Safe Tools", [], 3) + T(390, 96, "s", waiting ? count - waiting + " ready" : count + " on", "end") + TOOLS.map(function (t, i) { return G(t.ico, 250 + i * 24, 103, 18, toolNow(t) === "off" || missing(t).length ? "o" : "m"); }).join("") + T(250, 139, "s", "Web: " + web) + L(250, 154, hand(4, "Browser")) + L(250, 169, hand(5, "Desktop")) + B([236, 338, 154, 66], "plug", "Tool results", ["local or logged-out,", "then masked"], 0)) +
       node(5, "Safety scan " + (scanOn() ? "on" : "off"), B([20, 208, 170, 70], "loop", "Review & Apply", edits ? ["you approve first", "safety scan: " + (scanOn() ? "On" : "Off")] : ["read-only mode", "no edits"], 5)) + front +
       T(20, 539, "s", "Outside " + THIS_MAC) +
       wire("copy", "M208 178V335", [224, 232, "masked copy"], [208, 228, "shield"]) + wire("conn", "M350 178V335", [334, 264, "masked", "end"], [350, 260, "shield"]) +
@@ -2663,7 +2665,7 @@ _DASHBOARD_JS = r"""
       return ['<span class="hl">' + p[1] + "</span>", hit ? '<span class="tok">' + p[2] + "</span>" : '<span class="leak">' + p[1] + "</span>"];
     });
   }
-  function recommended() { return cfg("web_search_policy_mode") !== "off" && cfg("sandbox_prefer_deterministic_tables") !== false && toolNow(TOOLS[3]) !== "off" && toolNow(TOOLS[4]) !== "off"; }
+  function recommended() { return cfg("web_search_policy_mode") !== "off" && cfg("sandbox_prefer_deterministic_tables") !== false && toolNow(TOOLS[4]) !== "off" && toolNow(TOOLS[5]) !== "off"; }
   function toolGaps() { return ["browser", "vision", "perm"].filter(function (g) { return !ready(g); }); }
   function stepsDone() { return [finds(), folders.items.length > 0 && privReady(), U.skip || (recommended() && !toolGaps().length), scanOn(), Boolean(lastSeen()) && retReady()]; }
   // "Skip for now" lets you go on, but it is not the same as set up.
@@ -2694,9 +2696,9 @@ _DASHBOARD_JS = r"""
     }).join("") + (folders.items.length > 6 ? '<li><span class="d">and ' + (folders.items.length - 6) + " more</span></li>" : "") + "</ul>" + (dirs.some(syncing) ? '<div class="d">This runs in the background. You can go on with the next step.</div>' : "") : "";
     var two = found + (folders.state === "off" ? folderNote() : folders.items.length && U.adding !== "modal" ? addFolder("modal") : '<form class="add-form" data-form="folder"><input class="line-in" type="text" name="q" autocomplete="off" spellcheck="false" placeholder="~/Projects/my-folder" aria-label="Folder path"' + (U.busy.onboard ? " disabled" : "") + '><button type="submit" class="btn-primary"' + (U.busy.onboard ? " disabled" : "") + ">" + (U.busy.onboard ? "Scanning\u2026" : "Add folder") + "</button></form>") + errorOf("folder") +
       '<div class="mini"><b>Sensitive file handling</b><span>Health, tax, banking, and legal files are found for you.</span></div>' + privList("setup");
-    var gaps = toolGaps(), on = toolsOn(), clicks = cfg("browser_interaction_mode") === "interactive_confirm" || cfg("desktop_control_mode") === "interactive_confirm", hands = toolNow(TOOLS[3]) !== "off" || toolNow(TOOLS[4]) !== "off";
+    var gaps = toolGaps(), on = toolsOn(), clicks = cfg("browser_interaction_mode") === "interactive_confirm" || cfg("desktop_control_mode") === "interactive_confirm", hands = toolNow(TOOLS[4]) !== "off" || toolNow(TOOLS[5]) !== "off";
     var keeps = on.filter(function (t) { return t.keeps; }).map(function (t) { return t.keeps; }).concat(hands ? [clicks ? "local viewing and clicking" : "local viewing"] : []);
-    var three = '<p class="lead">The sandbox cuts off your regular internet and MCP tools, so they cannot leak your files. These five safe replacements take their place:</p><ul class="tl">' + [["find", "Web search, logged-out"], ["image", "Images, read " + ON_HOST], ["table", "Spreadsheets, local SQL"], ["web", "Websites, view only"], ["desk", "Mac apps, view only"]].map(function (t) { return "<li>" + ic(t[0]) + "<span>" + t[1] + "</span></li>"; }).join("") + "</ul>" +
+    var three = '<p class="lead">The sandbox cuts off your regular internet and MCP tools, so they cannot leak your files. These six safe replacements take their place:</p><ul class="tl">' + [["find", "Web search, logged-out"], ["image", "Images, read " + ON_HOST], ["note", "Documents & archives, masked locally"], ["table", "Spreadsheets, local SQL"], ["web", "Websites, view only"], ["desk", "Mac apps, view only"]].map(function (t) { return "<li>" + ic(t[0]) + "<span>" + escHtml(t[1]) + "</span></li>"; }).join("") + "</ul>" +
       (recommended() ? '<div class="do"><b>Recommended Safe Tools are on</b>' + (gaps.length && !U.tools ? '<button type="button" class="btn-primary cta"' + act("safetools") + ">Finish local setup (" + gaps.length + ")</button>" : "") + "</div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("safetools") + (cfg("lockdown") === true ? " disabled" : "") + ">Set up recommended Safe Tools (download local models)</button>" + (U.skip ? "" : '<button type="button" class="btn-quiet"' + act("skiptools") + ">Skip for now</button>") + "</div>") +
       (U.tools ? gaps.length ? gaps.map(function (g) { return guideBox(g); }).join("") : note("good", "check", "All local parts are ready.") : "");
     var four = '<div class="do">' + (scanOn() ? "<b>On, automatic</b>" : badge("off", "Model scan off") + '<button type="button" class="btn-primary cta"' + act("scan", "on") + ">Turn on</button>") + '</div><div class="d">' + rich(tee ? "Nothing to choose here. Instant local risk rules always run. The model scan uses only Local AI " + ON_HOST + ", so your edits never go to the enclave." : "Nothing to choose here. It uses the Local AI from Step 2, and instant local risk rules always run.") + "</div>";
