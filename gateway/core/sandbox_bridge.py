@@ -125,6 +125,7 @@ from .telemetry import (
 from .tee_subagent import (
     AI_PRIVACY_KIT_SEALED_TEE_REQUEST_FILE_ENV,
     LoadedLocalFile,
+    SEALED_TEE_REQUEST_FILENAME,
     SealedBackendConfig,
     TeeSubagentError,
     build_enclave_messages,
@@ -2750,19 +2751,33 @@ def _record_bridge_telemetry(
         merged_counts[k] = merged_counts.get(k, 0) + int(v)
 
     tier = Tier.TIER_3A_AIRLOCK if outcome == "ok" else Tier.TIER_1_LOCAL
-    decision = RoutingDecision(
-        tier=tier,
-        preset=Preset.SAFE_FRONTIER,
-        reason=(
+    if cli == "tee":
+        reason_text = (
+            "Routed request through Private Cloud AI (TEE) enclave."
+            if outcome == "ok"
+            else f"Private Cloud AI (TEE) enclave request stopped ({error_code or outcome})."
+        )
+        leaves_summary = (
+            "Zero bytes left this machine; blocked before Private Cloud AI (TEE) dispatch."
+            if bytes_outbound <= 0
+            else f"Sent {bytes_outbound} byte(s) to Private Cloud AI (TEE) enclave (Tier-0 secrets redacted)."
+        )
+    else:
+        reason_text = (
             f"Sandboxed {cli} CLI turn completed."
             if outcome == "ok"
             else f"Sandboxed {cli} CLI turn stopped ({error_code or outcome})."
-        ),
-        leaves_machine_summary=(
+        )
+        leaves_summary = (
             "Zero bytes left this machine; blocked before sandbox launch."
             if bytes_outbound <= 0
             else f"Sent {bytes_outbound} masked byte(s) to sandboxed {cli} CLI."
-        ),
+        )
+    decision = RoutingDecision(
+        tier=tier,
+        preset=Preset.SAFE_FRONTIER,
+        reason=reason_text,
+        leaves_machine_summary=leaves_summary,
         fallback_policy="none",
         estimated_max_cost_usd=0.0,
         detected_sensitivity=SensitivityLevel.HIGH if items_protected > 0 else SensitivityLevel.MEDIUM,
@@ -2819,7 +2834,13 @@ def _record_bridge_telemetry(
         )
 
     if shield_event_log is not None:
-        if outcome == "ok":
+        if cli == "tee":
+            ev_summary = (
+                "Routed request through Private Cloud AI (TEE) enclave"
+                if outcome == "ok"
+                else f"Private Cloud AI (TEE) enclave request stopped ({error_code or outcome}); 0 bytes sent"
+            )
+        elif outcome == "ok":
             ev_summary = (
                 f"Sandboxed {cli} protected {items_protected} item(s) "
                 f"({reversibly_masked} masked, {permanently_removed} removed)"
@@ -3257,7 +3278,7 @@ class SandboxBridgeHandler:
 
         # Host-only ephemeral dropbox inside `session_dir` (never mounted into Seatbelt
         # mirror or workspace paths) passed strictly to host-side MCP server env.
-        sealed_tee_request_file = session_dir / "sealed_tee_requests.jsonl"
+        sealed_tee_request_file = session_dir / SEALED_TEE_REQUEST_FILENAME
         mcp_env = {
             **mcp_env,
             AI_PRIVACY_KIT_SEALED_TEE_REQUEST_FILE_ENV: str(sealed_tee_request_file),
@@ -3861,17 +3882,27 @@ class SandboxBridgeHandler:
                 error_code=exc.error_code,
             ) from exc
 
-        answer = str(resp.get("content") or "").strip()
-        prompt_tokens = int(resp.get("prompt_tokens") or 0)
-        completion_tokens = int(resp.get("completion_tokens") or 0)
-        bytes_sent = int(resp.get("bytes_sent") or len(json.dumps(enclave_messages, ensure_ascii=False).encode("utf-8")))
+        def _safe_nonneg_int(raw_val: Any, default: int = 0) -> int:
+            if isinstance(raw_val, bool) or raw_val is None:
+                return default
+            try:
+                return max(0, int(raw_val))
+            except (TypeError, ValueError):
+                return default
 
-        if loaded_files:
-            paths_md = ", ".join(f"`{f.real_relpath}`" for f in loaded_files)
-            header_line = f"**Private Cloud AI ({backend.engine_label})** · *Read {len(loaded_files)} local file(s): {paths_md}*"
-        else:
-            header_line = f"**Private Cloud AI ({backend.engine_label})** · *No matching local files read*"
-        final_text = f"{header_line}\n\n{answer}" if answer else header_line
+        answer = str(resp.get("content") or "").strip()
+        prompt_tokens = _safe_nonneg_int(resp.get("prompt_tokens"), 0)
+        completion_tokens = _safe_nonneg_int(resp.get("completion_tokens"), 0)
+        default_bytes_sent = len(json.dumps(enclave_messages, ensure_ascii=False).encode("utf-8"))
+        bytes_sent = _safe_nonneg_int(resp.get("bytes_sent"), default_bytes_sent) or default_bytes_sent
+
+        final_text = format_sealed_tee_section(
+            engine_label=backend.engine_label,
+            answer_text=answer,
+            file_paths=[f.real_relpath for f in loaded_files],
+            status_note="" if loaded_files else "No matching local files read",
+            include_divider=False,
+        )
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:20]}"
         created_ts = int(time.time())

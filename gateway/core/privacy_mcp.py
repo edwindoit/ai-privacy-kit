@@ -154,6 +154,7 @@ from .tee_subagent import (
     MAX_TEE_REQUEST_PROJECT_ID_CHARS,
     TeeSubagentError,
     append_sealed_tee_request,
+    validate_sealed_tee_request_args,
 )
 from .vision_reader import (
     DEFAULT_VISION_PROMPT,
@@ -9254,86 +9255,19 @@ class PrivacyMcpHandlers:
                 settings=settings, collector=collector,
             )
 
-        raw_question = args.get("question")
-        if not isinstance(raw_question, str) or not raw_question.strip():
+        try:
+            validated_req = validate_sealed_tee_request_args(
+                args.get("question"),
+                project_id=args.get("project_id", ""),
+                paths=args.get("paths"),
+            )
+        except ContractValidationError as exc:
             return self._safe_policy_error(
                 "ask_private_files", "sandbox", "invalid_params",
-                "ask_private_files requires a non-empty string 'question'.",
-                "Provide a concise question to queue for the user's sealed Private Cloud AI subagent.",
+                str(exc),
+                "Provide valid ask_private_files parameters.",
                 settings=settings, collector=collector,
             )
-        clean_question = raw_question.strip()
-        if len(clean_question) > MAX_TEE_QUESTION_CHARS:
-            return self._safe_policy_error(
-                "ask_private_files", "sandbox", "invalid_params",
-                f"question exceeds maximum length of {MAX_TEE_QUESTION_CHARS} characters.",
-                "Shorten the question to 2000 characters or fewer.",
-                settings=settings, collector=collector,
-            )
-        if "\x00" in clean_question:
-            return self._safe_policy_error(
-                "ask_private_files", "sandbox", "invalid_params",
-                "question must not contain NUL bytes.",
-                "Remove control characters from question.",
-                settings=settings, collector=collector,
-            )
-
-        raw_project_id = args.get("project_id", "")
-        clean_project_id = ""
-        if raw_project_id is not None and raw_project_id != "":
-            if not isinstance(raw_project_id, str):
-                return self._safe_policy_error(
-                    "ask_private_files", "sandbox", "invalid_params",
-                    "project_id must be a string when provided.",
-                    "Pass a string project_id or omit it.",
-                    settings=settings, collector=collector,
-                )
-            clean_project_id = raw_project_id.strip()
-            if (
-                len(clean_project_id) > MAX_TEE_REQUEST_PROJECT_ID_CHARS
-                or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_project_id)
-            ):
-                return self._safe_policy_error(
-                    "ask_private_files", "sandbox", "invalid_params",
-                    "Invalid project_id.",
-                    "Pass a clean project_id string (<= 128 chars).",
-                    settings=settings, collector=collector,
-                )
-
-        raw_paths = args.get("paths")
-        clean_paths: list[str] = []
-        if raw_paths is not None:
-            if not isinstance(raw_paths, list):
-                return self._safe_policy_error(
-                    "ask_private_files", "sandbox", "invalid_params",
-                    "paths must be an array of relative path strings when provided.",
-                    "Pass a list of up to 12 relative file paths.",
-                    settings=settings, collector=collector,
-                )
-            if len(raw_paths) > MAX_TEE_REQUEST_PATHS:
-                return self._safe_policy_error(
-                    "ask_private_files", "sandbox", "invalid_params",
-                    f"paths exceeds maximum of {MAX_TEE_REQUEST_PATHS} entries.",
-                    f"Pass at most {MAX_TEE_REQUEST_PATHS} relative file paths.",
-                    settings=settings, collector=collector,
-                )
-            for item in raw_paths:
-                if not isinstance(item, str) or not item.strip():
-                    return self._safe_policy_error(
-                        "ask_private_files", "sandbox", "invalid_params",
-                        "Each entry in paths must be a non-empty string.",
-                        "Provide clean relative path strings.",
-                        settings=settings, collector=collector,
-                    )
-                p = item.strip()
-                if len(p) > MAX_TEE_REQUEST_PATH_CHARS or any(ord(ch) < 32 or ord(ch) == 127 for ch in p):
-                    return self._safe_policy_error(
-                        "ask_private_files", "sandbox", "invalid_params",
-                        "Invalid path entry in paths.",
-                        "Provide clean relative path strings (<= 300 chars, no control characters).",
-                        settings=settings, collector=collector,
-                    )
-                clean_paths.append(p)
 
         req_file_target: Path | str | None = self._sealed_tee_request_file
         if req_file_target is None:
@@ -9365,9 +9299,9 @@ class PrivacyMcpHandlers:
         try:
             appended, _count = append_sealed_tee_request(
                 req_file_target,
-                question=clean_question,
-                project_id=clean_project_id,
-                paths=clean_paths,
+                question=validated_req.question,
+                project_id=validated_req.project_id,
+                paths=validated_req.paths,
                 max_requests=MAX_TEE_REQUESTS_PER_TURN,
             )
         except ContractValidationError as exc:

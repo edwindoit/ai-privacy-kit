@@ -638,6 +638,7 @@ from .tee_subagent import (
     SEALED_TEE_END_MARKER,
     SEALED_TEE_HEADING,
     SEALED_TEE_OMITTED_PLACEHOLDER,
+    SEALED_TEE_REQUEST_FILENAME,
     SEALED_TEE_START_MARKER,
     SealedBackendConfig,
     SealedTeeRequest,
@@ -656,6 +657,7 @@ from .tee_subagent import (
     select_matching_strict_files,
     strip_sealed_tee_sections,
     strip_sealed_tee_sections_from_turns,
+    validate_sealed_tee_request_args,
     validate_sealed_tee_request_file_path,
 )
 from .vision_reader import (
@@ -1300,6 +1302,7 @@ __all__ = [
     "SEALED_TEE_END_MARKER",
     "SEALED_TEE_HEADING",
     "SEALED_TEE_OMITTED_PLACEHOLDER",
+    "SEALED_TEE_REQUEST_FILENAME",
     "SEALED_TEE_START_MARKER",
     "SealedBackendConfig",
     "SealedTeeRequest",
@@ -1318,5 +1321,6 @@ __all__ = [
     "select_matching_strict_files",
     "strip_sealed_tee_sections",
     "strip_sealed_tee_sections_from_turns",
+    "validate_sealed_tee_request_args",
     "validate_sealed_tee_request_file_path",
 ]
