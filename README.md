@@ -6,6 +6,10 @@ Most AI agents read raw emails, chats, notes, and spreadsheets and send them to 
 
 Privacy Shield runs on your own device. It gives the agent a masked copy of your folders inside an offline macOS sandbox, shows it stand-ins such as `PERSON_1`, and restores real details locally after review. The core runtime needs only **Python 3.11+** (`dependencies = []`).
 
+![Privacy Shield Dashboard](docs/assets/dashboard-preview.png)
+
+*The local Privacy Shield Dashboard (`http://127.0.0.1:8787/`): live 5-stage flow map, local masking, synced folders, Private Cloud AI (TEE), and Safe Tools — zero external requests.*
+
 ---
 
 ## Start in 60 Seconds
@@ -28,13 +32,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/edwindoit/ai-privacy-kit/mai
 
 *(Piping `curl ... | bash` runs non-interactively without prompts; run `privacy-kit setup` right after if you pipe.)*
 
-Prefer inspecting the script before running it?
-
-```bash
-git clone https://github.com/edwindoit/ai-privacy-kit.git && cd ai-privacy-kit
-bash scripts/install.sh
-```
-
 `scripts/install.sh` requires **zero `sudo`**, checks Python 3.11+, installs `ai-privacy-kit[recommended]` via `uv`, `pipx`, or an isolated venv at `~/.local/venvs/ai-privacy-kit`, and launches `privacy-kit setup`.
 
 `[recommended]` installs two optional local extras alongside the zero-dependency stdlib core:
@@ -42,6 +39,16 @@ bash scripts/install.sh
 - **`newmean-pii`** — an 11 MB local name detector (7 languages; built-in rules remain always on).
 
 Optional **`gliner`** (`[recommended,gliner]`, ~1 GB) is kept off by default so fast installs stay tiny; install it only if you opt in for the extra local name detector.
+
+<details>
+<summary>Manual install (uv, pipx, or from source)</summary>
+
+Prefer inspecting the script before running it?
+
+```bash
+git clone https://github.com/edwindoit/ai-privacy-kit.git && cd ai-privacy-kit
+bash scripts/install.sh
+```
 
 **Manual `uv` / `pipx` / editable fallbacks:**
 
@@ -62,6 +69,8 @@ privacy-kit setup
 
 - **Interactive Terminal (`privacy-kit setup`):** detects local/TEE endpoints, initializes `0600` settings, offers optional Ollama local models (if installed), verifies Wall 2 + Wall 3 (`doctor` + `selftest`), optionally previews and installs the background service, and offers to open **`http://127.0.0.1:8787/#setup`** in your browser.
 - **Automated / AI agents (`privacy-kit setup --yes --no-open --no-service` or piped stdin):** 100% non-interactive and non-destructive — zero prompts, never pulls models, never installs background services, and never opens a browser.
+
+</details>
 
 > **Want to check fit before installing?** Give your AI agent **[AGENT-GUIDE.md](AGENT-GUIDE.md)** and ask: *"Read `README.md` and `AGENT-GUIDE.md`, ask me a few quick questions about my privacy goals, tools, and hardware, and tell me honestly if `ai-privacy-kit` fits my workflow."*
 
@@ -90,7 +99,7 @@ Full 3-Wall Sandbox protection is **macOS-only today** because Wall 3 uses macOS
 |---|---|---|
 | **Privacy Shield** | The local gateway on your device that masks and leak-checks prompts and tool outputs. | `privacy-kit serve`, `privacy-kit setup` |
 | **Masked Mirror (Wall 1)** | A masked copy of approved folders. Hard Safety Floor removes secrets, IBANs, cards, national IDs, and excludes `sensitivity: strict` Sensitive files. | `privacy-kit mirror onboard <dir>`, `mirror sync` |
-| **Safe Tools & Airlock (Wall 2)** | 12 read-only / staged MCP tools (`search_comms`, `get_calendar`, `web_search`, `analyze_table`, `read_image`, `sandbox_exec`, `propose_action`, etc.) that mask and leak-check every output. | `privacy-kit mcp` |
+| **Safe Tools & Airlock (Wall 2)** | 13 read-only / staged MCP tools (`read_document` for `.pdf`, `.docx`, `.pptx`, `.odt`, `.odp`, `.rtf`, `.eml`, `.zip`/`.tar.gz`; `analyze_table` for CSV/TSV/Excel/`.ods`/read-only `.sqlite`; `read_image`, `search_comms`, `get_calendar`, `web_search`, `sandbox_exec`, `propose_action`, etc.) that mask and leak-check every output. | `privacy-kit mcp` |
 | **Offline Sandbox (Wall 3)** | Default-deny macOS Seatbelt sandbox around the Masked Mirror (`allow_network=False`, no `$HOME` access). | `privacy-kit mcp`, `privacy-kit doctor` |
 | **Review & Apply** | Restores real values locally, runs deterministic diff risk checks + optional local AI review, and applies only edits you approve. | `privacy-kit proposals` |
 
@@ -142,9 +151,15 @@ privacy-kit proposals apply <proposal_id>
 ```
 
 - **Connect your AI apps:** your setup agent does this after your "go", with the official way of each app: `t3_mcp_server_update` (T3 Code), `claude mcp add`, `codex mcp add`, and a safe update that adds one entry for OpenCode. It never hand-edits T3's `settings.json` or other agent dotfiles. See **[llms-install.md](llms-install.md)** for full rules.
+
+<details>
+<summary>Advanced: T3 Code Custom Frontend, native sandbox-airlock-* &amp; custom MCP wrappers</summary>
+
 - **Optional — T3 Code Custom Frontend:** If you have a Privacy Shield frontend bundle for T3 Code, load it via **View → Use Custom Frontend…** and install/reload the service with `privacy-kit service install --control-cors-origin t3code://app --control-cors-allow-tokenless-desktop` (plus `--allowed-host <tailnet-host>:<port> --allowed-host <tailnet-host>` when proxying over Tailscale Serve) to enable the Privacy Shield toggle in the permissions menu at the bottom right.
 - **Native `sandbox-airlock-*` & custom Safe Tools:** `privacy-kit serve` handles `sandbox-airlock-*` models (`sandbox-airlock-neon`, `sandbox-airlock-opus`, `sandbox-airlock-astra`, `sandbox-airlock-helium`) natively on `/v1/chat/completions` and `/v1/models` for full Seatbelt sandbox turns; pass `--mcp-command <absolute-path>` to `privacy-kit service install` (or set `AI_PRIVACY_KIT_MCP_COMMAND`) to wire a custom local MCP wrapper from **[docs/custom-tools.md](docs/custom-tools.md)**.
 - **Optional macOS host egress firewall:** For extra defense-in-depth alongside Masked Mirror + Sandbox, install **[LuLu](https://objective-see.org/products/lulu.html)** (free, open-source) or **Little Snitch**.
+
+</details>
 
 ---
 

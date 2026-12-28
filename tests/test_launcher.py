@@ -1733,6 +1733,9 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             "bwrap --unshare-net",
             "--control-cors-origin t3code://app --control-cors-allow-tokenless-desktop",
             "[recommended,gliner]",
+            "docs/assets/dashboard-preview.png",
+            "13 read-only / staged MCP tools",
+            "read_document",
             "sandbox-airlock-*",
             "--mcp-command",
             "AI_PRIVACY_KIT_MCP_COMMAND",
@@ -1741,6 +1744,7 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
         for term in banned_terms:
             self.assertNotIn(term, readme)
         self.assertTrue((REPO_ROOT / "docs" / "custom-tools.md").is_file())
+        self.assertTrue((REPO_ROOT / "docs" / "assets" / "dashboard-preview.png").is_file())
 
     def test_llms_install_is_one_setup_message_and_one_finish_message(self) -> None:
         guide = (REPO_ROOT / "llms-install.md").read_text(encoding="utf-8")
