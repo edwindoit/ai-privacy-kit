@@ -1333,43 +1333,44 @@ class TestBackgroundServiceLifecycle(unittest.TestCase):
                     with self.assertRaises(LauncherSecurityError):
                         validate_service_mcp_command(bad_syntax)
 
-            # Reject wrong non-root UID, accept root UID (0) with 0755
+            # Reject wrong non-root UID, accept root UID (0) with 0755 (preserve real ancestor dir fstat)
             real_fstat = os.fstat
-            with mock.patch("gateway.core.telemetry.os.fstat") as mock_fstat:
-                st_real = os.lstat(good)
-                wrong_uid = (os.geteuid() + 1000) if hasattr(os, "geteuid") else 99999
-                mock_fstat.return_value = os.stat_result(
-                    (
-                        st_real.st_mode,
-                        st_real.st_ino,
-                        st_real.st_dev,
-                        st_real.st_nlink,
-                        wrong_uid,
-                        st_real.st_gid,
-                        st_real.st_size,
-                        st_real.st_atime,
-                        st_real.st_mtime,
-                        st_real.st_ctime,
-                    )
-                )
+            st_real = os.lstat(good)
+            wrong_uid = (os.geteuid() + 1000) if hasattr(os, "geteuid") else 99999
+
+            def _leaf_fstat_override(mode: int, uid: int, gid: int):
+                def _fake(fd: int) -> os.stat_result:
+                    st = real_fstat(fd)
+                    if stat.S_ISREG(st.st_mode):
+                        return os.stat_result(
+                            (
+                                mode,
+                                st.st_ino,
+                                st.st_dev,
+                                st.st_nlink,
+                                uid,
+                                gid,
+                                st.st_size,
+                                st.st_atime,
+                                st.st_mtime,
+                                st.st_ctime,
+                            )
+                        )
+                    return st
+
+                return _fake
+
+            with mock.patch(
+                "gateway.core.telemetry.os.fstat",
+                side_effect=_leaf_fstat_override(st_real.st_mode, wrong_uid, st_real.st_gid),
+            ):
                 with self.assertRaises(LauncherSecurityError):
                     validate_service_mcp_command(str(good))
 
-                root_mode = stat.S_IFREG | 0o755
-                mock_fstat.return_value = os.stat_result(
-                    (
-                        root_mode,
-                        st_real.st_ino,
-                        st_real.st_dev,
-                        st_real.st_nlink,
-                        0,
-                        0,
-                        st_real.st_size,
-                        st_real.st_atime,
-                        st_real.st_mtime,
-                        st_real.st_ctime,
-                    )
-                )
+            with mock.patch(
+                "gateway.core.telemetry.os.fstat",
+                side_effect=_leaf_fstat_override(stat.S_IFREG | 0o755, 0, 0),
+            ):
                 self.assertEqual(validate_service_mcp_command(str(good)), str(good))
             self.assertIs(os.fstat, real_fstat)
 
@@ -1447,6 +1448,180 @@ class TestBackgroundServiceLifecycle(unittest.TestCase):
                     uid=501,
                     mcp_command=str(root / "missing.sh"),
                 )
+
+    def test_validate_service_mcp_command_ancestor_trust_suid_and_macos_var_canonicalization(self) -> None:
+        def _write_exec(path: Path, mode: int) -> Path:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(path), flags, mode)
+            try:
+                os.write(fd, b"#!/bin/sh\necho ok\n")
+                os.fchmod(fd, mode)
+            finally:
+                os.close(fd)
+            return path
+
+        def _fchmod_dir(path: Path, mode: int) -> None:
+            dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(path), dir_flags)
+            try:
+                os.fchmod(fd, mode)
+            finally:
+                os.close(fd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+
+            # 1. World-writable immediate parent rejected (both 0777 and sticky 1777)
+            ww_parent = root / "ww_parent"
+            ww_parent.mkdir(mode=0o700)
+            ww_script = _write_exec(ww_parent / "wrapper.sh", 0o700)
+            try:
+                _fchmod_dir(ww_parent, 0o777)
+                with self.assertRaises(LauncherSecurityError):
+                    validate_service_mcp_command(str(ww_script))
+
+                _fchmod_dir(ww_parent, 0o1777)
+                with self.assertRaises(LauncherSecurityError):
+                    validate_service_mcp_command(str(ww_script))
+
+                # User-owned 0775 immediate parent (e.g. Homebrew bin) is allowed
+                _fchmod_dir(ww_parent, 0o775)
+                self.assertEqual(validate_service_mcp_command(str(ww_script)), str(ww_script))
+            finally:
+                _fchmod_dir(ww_parent, 0o700)
+
+            # 2. Non-sticky world-writable ancestor (0777) with 0700 child dir rejected;
+            #    sticky world-writable ancestor (1777, like /tmp) with 0700 child dir allowed.
+            anc_parent = root / "anc_parent"
+            anc_parent.mkdir(mode=0o700)
+            safe_child = anc_parent / "safe_child"
+            safe_child.mkdir(mode=0o700)
+            _fchmod_dir(safe_child, 0o700)
+            nested_script = _write_exec(safe_child / "wrapper.sh", 0o700)
+            try:
+                _fchmod_dir(anc_parent, 0o777)
+                with self.assertRaises(LauncherSecurityError):
+                    validate_service_mcp_command(str(nested_script))
+
+                _fchmod_dir(anc_parent, 0o1777)
+                self.assertEqual(validate_service_mcp_command(str(nested_script)), str(nested_script))
+            finally:
+                _fchmod_dir(anc_parent, 0o700)
+
+            # 3. Untrusted ancestor UID (non-root, non-geteuid) rejected
+            real_fstat = os.fstat
+            anc_st = os.lstat(anc_parent)
+            wrong_uid = (os.geteuid() + 1000) if hasattr(os, "geteuid") else 99999
+            seen_target_anc = False
+
+            def _untrusted_ancestor_fstat(fd: int) -> os.stat_result:
+                nonlocal seen_target_anc
+                st = real_fstat(fd)
+                if (st.st_dev, st.st_ino) == (anc_st.st_dev, anc_st.st_ino):
+                    seen_target_anc = True
+                    return os.stat_result(
+                        (
+                            st.st_mode,
+                            st.st_ino,
+                            st.st_dev,
+                            st.st_nlink,
+                            wrong_uid,
+                            st.st_gid,
+                            st.st_size,
+                            st.st_atime,
+                            st.st_mtime,
+                            st.st_ctime,
+                        )
+                    )
+                return st
+
+            with mock.patch(
+                "gateway.core.telemetry.os.fstat",
+                side_effect=_untrusted_ancestor_fstat,
+            ):
+                with self.assertRaises(LauncherSecurityError):
+                    validate_service_mcp_command(str(nested_script))
+            self.assertTrue(seen_target_anc)
+
+            # 4. SUID (04755) and SGID (02755) binaries rejected; mode & 0o111 (e.g. 0455 root) accepted
+            good = _write_exec(root / "suid_check.sh", 0o755)
+
+            def _leaf_mode_fstat(mode: int, uid: int = 0):
+                def _fake(fd: int) -> os.stat_result:
+                    st = real_fstat(fd)
+                    if stat.S_ISREG(st.st_mode):
+                        return os.stat_result(
+                            (
+                                stat.S_IFREG | mode,
+                                st.st_ino,
+                                st.st_dev,
+                                st.st_nlink,
+                                uid,
+                                0,
+                                st.st_size,
+                                st.st_atime,
+                                st.st_mtime,
+                                st.st_ctime,
+                            )
+                        )
+                    return st
+
+                return _fake
+
+            for privileged_mode in (0o4755, 0o2755):
+                with self.subTest(mode=oct(privileged_mode)):
+                    with mock.patch(
+                        "gateway.core.telemetry.os.fstat",
+                        side_effect=_leaf_mode_fstat(privileged_mode),
+                    ):
+                        with self.assertRaises(LauncherSecurityError):
+                            validate_service_mcp_command(str(good))
+
+            # Root-owned binary executable via group/other bit (0o455) passes mode & 0o111 + dir_fd access
+            real_access = os.access
+            access_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+            def _spy_access(*args: object, **kwargs: object) -> bool:
+                access_calls.append((args, dict(kwargs)))
+                return real_access(*args, **kwargs)
+
+            if real_access in os.supports_dir_fd:
+                with (
+                    mock.patch("gateway.core.telemetry.os.fstat", side_effect=_leaf_mode_fstat(0o455, 0)),
+                    mock.patch("gateway.core.telemetry.os.access", new=_spy_access),
+                    mock.patch("gateway.core.telemetry.os.supports_dir_fd", {_spy_access}),
+                ):
+                    self.assertEqual(validate_service_mcp_command(str(good)), str(good))
+                self.assertEqual(len(access_calls), 1)
+                self.assertEqual(access_calls[0][0], ("suid_check.sh", os.X_OK))
+                self.assertIsInstance(access_calls[0][1].get("dir_fd"), int)
+            else:
+                with (
+                    mock.patch("gateway.core.telemetry.os.fstat", side_effect=_leaf_mode_fstat(0o455, 0)),
+                    mock.patch("gateway.core.telemetry.os.access", new=_spy_access),
+                ):
+                    self.assertEqual(validate_service_mcp_command(str(good)), str(good))
+                self.assertEqual(access_calls, [((str(good), os.X_OK), {})])
+
+            # Fallback when os.supports_dir_fd excludes os.access
+            access_calls.clear()
+            with (
+                mock.patch("gateway.core.telemetry.os.supports_dir_fd", set()),
+                mock.patch("gateway.core.telemetry.os.access", new=_spy_access),
+            ):
+                self.assertEqual(validate_service_mcp_command(str(good)), str(good))
+            self.assertEqual(access_calls, [((str(good), os.X_OK), {})])
+
+            # 5. Un-resolved macOS /var/... path canonicalizes cleanly to /private/var/...
+            if sys.platform == "darwin" and os.path.islink("/var") and os.readlink("/var") == "private/var":
+                with tempfile.TemporaryDirectory(dir="/private/var/tmp") as var_tmp:
+                    var_subdir = Path(var_tmp)
+                    _fchmod_dir(var_subdir, 0o700)
+                    var_script = _write_exec(var_subdir / "mcp_var.sh", 0o700)
+                    canonical_var = str(var_script.resolve())
+                    self.assertTrue(canonical_var.startswith("/private/var/"))
+                    unresolved_var = "/var/" + canonical_var.removeprefix("/private/var/")
+                    self.assertEqual(validate_service_mcp_command(unresolved_var), canonical_var)
 
 
 class TestPackagingAndAgentDocsSanity(unittest.TestCase):

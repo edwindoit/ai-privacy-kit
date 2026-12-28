@@ -385,6 +385,44 @@ def reject_symlinks(
             raise error_cls(f"Refusing symlink in {label}: {cur}")
 
 
+def _verify_trusted_ancestor_dir_fd(
+    dir_fd: int,
+    *,
+    is_immediate_parent: bool,
+    error_cls: type[Exception],
+    label: str,
+    component: str,
+) -> None:
+    """Verify an opened ancestor directory FD is owned by user/root and not dangerously writable."""
+    try:
+        st = os.fstat(dir_fd)
+    except OSError as exc:
+        raise error_cls(
+            f"Unable to inspect ancestor directory {component!r} for {label}: {exc}"
+        ) from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise error_cls(
+            f"Refusing non-directory ancestor {component!r} in {label}."
+        )
+    if hasattr(os, "geteuid"):
+        allowed_uids = (os.geteuid(), 0)
+        if st.st_uid not in allowed_uids:
+            raise error_cls(
+                f"Refusing untrusted ancestor directory {component!r} in {label}: "
+                f"must be owned by the current user or root."
+            )
+    mode_bits = stat.S_IMODE(st.st_mode)
+    if is_immediate_parent:
+        if (mode_bits & 0o002) != 0:
+            raise error_cls(
+                f"Refusing world-writable parent directory {component!r} in {label}."
+            )
+    elif (mode_bits & 0o002) != 0 and (mode_bits & stat.S_ISVTX) == 0:
+        raise error_cls(
+            f"Refusing non-sticky world-writable ancestor directory {component!r} in {label}."
+        )
+
+
 def open_parent_dir_nofollow(
     target: Path,
     *,
@@ -392,6 +430,7 @@ def open_parent_dir_nofollow(
     error_cls: type[Exception] = TelemetrySecurityError,
     label: str = "audit path",
     allow_leaf_symlink: bool = False,
+    verify_trusted_ancestors: bool = False,
 ) -> tuple[int, str]:
     """Open `target.parent` segment-by-segment using `O_DIRECTORY | O_NOFOLLOW`."""
     if not target.name or target.name in (".", ".."):
@@ -417,6 +456,14 @@ def open_parent_dir_nofollow(
     ):
         segs = ["private", *segs]
 
+    clean_segs: list[str] = []
+    for seg in segs:
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            raise error_cls(f"Refusing parent-traversal '..' in {label}: {target}")
+        clean_segs.append(seg)
+
     dir_flags = os.O_RDONLY
     if hasattr(os, "O_DIRECTORY"):
         dir_flags |= os.O_DIRECTORY
@@ -425,11 +472,16 @@ def open_parent_dir_nofollow(
 
     cur_fd = os.open(anchor, dir_flags)
     try:
-        for seg in segs:
-            if seg in ("", "."):
-                continue
-            if seg == "..":
-                raise error_cls(f"Refusing parent-traversal '..' in {label}: {target}")
+        cur_path = anchor
+        if verify_trusted_ancestors:
+            _verify_trusted_ancestor_dir_fd(
+                cur_fd,
+                is_immediate_parent=(len(clean_segs) == 0),
+                error_cls=error_cls,
+                label=label,
+                component=cur_path,
+            )
+        for idx, seg in enumerate(clean_segs):
             try:
                 next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
             except FileNotFoundError:
@@ -455,6 +507,15 @@ def open_parent_dir_nofollow(
                 ) from exc
             os.close(cur_fd)
             cur_fd = next_fd
+            cur_path = f"{cur_path}{seg}" if cur_path.endswith("/") else f"{cur_path}/{seg}"
+            if verify_trusted_ancestors:
+                _verify_trusted_ancestor_dir_fd(
+                    cur_fd,
+                    is_immediate_parent=(idx == len(clean_segs) - 1),
+                    error_cls=error_cls,
+                    label=label,
+                    component=cur_path,
+                )
     except Exception:
         os.close(cur_fd)
         raise
@@ -478,9 +539,12 @@ def validate_executable_path_nofollow(
     - Non-empty string with zero control chars, zero whitespace, and zero shell metacharacters.
     - Explicit absolute path (no `~`, no `..`, no trailing `/`).
     - Non-symlink regular file (`reject_symlinks` + `open_parent_dir_nofollow` + `O_NOFOLLOW | O_NONBLOCK`).
-    - Owned by `os.geteuid()` (or root UID 0 when `allow_root=True`).
+    - Every ancestor directory (from `/` down to parent) owned by `os.geteuid()` or root,
+      with no non-sticky world-writable ancestors and no world-writable immediate parent.
+    - Regular file owned by `os.geteuid()` (or root UID 0 when `allow_root=True`).
+    - NOT SUID or SGID (`mode & (S_ISUID | S_ISGID) == 0`).
     - NOT group- or world-writable (`mode & 0o022 == 0`).
-    - Executable (`mode & 0o100 != 0` and `os.access(..., os.X_OK)`).
+    - Executable (`mode & 0o111 != 0` and `os.access(..., os.X_OK)` via `dir_fd` when supported).
     """
     if not isinstance(raw_path, str) or not raw_path:
         raise error_cls(f"{label} must be a non-empty absolute executable path.")
@@ -508,6 +572,7 @@ def validate_executable_path_nofollow(
             create_missing=False,
             error_cls=error_cls,
             label=label,
+            verify_trusted_ancestors=True,
         )
     except error_cls:
         raise
@@ -515,6 +580,7 @@ def validate_executable_path_nofollow(
         raise error_cls(f"Invalid {label}: {exc}") from exc
 
     try:
+        canonical_path = Path(os.path.realpath(str(path)))
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(leaf_name, flags, dir_fd=parent_fd)
@@ -524,22 +590,31 @@ def validate_executable_path_nofollow(
             st = os.fstat(fd)
         finally:
             os.close(fd)
+
+        if not stat.S_ISREG(st.st_mode):
+            raise error_cls(f"{label} must point to a regular file.")
+        if hasattr(os, "geteuid"):
+            allowed_uids = (os.geteuid(), 0) if allow_root else (os.geteuid(),)
+            if st.st_uid not in allowed_uids:
+                owner_desc = "the current user or root" if allow_root else "the current user"
+                raise error_cls(f"{label} must be owned by {owner_desc}.")
+        mode_bits = stat.S_IMODE(st.st_mode)
+        if (mode_bits & (stat.S_ISUID | stat.S_ISGID)) != 0:
+            raise error_cls(f"{label} must not have SUID or SGID bits set.")
+        if (mode_bits & 0o022) != 0:
+            raise error_cls(f"{label} must not be group- or world-writable.")
+        if (mode_bits & 0o111) == 0:
+            raise error_cls(f"{label} must be executable by the current user.")
+        if os.access in getattr(os, "supports_dir_fd", set()):
+            can_exec = os.access(leaf_name, os.X_OK, dir_fd=parent_fd)
+        else:
+            can_exec = os.access(str(canonical_path), os.X_OK)
+        if not can_exec:
+            raise error_cls(f"{label} must be executable by the current user.")
     finally:
         os.close(parent_fd)
 
-    if not stat.S_ISREG(st.st_mode):
-        raise error_cls(f"{label} must point to a regular file.")
-    if hasattr(os, "geteuid"):
-        allowed_uids = (os.geteuid(), 0) if allow_root else (os.geteuid(),)
-        if st.st_uid not in allowed_uids:
-            owner_desc = "the current user or root" if allow_root else "the current user"
-            raise error_cls(f"{label} must be owned by {owner_desc}.")
-    mode_bits = stat.S_IMODE(st.st_mode)
-    if (mode_bits & 0o022) != 0:
-        raise error_cls(f"{label} must not be group- or world-writable.")
-    if (mode_bits & 0o100) == 0 or not os.access(str(path), os.X_OK):
-        raise error_cls(f"{label} must be executable by the current user.")
-    return Path(os.path.realpath(str(path)))
+    return canonical_path
 
 
 def _sanitize_nofollow_file_mode(mode: int, *, default: int = 0o600) -> int:
