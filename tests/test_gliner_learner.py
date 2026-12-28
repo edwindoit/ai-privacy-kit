@@ -604,6 +604,141 @@ class GlinerLearnerTwoPhaseAndMultiVaultTests(unittest.TestCase):
             code_mirror_text = (code_cfg.mirror_root / "app.py").read_text(encoding="utf-8")
             self.assertIn(unusual_name, code_mirror_text)
 
+    def test_lockdown_blocks_phase0_model_download_even_when_allow_download_true(self) -> None:
+        from unittest import mock
+        from gateway.core import gliner_learner as gl_mod
+        from gateway.core.control_center import ControlCenterStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            vault = base / "vault"
+            vault.mkdir()
+            (vault / "note.md").write_text(
+                "Met with Orinthia Frolak yesterday to plan the workshop.\n",
+                encoding="utf-8",
+            )
+            store_path = base / "state" / "learned_entities.json"
+            ctrl_path = base / "state" / "control-center.json"
+            hf_home = base / "empty-hf-cache"
+            hf_home.mkdir()
+
+            ctrl_store = ControlCenterStore(path=ctrl_path)
+            ctrl_store.update({"lockdown": True})
+
+            prefetch_calls: list[tuple[str, Path]] = []
+
+            def _spy_prefetch(model_id: str, hf_dir: Path) -> None:
+                prefetch_calls.append((model_id, hf_dir))
+
+            fake_py = Path(os.path.realpath(sys.executable))
+            with (
+                mock.patch.object(gl_mod, "resolve_gliner_python", return_value=fake_py),
+                mock.patch.object(
+                    gl_mod,
+                    "run_gliner_worker_on_chunks",
+                    return_value=[[{"text": "Orinthia Frolak", "label": "person", "score": 0.95}]],
+                ),
+            ):
+                res_locked = run_gliner_learn(
+                    vault_roots=[vault],
+                    store_path=store_path,
+                    control_settings_path=ctrl_path,
+                    hf_home=hf_home,
+                    allow_model_download=True,
+                    force=True,
+                    prefetch_fn=_spy_prefetch,
+                )
+            self.assertEqual(res_locked.status, "ok")
+            self.assertEqual(prefetch_calls, [], "Phase-0 HF prefetch MUST NOT run under lockdown=True")
+
+            # Sanity check: with lockdown=False, Phase-0 prefetch runs when model is uncached.
+            ctrl_store.update({"lockdown": False})
+            with (
+                mock.patch.object(gl_mod, "resolve_gliner_python", return_value=fake_py),
+                mock.patch.object(
+                    gl_mod,
+                    "run_gliner_worker_on_chunks",
+                    return_value=[[{"text": "Orinthia Frolak", "label": "person", "score": 0.95}]],
+                ),
+            ):
+                res_unlocked = run_gliner_learn(
+                    vault_roots=[vault],
+                    store_path=store_path,
+                    control_settings_path=ctrl_path,
+                    hf_home=hf_home,
+                    allow_model_download=True,
+                    force=True,
+                    prefetch_fn=_spy_prefetch,
+                )
+            self.assertEqual(res_unlocked.status, "ok")
+            self.assertEqual(len(prefetch_calls), 1)
+
+    def test_bounded_subprocess_drains_large_stderr_without_aborting_and_caps_stdout(self) -> None:
+        from unittest import mock
+        from gateway.core import gliner_learner as gl_mod
+
+        py = Path(os.path.realpath(sys.executable))
+        env = build_offline_gliner_env(py)
+
+        # > 64 KiB on stderr (e.g. noisy HF progress bars/warnings) MUST succeed without SIGKILL.
+        noisy_stderr_script = (
+            "import json, sys\n"
+            "sys.stderr.write('W' * (128 * 1024))\n"
+            "sys.stderr.flush()\n"
+            "print(json.dumps({'status': 'ok', 'cwd_in_sys_path': '' in sys.path}))\n"
+        )
+        res = gl_mod._run_bounded_python_subprocess(
+            py=py,
+            script=noisy_stderr_script,
+            stdin_bytes=b"",
+            env=env,
+            timeout_s=10.0,
+            error_prefix="worker",
+        )
+        self.assertEqual(res["status"], "ok")
+        # PYTHONSAFEPATH=1 / -P blocks CWD module shadowing.
+        self.assertFalse(res["cwd_in_sys_path"])
+
+        # > MAX_WORKER_STDOUT_BYTES on stdout MUST still fail closed.
+        big_stdout_script = (
+            "import sys\n"
+            "sys.stdout.write('X' * 16384)\n"
+            "sys.stdout.flush()\n"
+        )
+        with mock.patch.object(gl_mod, "MAX_WORKER_STDOUT_BYTES", 4096):
+            with self.assertRaises(gl_mod.GlinerWorkerError) as cm:
+                gl_mod._run_bounded_python_subprocess(
+                    py=py,
+                    script=big_stdout_script,
+                    stdin_bytes=b"",
+                    env=env,
+                    timeout_s=10.0,
+                    error_prefix="worker",
+                )
+        self.assertEqual(cm.exception.error_code, "worker_output_too_large")
+
+    def test_prefetch_and_offline_env_set_pythonsafepath_and_validate_sys_executable_ancestors(self) -> None:
+        from unittest import mock
+        from gateway.core import gliner_learner as gl_mod
+
+        py = Path(os.path.realpath(sys.executable))
+        self.assertEqual(build_prefetch_gliner_env(py).get("PYTHONSAFEPATH"), "1")
+        self.assertEqual(build_offline_gliner_env(py).get("PYTHONSAFEPATH"), "1")
+
+        # Symlinked sys.executable inside a world-writable directory MUST be rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_dir = Path(tmp).resolve() / "ww-bin"
+            bad_dir.mkdir(mode=0o755)
+            fd = os.open(str(bad_dir), os.O_RDONLY)
+            try:
+                os.fchmod(fd, 0o777)
+            finally:
+                os.close(fd)
+            bad_link = bad_dir / "python3"
+            os.symlink(str(py), str(bad_link))
+            with mock.patch.object(sys, "executable", str(bad_link)):
+                self.assertIsNone(gl_mod._validate_sys_executable_for_gliner())
+
 
 if __name__ == "__main__":
     unittest.main()

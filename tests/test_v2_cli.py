@@ -5534,6 +5534,96 @@ class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
                 )
                 self.assertIsNone(srv_none._handlers._keystore)
 
+    def test_proposals_apply_without_control_settings_preserves_vault_learned_names(self) -> None:
+        from gateway.core.gliner_learner import save_learned_store_state
+        from gateway.core.masked_mirror import (
+            StagedProposalStore,
+            onboard_project_mirror,
+            stage_mirror_diff_as_proposal,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            state_dir = root / "state"
+            settings_path = state_dir / "control-center.json"  # intentionally absent!
+            learned_path = state_dir / "learned_entities.json"
+            unusual_name = "Xylophia Qwertzberg"
+            save_learned_store_state(learned_path, names=[unusual_name])
+
+            src = root / "vault-src"
+            src.mkdir()
+            (src / "note.md").write_text(
+                f"Notes from {unusual_name} about Q2.\n",
+                encoding="utf-8",
+            )
+            rep = onboard_project_mirror(
+                src,
+                mirrors_root=mirrors_root,
+                project_id="vault-prop",
+                profile="vault",
+                verify_sandbox=False,
+                seed_entities=False,
+                learned_person_names=[unusual_name],
+            )
+            mir_note = Path(rep.entry.mirror_root) / "note.md"
+            self.assertNotIn(unusual_name, mir_note.read_text(encoding="utf-8"))
+            mir_note.write_text(mir_note.read_text(encoding="utf-8") + "Edited line.\n", encoding="utf-8")
+
+            prop_store = StagedProposalStore(proposals_dir)
+            prop = stage_mirror_diff_as_proposal(
+                {rep.entry.project_id: rep.entry.to_config()},
+                store=prop_store,
+                proposal_id="prop_deadbeef",
+            )
+            self.assertIsNotNone(prop)
+            self.assertFalse(settings_path.exists())
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = v2_cli.main([
+                    "proposals",
+                    "apply",
+                    "prop_deadbeef",
+                    "--no-review",
+                    "--proposals-dir", str(proposals_dir),
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--json",
+                ])
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertTrue(out["applied"])
+            self.assertTrue(out["deleted"])
+            # Real file has restored name + edit; mirror file keeps learned name masked!
+            self.assertIn(unusual_name, (src / "note.md").read_text(encoding="utf-8"))
+            self.assertIn("Edited line.", (src / "note.md").read_text(encoding="utf-8"))
+            self.assertNotIn(unusual_name, mir_note.read_text(encoding="utf-8"))
+
+    def test_build_default_mcp_server_denies_custom_learned_entities_env_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            custom_dir = root / "custom-learned-dir"
+            custom_dir.mkdir(mode=0o700)
+            custom_file = custom_dir / "learned_entities.json"
+
+            with mock.patch.dict(
+                os.environ,
+                {"AI_PRIVACY_KIT_LEARNED_ENTITIES_PATH": str(custom_file)},
+                clear=False,
+            ):
+                srv = v2_cli.build_default_mcp_server(
+                    settings_path=root / "state" / "control-center.json",
+                    mirrors_root=root / "mirrors",
+                    proposals_dir=root / "proposals",
+                    audit_log_path=root / "state" / "audit.v2.jsonl",
+                )
+            self.assertIn(custom_file, srv._handlers._extra_deny_paths)
+            self.assertIn(custom_dir, srv._handlers._extra_deny_paths)
+            self.assertIn(custom_file, srv.extra_deny_paths)
+            self.assertIn(custom_dir, srv.extra_deny_paths)
+
 
 if __name__ == "__main__":
     unittest.main()

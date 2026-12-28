@@ -6666,6 +6666,89 @@ class ParallelNewmeanAndSyncProgressTests(unittest.TestCase):
                     build_mirror_sync_progress(state="idle", phase="done"),
                 )
 
+    def test_apply_mirror_diff_and_staged_proposal_preserve_vault_learned_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = root / "vault-src"
+            src.mkdir()
+            unusual_name = "Xylophia Qwertzberg"
+            (src / "note_a.md").write_text(
+                f"Meeting notes with {unusual_name} about Q1 goals.\n",
+                encoding="utf-8",
+            )
+            (src / "note_b.md").write_text(
+                f"Follow-up tasks assigned to {unusual_name}.\n",
+                encoding="utf-8",
+            )
+            cfg = ProjectMirrorConfig(
+                project_id="vault-preserve-learned",
+                source_root=src,
+                mirror_root=root / "mirrors" / "worktrees" / "vault-preserve-learned",
+                state_dir=root / "mirrors" / "state" / "vault-preserve-learned",
+                profile="vault",
+                seed_entities=False,
+            )
+            learned = (unusual_name,)
+            r0 = sync_project_mirror(cfg, learned_person_names=learned)
+            self.assertEqual(r0.synced_files, 2)
+            orig_fp = ProjectPseudonymStore.load(cfg.state_dir, project_id=cfg.project_id).policy_fingerprint
+            mir_a = cfg.mirror_root / "note_a.md"
+            mir_b = cfg.mirror_root / "note_b.md"
+            self.assertNotIn(unusual_name, mir_a.read_text(encoding="utf-8"))
+            self.assertNotIn(unusual_name, mir_b.read_text(encoding="utf-8"))
+
+            # 1. apply_mirror_diff preserves learned_person_names without unmasking or rebuilding policy_fp.
+            mir_a.write_text(mir_a.read_text(encoding="utf-8") + "Added line one.\n", encoding="utf-8")
+            apply_res = apply_mirror_diff(cfg, learned_person_names=learned)
+            self.assertEqual(apply_res.applied_files, ("note_a.md",))
+            self.assertIsNotNone(apply_res.resync_result)
+            assert apply_res.resync_result is not None
+            self.assertFalse(
+                any("policy changed" in w.lower() for w in apply_res.resync_result.warnings),
+                f"Unexpected policy rebuild warnings: {apply_res.resync_result.warnings}",
+            )
+            self.assertEqual(apply_res.resync_result.unchanged_files, 1)
+            self.assertEqual(
+                ProjectPseudonymStore.load(cfg.state_dir, project_id=cfg.project_id).policy_fingerprint,
+                orig_fp,
+            )
+            self.assertNotIn(unusual_name, mir_a.read_text(encoding="utf-8"))
+            self.assertNotIn(unusual_name, mir_b.read_text(encoding="utf-8"))
+            self.assertIn(unusual_name, (src / "note_a.md").read_text(encoding="utf-8"))
+            self.assertIn("Added line one.", (src / "note_a.md").read_text(encoding="utf-8"))
+
+            # 2. apply_staged_proposal preserves learned_person_names without unmasking or rebuilding policy_fp.
+            mir_a.write_text(mir_a.read_text(encoding="utf-8") + "Added line two.\n", encoding="utf-8")
+            prop_store = StagedProposalStore(root / "proposals")
+            proposal = stage_mirror_diff_as_proposal(
+                {cfg.project_id: cfg},
+                store=prop_store,
+                proposal_id="prop_a1b2c3d4",
+            )
+            self.assertIsNotNone(proposal)
+            assert proposal is not None
+            staged_results = apply_staged_proposal(
+                proposal,
+                {cfg.project_id: cfg},
+                learned_person_names=learned,
+            )
+            staged_res = staged_results[cfg.project_id]
+            self.assertEqual(staged_res.applied_files, ("note_a.md",))
+            self.assertIsNotNone(staged_res.resync_result)
+            assert staged_res.resync_result is not None
+            self.assertFalse(
+                any("policy changed" in w.lower() for w in staged_res.resync_result.warnings),
+                f"Unexpected policy rebuild warnings: {staged_res.resync_result.warnings}",
+            )
+            self.assertEqual(staged_res.resync_result.unchanged_files, 1)
+            self.assertEqual(
+                ProjectPseudonymStore.load(cfg.state_dir, project_id=cfg.project_id).policy_fingerprint,
+                orig_fp,
+            )
+            self.assertNotIn(unusual_name, mir_a.read_text(encoding="utf-8"))
+            self.assertNotIn(unusual_name, mir_b.read_text(encoding="utf-8"))
+            self.assertIn("Added line two.", (src / "note_a.md").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6025,6 +6025,7 @@ def apply_mirror_diff(
     force_overwrite_conflicts: bool = False,
     keystore: MirrorKeyStore | None = None,
     aead_cls: Any | None = None,
+    learned_person_names: Sequence[str] | None = None,
 ) -> MirrorApplyResult:
     """Apply approved un-masked mirror diffs back to `source_root` and re-sync `mirror-base`."""
     started = time.monotonic()
@@ -6130,6 +6131,11 @@ def apply_mirror_diff(
 
     resync_result: MirrorSyncResult | None = None
     if not dry_run and (applied_files or deleted_files):
+        eff_learned_names: tuple[str, ...] = (
+            tuple(learned_person_names)
+            if (config.profile == "vault" and learned_person_names)
+            else ()
+        )
         has_remaining_edits = bool(skipped_files or conflict_files or strict_blocked_files)
         if not has_remaining_edits:
             resync_result = sync_project_mirror(
@@ -6137,6 +6143,7 @@ def apply_mirror_diff(
                 force_full=False,
                 keystore=keystore,
                 aead_cls=aead_cls,
+                learned_person_names=eff_learned_names or None,
             )
         else:
             # Partial apply: advance ONLY the approved files in the pseudonym store and git base
@@ -6148,7 +6155,10 @@ def apply_mirror_diff(
                 keystore=keystore,
                 aead_cls=aead_cls,
             )
-            session = store.build_airlock_session(config)
+            session = store.build_airlock_session(
+                config,
+                extra_known_names=eff_learned_names,
+            )
             mir_paths_to_commit: list[str] = []
             ent_totals: dict[str, int] = {}
             perm_totals: dict[str, int] = {}
@@ -8386,6 +8396,7 @@ def apply_staged_proposal(
     force_conflicts: bool = False,
     keystore: MirrorKeyStore | None = None,
     aead_cls: Any | None = None,
+    learned_person_names: Sequence[str] | None = None,
 ) -> dict[str, MirrorApplyResult]:
     """Re-verify `base_source_sha256` against real disk and atomically apply a `StagedProposal`."""
     if not isinstance(proposal, StagedProposal):
@@ -8534,6 +8545,11 @@ def apply_staged_proposal(
                 force_full=False,
                 keystore=keystore,
                 aead_cls=aead_cls,
+                learned_person_names=(
+                    tuple(learned_person_names)
+                    if (cfg.profile == "vault" and learned_person_names)
+                    else None
+                ),
             )
 
         results[pid] = MirrorApplyResult(

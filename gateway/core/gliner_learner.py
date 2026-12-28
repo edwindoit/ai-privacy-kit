@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .contracts import ContractValidationError, CoreGatewayError, SensitivityLevel
-from .control_center import ControlCenterStore
+from .control_center import ControlCenterStore, is_local_only_lockdown
 from .masked_mirror import (
     MirrorProjectRegistry,
     _atomic_write_nofollow,
@@ -65,6 +65,7 @@ from .person_scorer import (
 )
 from .router import parse_frontmatter
 from .telemetry import (
+    is_macos_system_root_symlink,
     open_parent_dir_nofollow,
     reject_symlinks,
     utc_now_iso,
@@ -999,8 +1000,8 @@ def _load_gliner_control_settings(
     *,
     control_settings_path: Path | str | None = None,
     store_path: Path | str | None = None,
-) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
-    """Return `(gliner_auto_learn_enabled, mirror_strict_allowlist, mirror_strict_additions)` fail-safe."""
+) -> tuple[bool, tuple[str, ...], tuple[str, ...], bool]:
+    """Return `(gliner_auto_learn_enabled, mirror_strict_allowlist, mirror_strict_additions, lockdown)` fail-safe."""
     if control_settings_path is not None:
         path = Path(control_settings_path).expanduser()
     elif store_path is not None:
@@ -1009,15 +1010,17 @@ def _load_gliner_control_settings(
         path = Path.home() / DEFAULT_CONTROL_SETTINGS_RELPATH
     try:
         if not path.exists():
-            return True, (), ()
+            return True, (), (), False
         settings = ControlCenterStore(path=path).get()
         return (
             bool(settings.gliner_auto_learn_enabled),
             tuple(settings.mirror_strict_allowlist),
             tuple(settings.mirror_strict_additions),
+            bool(is_local_only_lockdown(settings)),
         )
     except Exception:
-        return True, (), ()
+        # Fail closed on lockdown when persisted control settings exist but cannot be read safely.
+        return True, (), (), True
 
 
 def is_gliner_auto_learn_enabled(
@@ -1026,7 +1029,7 @@ def is_gliner_auto_learn_enabled(
     store_path: Path | str | None = None,
 ) -> bool:
     """Return Control Center's `gliner_auto_learn_enabled` toggle (defaults True if absent/unreadable)."""
-    enabled, _, _ = _load_gliner_control_settings(
+    enabled, _, _, _ = _load_gliner_control_settings(
         control_settings_path=control_settings_path,
         store_path=store_path,
     )
@@ -1333,15 +1336,71 @@ def _validate_sys_executable_for_gliner() -> Path | None:
     if direct is not None:
         return direct
     # Support symlinked venv / package-manager Python (e.g., `uv tool install`, Homebrew) ONLY when
-    # the symlink itself is owned by current euid/root and its realpath passes full nofollow validation.
-    try:
-        lstat_st = os.lstat(raw_exe)
-    except OSError:
+    # every symlink hop along `raw_exe` (including intermediate package links like Homebrew `opt/python@...`)
+    # sits inside trusted ancestors (`open_parent_dir_nofollow(..., verify_trusted_ancestors=True, allow_leaf_symlink=True)`),
+    # is owned by current euid/root, and resolves to a realpath that passes full nofollow validation.
+    cur_path = Path(raw_exe).expanduser()
+    if not cur_path.is_absolute():
         return None
-    if hasattr(os, "geteuid") and lstat_st.st_uid not in (os.geteuid(), 0):
-        return None
-    resolved = os.path.realpath(raw_exe)
-    return _validate_gliner_python(resolved)
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
+
+    for _hop in range(16):
+        validated = _validate_gliner_python(cur_path)
+        if validated is not None:
+            return validated
+
+        parts = cur_path.parts
+        if len(parts) < 2:
+            return None
+        prefix = Path(parts[0])
+        symlink_idx: int | None = None
+        for idx in range(1, len(parts)):
+            prefix = prefix / parts[idx]
+            if idx == 1 and sys.platform == "darwin" and parts[0] == "/" and is_macos_system_root_symlink(prefix):
+                continue
+            try:
+                st = os.lstat(prefix)
+            except OSError:
+                return None
+            if stat.S_ISLNK(st.st_mode):
+                symlink_idx = idx
+                break
+
+        if symlink_idx is None:
+            return None
+
+        hop_path = Path(*parts[: symlink_idx + 1])
+        try:
+            parent_fd, leaf_name = open_parent_dir_nofollow(
+                hop_path,
+                create_missing=False,
+                error_cls=GlinerLearnerSecurityError,
+                label="gliner python interpreter",
+                allow_leaf_symlink=True,
+                verify_trusted_ancestors=True,
+            )
+        except (GlinerLearnerSecurityError, OSError):
+            return None
+        try:
+            lstat_st = os.lstat(leaf_name, dir_fd=parent_fd)
+            if not stat.S_ISLNK(lstat_st.st_mode):
+                return None
+            if euid is not None and lstat_st.st_uid not in (euid, 0):
+                return None
+            link_target = os.readlink(leaf_name, dir_fd=parent_fd)
+        except OSError:
+            return None
+        finally:
+            os.close(parent_fd)
+
+        if os.path.isabs(link_target):
+            expanded_prefix = Path(os.path.normpath(link_target))
+        else:
+            expanded_prefix = Path(os.path.normpath(str(hop_path.parent / link_target)))
+        rest = parts[symlink_idx + 1 :]
+        cur_path = expanded_prefix.joinpath(*rest) if rest else expanded_prefix
+
+    return None
 
 
 def resolve_gliner_python(python_path: Path | str | None = None) -> Path | None:
@@ -1483,6 +1542,7 @@ def build_prefetch_gliner_env(
     env["HF_HUB_DISABLE_TELEMETRY"] = "1"
     env["DO_NOT_TRACK"] = "1"
     env["TOKENIZERS_PARALLELISM"] = "false"
+    env["PYTHONSAFEPATH"] = "1"
     for off_key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
         env.pop(off_key, None)
 
@@ -1512,6 +1572,7 @@ def build_offline_gliner_env(
     env["HF_HUB_DISABLE_TELEMETRY"] = "1"
     env["DO_NOT_TRACK"] = "1"
     env["TOKENIZERS_PARALLELISM"] = "false"
+    env["PYTHONSAFEPATH"] = "1"
     # Explicitly strip all proxy variables so zero network calls can route out during prose scanning.
     for proxy_key in (
         "HTTP_PROXY",
@@ -1542,12 +1603,14 @@ def _run_bounded_python_subprocess(
 ) -> dict[str, Any]:
     """Run one bounded isolated Python subprocess (`shell=False`) and parse its JSON stdout."""
     deadline = time.monotonic() + max(0.05, float(timeout_s))
+    proc_env = dict(env)
+    proc_env["PYTHONSAFEPATH"] = "1"
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.PIPE,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "shell": False,
-        "env": dict(env),
+        "env": proc_env,
     }
     if os.name == "posix":
         popen_kwargs["start_new_session"] = True
@@ -1576,7 +1639,7 @@ def _run_bounded_python_subprocess(
     overflow_flag = threading.Event()
     wake_event = threading.Event()
 
-    def _read_bounded(pipe: Any, sink: list[bytes], max_bytes: int) -> None:
+    def _read_bounded_stdout(pipe: Any, sink: list[bytes], max_bytes: int) -> None:
         total = 0
         try:
             while True:
@@ -1590,6 +1653,27 @@ def _run_bounded_python_subprocess(
                     wake_event.set()
                     break
                 sink.append(piece)
+        except OSError:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except (OSError, ValueError):
+                pass
+
+    def _drain_stderr(pipe: Any, sink: list[bytes], max_bytes: int) -> None:
+        kept = 0
+        try:
+            while True:
+                piece = pipe.read(65_536)
+                if not piece:
+                    break
+                if kept < max_bytes:
+                    remain = max_bytes - kept
+                    if remain > 0:
+                        chunk = piece[:remain]
+                        sink.append(chunk)
+                        kept += len(chunk)
         except OSError:
             pass
         finally:
@@ -1617,12 +1701,12 @@ def _run_bounded_python_subprocess(
             wake_event.set()
 
     t_out = threading.Thread(
-        target=_read_bounded,
+        target=_read_bounded_stdout,
         args=(proc.stdout, stdout_chunks, MAX_WORKER_STDOUT_BYTES),
         daemon=True,
     )
     t_err = threading.Thread(
-        target=_read_bounded,
+        target=_drain_stderr,
         args=(proc.stderr, stderr_chunks, MAX_WORKER_STDERR_BYTES),
         daemon=True,
     )
@@ -2121,10 +2205,12 @@ def _run_gliner_learn_locked(
     prev_state = load_learned_store_state(s_path)
     existing_names: list[str] = list(prev_state["names"])
     prev_mtimes: dict[str, dict[str, Any]] = dict(prev_state["file_mtimes"])
-    _, ctrl_strict_allowlist, ctrl_strict_additions = _load_gliner_control_settings(
+    _, ctrl_strict_allowlist, ctrl_strict_additions, ctrl_lockdown = _load_gliner_control_settings(
         control_settings_path=control_settings_path,
         store_path=s_path,
     )
+    if ctrl_lockdown:
+        allow_model_download = False
 
     if not target_roots:
         return GlinerLearnResult(

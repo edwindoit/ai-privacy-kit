@@ -5309,6 +5309,10 @@ class _PrivacyThreadingHTTPServer(http.server.ThreadingHTTPServer):
         super().__init__(server_address, handler_cls)
 
 
+class _MirrorBgJobSkipped(Exception):
+    """Internal control-flow signal when a background mirror job guard declines submission."""
+
+
 @dataclass
 class _ProxyRuntimeState:
     config: ProxyConfig
@@ -5494,16 +5498,20 @@ class _ProxyRuntimeState:
         state_dir: Path,
         worker_fn: Callable[[Callable[[dict[str, Any]], None]], None],
         pre_register_fn: Callable[[], None] | None = None,
+        guard_fn: Callable[[], bool] | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         """Launch or deduplicate a single-flight background mirror job for `project_id`.
 
         Enforces strict lock order `mirror_bg_lock -> mirrors_lock -> mirrors_cache_lock`.
         Returns ``(already_running, sync_progress)``.
         Raises ``RuntimeError("server_shutting_down")`` if shutdown has started.
+        Raises ``_MirrorBgJobSkipped`` if ``guard_fn`` returns ``False`` under ``mirror_bg_lock``.
         """
         with self.mirror_bg_lock:
             if self.mirror_bg_shutting_down:
                 raise RuntimeError("server_shutting_down")
+            if guard_fn is not None and not guard_fn():
+                raise _MirrorBgJobSkipped()
             existing_fut = self.mirror_bg_active.get(project_id)
             if (existing_fut is not None and not existing_fut.done()) or (
                 _probe_mirror_sync_lock_held(state_dir) is True
@@ -10430,12 +10438,23 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         )
                         return
 
+                has_vault_project = any(cfg.profile == "vault" for cfg in project_configs.values())
+                vault_learned_names = (
+                    self._state.load_vault_learned_names(
+                        profile="vault",
+                        ctrl_settings=ctrl_settings,
+                    )
+                    if has_vault_project
+                    else ()
+                )
+
                 try:
                     apply_results = apply_staged_proposal(
                         proposal,
                         project_configs,
                         selected_paths=selected_paths,
                         force_conflicts=force,
+                        learned_person_names=vault_learned_names,
                     )
                 except MirrorSecurityError as exc:
                     raise _HttpRequestError(
@@ -14408,7 +14427,7 @@ class PrivacyProxyServer:
         )
         self._httpd: _PrivacyThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
-        self._scheduler_stop = threading.Event()
+        self._scheduler_stop: threading.Event | None = None
         self._scheduler_thread: threading.Thread | None = None
         self._last_gliner_attempt_mono: float | None = None
         self._lock = threading.Lock()
@@ -14475,6 +14494,14 @@ class PrivacyProxyServer:
             )
         return self._httpd
 
+    def _is_scheduler_stopped(self, stop_evt: threading.Event | None = None) -> bool:
+        if stop_evt is not None and stop_evt.is_set():
+            return True
+        cur = self._scheduler_stop
+        if cur is not None and cur.is_set():
+            return True
+        return bool(self._state.mirror_bg_shutting_down)
+
     def _start_bg_scheduler_locked(self) -> None:
         """Start the lightweight background scheduler thread when any periodic interval is enabled.
 
@@ -14486,9 +14513,11 @@ class PrivacyProxyServer:
             return
         if self._scheduler_thread is not None and self._scheduler_thread.is_alive():
             return
-        self._scheduler_stop.clear()
+        stop_evt = threading.Event()
+        self._scheduler_stop = stop_evt
         self._scheduler_thread = threading.Thread(
             target=self._run_bg_scheduler,
+            args=(stop_evt,),
             name="privacy-bg-scheduler",
             daemon=True,
         )
@@ -14498,10 +14527,11 @@ class PrivacyProxyServer:
         self,
         *,
         profiles: frozenset[str] | None = None,
+        stop_evt: threading.Event | None = None,
     ) -> int:
         """Submit incremental background syncs for idle registered mirrors (preserving encryption)."""
         state = self._state
-        if self._scheduler_stop.is_set() or state.mirrors_root is None:
+        if self._is_scheduler_stopped(stop_evt) or state.mirrors_root is None:
             return 0
         ctrl_settings = state.control_store.get()
         if is_local_only_lockdown(ctrl_settings):
@@ -14525,7 +14555,7 @@ class PrivacyProxyServer:
 
         submitted = 0
         for entry in entries:
-            if self._scheduler_stop.is_set():
+            if self._is_scheduler_stopped(stop_evt):
                 break
             if profiles is not None and entry.profile not in profiles:
                 continue
@@ -14556,6 +14586,51 @@ class PrivacyProxyServer:
                 ctrl_settings=ctrl_settings,
             )
 
+            def _make_guard(
+                g_pid: str = entry.project_id,
+                g_state_dir: Path = item_state_dir,
+                g_src_root: Path = src_root,
+                g_profile: str = entry.profile,
+                g_enc: bool = item_encrypted,
+            ) -> Callable[[], bool]:
+                def _guard() -> bool:
+                    # Runs atomically under `mirror_bg_lock`; enforce lock order `mirror_bg_lock -> mirrors_lock`.
+                    if self._is_scheduler_stopped(stop_evt):
+                        return False
+                    with state.mirrors_lock:
+                        fresh_ctrl = state.control_store.get()
+                        if is_local_only_lockdown(fresh_ctrl):
+                            return False
+                        try:
+                            st_cur = os.lstat(registry_path)
+                        except OSError:
+                            return False
+                        if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISREG(st_cur.st_mode):
+                            return False
+                        try:
+                            fresh_reg = MirrorProjectRegistry.load_or_create(mirrors_root)
+                        except Exception:
+                            return False
+                        fresh_entry = fresh_reg.get(g_pid)
+                        if fresh_entry is None:
+                            return False
+                        if (
+                            Path(fresh_entry.state_dir) != g_state_dir
+                            or Path(fresh_entry.source_root) != g_src_root
+                            or fresh_entry.profile != g_profile
+                        ):
+                            return False
+                        fresh_enc = state.should_encrypt_mirror_sync(
+                            g_state_dir,
+                            g_pid,
+                            fresh_ctrl,
+                        )
+                        if fresh_enc != g_enc:
+                            return False
+                    return True
+
+                return _guard
+
             def _make_worker(
                 w_cfg: ProjectMirrorConfig = cfg,
                 w_enc: bool = item_encrypted,
@@ -14573,6 +14648,8 @@ class PrivacyProxyServer:
                     )
                     with state.mirrors_lock:
                         post_reg = MirrorProjectRegistry.load_or_create(mirrors_root)
+                        if post_reg.get(w_cfg.project_id) is None:
+                            return
                         post_reg.upsert(w_cfg, sync_res)
                         post_reg.save()
 
@@ -14583,7 +14660,10 @@ class PrivacyProxyServer:
                     project_id=cfg.project_id,
                     state_dir=cfg.state_dir,
                     worker_fn=_make_worker(),
+                    guard_fn=_make_guard(),
                 )
+            except _MirrorBgJobSkipped:
+                continue
             except RuntimeError:
                 break
             except Exception:
@@ -14631,15 +14711,17 @@ class PrivacyProxyServer:
                     return True
         return False
 
-    def _run_nightly_gliner_tick(self) -> bool:
-        """Run local GLiNER learning on the background scheduler thread when due."""
+    def _run_nightly_gliner_tick(self, *, stop_evt: threading.Event | None = None) -> bool:
+        """Dispatch local GLiNER learning on a dedicated daemon thread when due."""
         state = self._state
-        if self._scheduler_stop.is_set():
+        if self._is_scheduler_stopped(stop_evt):
             return False
         gliner_interval = float(state.config.gliner_nightly_interval_s)
         if gliner_interval <= 0.0:
             return False
         ctrl_settings = state.control_store.get()
+        if is_local_only_lockdown(ctrl_settings):
+            return False
         if not bool(ctrl_settings.gliner_auto_learn_enabled):
             return False
         run_fn = state.gliner_run_fn
@@ -14673,44 +14755,66 @@ class PrivacyProxyServer:
             if status_raw is not None
             else ""
         )
-        should_run = False
+        is_due = False
         if last_run_str:
             last_dt = _parse_activity_iso_dt(last_run_str)
             if last_dt is not None:
                 age_s = (datetime.now(timezone.utc) - last_dt).total_seconds()
                 if age_s >= gliner_interval:
-                    should_run = True
+                    is_due = True
         else:
-            if self._has_idle_vault_mirror():
-                should_run = True
+            is_due = True
 
-        if not should_run:
+        if not is_due or not self._has_idle_vault_mirror():
             return False
 
         if not state.gliner_run_lock.acquire(blocking=False):
             return False
         state.gliner_running = True
         self._last_gliner_attempt_mono = time.monotonic()
-        raw_res: Any = None
+
+        def _nightly_gliner_worker() -> None:
+            raw_res: Any = None
+            try:
+                raw_res = run_fn()
+            except Exception:
+                raw_res = None
+            finally:
+                state.gliner_running = False
+                try:
+                    state.gliner_run_lock.release()
+                except RuntimeError:
+                    pass
+
+            if self._is_scheduler_stopped(stop_evt):
+                return
+            sanitized = _sanitize_gliner_run_result(raw_res) if isinstance(raw_res, Mapping) else None
+            if sanitized is not None and sanitized.get("ok") and int(sanitized.get("new_names_added", 0)) > 0:
+                try:
+                    self._run_periodic_mirror_sync_tick(
+                        profiles=frozenset({"vault"}),
+                        stop_evt=stop_evt,
+                    )
+                except Exception:
+                    pass
+
+        worker_thread = threading.Thread(
+            target=_nightly_gliner_worker,
+            name="privacy-gliner-nightly",
+            daemon=True,
+        )
         try:
-            raw_res = run_fn()
+            worker_thread.start()
         except Exception:
-            raw_res = None
-        finally:
             state.gliner_running = False
             try:
                 state.gliner_run_lock.release()
             except RuntimeError:
                 pass
-
-        if self._scheduler_stop.is_set():
-            return True
-        sanitized = _sanitize_gliner_run_result(raw_res) if isinstance(raw_res, Mapping) else None
-        if sanitized is not None and sanitized.get("ok") and int(sanitized.get("new_names_added", 0)) > 0:
-            self._run_periodic_mirror_sync_tick(profiles=frozenset({"vault"}))
+            return False
         return True
 
-    def _run_bg_scheduler(self) -> None:
+    def _run_bg_scheduler(self, stop_evt: threading.Event) -> None:
         """Daemon scheduler loop for periodic mirror auto-sync and nightly local GLiNER learning."""
         mirror_interval = float(self._state.config.mirror_auto_sync_interval_s)
         gliner_interval = float(self._state.config.gliner_nightly_interval_s)
@@ -14720,32 +14824,32 @@ class PrivacyProxyServer:
         gliner_poll_interval = min(gliner_interval, 300.0) if gliner_interval > 0.0 else math.inf
         next_gliner_tick = (now + min(gliner_interval, 0.25)) if gliner_interval > 0.0 else math.inf
 
-        while not self._scheduler_stop.is_set():
+        while not stop_evt.is_set():
             now_mono = time.monotonic()
             next_due = min(next_mirror_tick, next_gliner_tick)
             if not math.isfinite(next_due):
                 break
             wait_s = max(0.0, next_due - now_mono)
-            if wait_s > 0.0 and self._scheduler_stop.wait(timeout=wait_s):
+            if wait_s > 0.0 and stop_evt.wait(timeout=wait_s):
                 break
-            if self._scheduler_stop.is_set():
+            if stop_evt.is_set():
                 break
 
             now_mono = time.monotonic()
             if mirror_interval > 0.0 and now_mono >= next_mirror_tick:
                 try:
-                    self._run_periodic_mirror_sync_tick()
+                    self._run_periodic_mirror_sync_tick(stop_evt=stop_evt)
                 except Exception:
                     pass
                 next_mirror_tick = time.monotonic() + mirror_interval
 
-            if self._scheduler_stop.is_set():
+            if stop_evt.is_set():
                 break
 
             now_mono = time.monotonic()
             if gliner_interval > 0.0 and now_mono >= next_gliner_tick:
                 try:
-                    self._run_nightly_gliner_tick()
+                    self._run_nightly_gliner_tick(stop_evt=stop_evt)
                 except Exception:
                     pass
                 next_gliner_tick = time.monotonic() + gliner_poll_interval
@@ -14755,6 +14859,8 @@ class PrivacyProxyServer:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
+            with self._state.mirror_bg_lock:
+                self._state.mirror_bg_shutting_down = False
             httpd = self._bind_httpd()
             self._thread = threading.Thread(
                 target=httpd.serve_forever,
@@ -14768,6 +14874,8 @@ class PrivacyProxyServer:
     def serve_forever(self) -> None:
         """Bind and serve requests synchronously until `shutdown()` or KeyboardInterrupt."""
         with self._lock:
+            with self._state.mirror_bg_lock:
+                self._state.mirror_bg_shutting_down = False
             httpd = self._bind_httpd()
             self._start_bg_scheduler_locked()
         try:
@@ -14781,10 +14889,13 @@ class PrivacyProxyServer:
             httpd = self._httpd
             thread = self._thread
             sched_thread = self._scheduler_thread
+            sched_stop = self._scheduler_stop
             self._httpd = None
             self._thread = None
             self._scheduler_thread = None
-        self._scheduler_stop.set()
+            self._scheduler_stop = None
+        if sched_stop is not None:
+            sched_stop.set()
         if sched_thread is not None and sched_thread.is_alive():
             sched_thread.join(timeout=5.0)
         if httpd is not None:

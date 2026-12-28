@@ -3435,6 +3435,7 @@ def _run_mirror(args: argparse.Namespace) -> int:
             dry_run=bool(args.dry_run),
             force_overwrite_conflicts=bool(args.force_conflicts),
             keystore=ks,
+            learned_person_names=_vault_learned_names(cfg.profile),
         )
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror apply (dry_run={res.dry_run}): applied={len(res.applied_files)} conflicts={len(res.conflict_files)}")
         return 0
@@ -3663,8 +3664,9 @@ def build_default_mcp_server(
 
     Note: `audit_log_path` is not written to directly by this MCP server; its parent
     directory is added to `extra_deny_paths` (alongside mirror state, proposals, any
-    `KeyFileKeyStore.key_dir`, and Control Center settings directories) so sandboxed
-    tools cannot read or modify local audit ledgers, wrapping keys, or gateway state.
+    `KeyFileKeyStore.key_dir`, Control Center settings, and learned entities paths)
+    so sandboxed tools cannot read or modify local audit ledgers, wrapping keys,
+    learned person stores, or gateway state.
     """
     from .core.browser_agent import (  # noqa: PLC0415
         BrowserSafetyPolicy,
@@ -3751,6 +3753,48 @@ def build_default_mcp_server(
         deny_paths.append(resolved_settings.parent)
     if isinstance(eff_keystore, KeyFileKeyStore):
         deny_paths.append(eff_keystore.key_dir)
+
+    resolved_learned = _resolve_learned_entities_path(
+        settings_path=resolved_settings,
+        mirrors_root=resolved_mirrors,
+    )
+    learned_deny_candidates: list[Path] = [resolved_learned]
+    env_learned_raw = (os.environ.get("AI_PRIVACY_KIT_LEARNED_ENTITIES_PATH") or "").strip()
+    if env_learned_raw:
+        env_learned_p = Path(env_learned_raw).expanduser()
+        if env_learned_p not in learned_deny_candidates:
+            learned_deny_candidates.append(env_learned_p)
+    workspace_mirror_roots = [
+        Path(os.path.realpath(str(ws.mirror_root)))
+        for ws in workspaces
+        if getattr(ws, "mirror_root", None) is not None
+    ]
+    broad_deny_roots = {
+        Path("/"),
+        Path.home(),
+        Path(os.path.realpath(str(Path.home()))),
+        Path("/tmp"),
+        Path("/private/tmp"),
+        Path("/var"),
+        Path("/private/var"),
+    }
+    for lp in learned_deny_candidates:
+        if lp not in deny_paths:
+            deny_paths.append(lp)
+        lp_parent = lp.parent
+        lp_parent_real = Path(os.path.realpath(str(lp_parent)))
+        contains_workspace = any(
+            ws_root == lp_parent_real or lp_parent_real in ws_root.parents
+            for ws_root in workspace_mirror_roots
+        )
+        if (
+            lp_parent not in deny_paths
+            and lp_parent != lp
+            and lp_parent not in broad_deny_roots
+            and lp_parent_real not in broad_deny_roots
+            and not contains_workspace
+        ):
+            deny_paths.append(lp_parent)
 
     read_only = not bool(allow_edits)
     handlers = PrivacyMcpHandlers(
@@ -4212,17 +4256,16 @@ def _run_proposals(args: argparse.Namespace) -> int:
     proposals_dir = resolve_proposals_dir(getattr(args, "proposals_dir", None))
     mirrors_root = _resolve_mirrors_root(getattr(args, "mirrors_root", None))
     settings_path = resolve_control_settings_path(getattr(args, "settings_path", None))
-    cc_settings = _load_persisted_control_settings(settings_path)
+    cc_settings = _load_persisted_control_settings(settings_path) or ControlCenterSettings()
     learned_store_path = _resolve_learned_entities_path(
         settings_path=settings_path,
         mirrors_root=mirrors_root,
     )
 
     def _vault_learned_names(profile: str) -> tuple[str, ...]:
-        gliner_enabled = True if cc_settings is None else bool(cc_settings.gliner_auto_learn_enabled)
-        if not gliner_enabled or profile == "code":
+        if not bool(cc_settings.gliner_auto_learn_enabled) or profile != "vault":
             return ()
-        return load_learned_person_names(learned_store_path) or ControlCenterSettings()
+        return load_learned_person_names(learned_store_path)
     store = StagedProposalStore(proposals_dir)
     action = args.proposals_action
 
@@ -4364,10 +4407,13 @@ def _run_proposals(args: argparse.Namespace) -> int:
                     )
                 return 2
 
+        has_vault_project = any(cfg.profile == "vault" for cfg in project_configs.values())
+        vault_learned_names = _vault_learned_names("vault") if has_vault_project else ()
         results = apply_staged_proposal(
             proposal,
             project_configs,
             force_conflicts=bool(args.force),
+            learned_person_names=vault_learned_names,
         )
         clean_apply = _is_clean_apply(results)
         deleted = store.delete(proposal.proposal_id) if clean_apply else False

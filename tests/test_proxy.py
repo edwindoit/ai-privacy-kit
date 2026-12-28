@@ -17013,6 +17013,233 @@ class PeriodicMirrorAutoSyncAndNightlyGlinerTests(unittest.TestCase):
                 self.assertEqual(st_c2, 200)
                 self.assertFalse(json.loads(raw_c2.decode("utf-8"))["gliner_learner"]["scheduled"])
 
+    def test_nightly_gliner_blocks_lockdown_checks_idle_on_aged_runs_and_shutdown_does_not_stall(self) -> None:
+        import fcntl
+        import time
+        from gateway.core.masked_mirror import MIRROR_SYNC_LOCK_FILENAME, onboard_project_mirror
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mirrors_root = root / "mirrors"
+            vault_src = root / "vault-src"
+            vault_src.mkdir()
+            (vault_src / "memo.md").write_text("Quarterly memo.\n", encoding="utf-8")
+            report = onboard_project_mirror(
+                vault_src,
+                mirrors_root=mirrors_root,
+                project_id="nightly-lockdown-vault",
+                profile="vault",
+                verify_sandbox=False,
+                seed_entities=False,
+            )
+            state_dir = Path(report.entry.state_dir)
+
+            ctrl_path = root / "state" / "control-center.json"
+            ctrl_store = ControlCenterStore(path=ctrl_path)
+            ctrl_store.update({"lockdown": True})
+
+            run_started = threading.Event()
+            release_run = threading.Event()
+            run_calls = {"n": 0}
+
+            def _blocking_gliner_run() -> dict[str, Any]:
+                run_calls["n"] += 1
+                run_started.set()
+                release_run.wait(timeout=10.0)
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "new_names_added": 0,
+                    "learned_count": 0,
+                    "files_scanned": 0,
+                    "last_run_at": "2026-12-28T04:00:00Z",
+                }
+
+            status_box: dict[str, Any] = {
+                "installed": True,
+                "scheduled": True,
+                "last_run_at": "2020-01-01T00:00:00Z",  # aged > 24h
+                "learned_count": 0,
+                "can_run_now": True,
+            }
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "audit.jsonl",
+                control_settings_path=ctrl_path,
+                mirrors_root=mirrors_root,
+                mirror_auto_sync_interval_s=0.0,
+                gliner_nightly_interval_s=86400.0,
+            )
+
+            srv = PrivacyProxyServer(
+                cfg,
+                control_store=ctrl_store,
+                gliner_status_provider=lambda: dict(status_box),
+                gliner_run_fn=_blocking_gliner_run,
+            )
+            try:
+                # 1. Under lockdown=True, nightly tick MUST return False and never call run_fn.
+                self.assertFalse(srv._run_nightly_gliner_tick())
+                self.assertEqual(run_calls["n"], 0)
+
+                # 2. Under lockdown=False, an aged run MUST STILL enforce idle vault mirror check.
+                ctrl_store.update({"lockdown": False})
+                lock_file = state_dir / MIRROR_SYNC_LOCK_FILENAME
+                fd = os.open(str(lock_file), os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertFalse(srv._run_nightly_gliner_tick())
+                    self.assertEqual(run_calls["n"], 0)
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+
+                # 3. S1: Starting server dispatches nightly run on daemon thread so shutdown() never stalls.
+                srv.start()
+                self.assertTrue(run_started.wait(timeout=5.0))
+                self.assertEqual(run_calls["n"], 1)
+
+                t0 = time.monotonic()
+                srv.shutdown()
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 2.0, f"shutdown() stalled for {elapsed:.2f}s on in-flight GLiNER run")
+
+                # Clean restart with fresh per-start stop_evt works while prior GLiNER run finishes.
+                release_run.set()
+                srv.start()
+                srv.shutdown()
+            finally:
+                release_run.set()
+                srv.shutdown()
+
+    def test_periodic_mirror_sync_toctou_removal_and_encryption_migration(self) -> None:
+        import shutil
+        from gateway.core import proxy as proxy_mod
+        from gateway.core.masked_mirror import (
+            MirrorProjectRegistry,
+            ProjectPseudonymStore,
+            onboard_project_mirror,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mirrors_root = root / "mirrors"
+            src = root / "proj-race"
+            src.mkdir()
+            (src / "readme.md").write_text("Hello race test.\n", encoding="utf-8")
+
+            report = onboard_project_mirror(
+                src,
+                mirrors_root=mirrors_root,
+                project_id="race-proj",
+                profile="vault",
+                verify_sandbox=False,
+                seed_entities=False,
+            )
+            state_dir = Path(report.entry.state_dir)
+
+            ctrl_path = root / "state" / "control-center.json"
+            ctrl_store = ControlCenterStore(path=ctrl_path)
+            ctrl_store.update({"lockdown": False, "encrypt_pseudonym_maps": False})
+
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "audit.jsonl",
+                control_settings_path=ctrl_path,
+                mirrors_root=mirrors_root,
+                mirror_auto_sync_interval_s=0.0,
+            )
+
+            # Case 1: Concurrent removal BEFORE submit_mirror_bg_job acquires mirror_bg_lock.
+            with PrivacyProxyServer(cfg, control_store=ctrl_store) as srv:
+                orig_build = srv._state.build_live_mirror_config_for_entry
+
+                def _remove_during_prepare(entry_arg, ctrl_arg):
+                    res_cfg = orig_build(entry_arg, ctrl_arg)
+                    with srv._state.mirrors_lock:
+                        r = MirrorProjectRegistry.load_or_create(mirrors_root)
+                        r.remove("race-proj")
+                        r.save()
+                    shutil.rmtree(state_dir, ignore_errors=True)
+                    return res_cfg
+
+                with mock.patch.object(
+                    srv._state,
+                    "build_live_mirror_config_for_entry",
+                    side_effect=_remove_during_prepare,
+                ):
+                    self.assertEqual(srv._run_periodic_mirror_sync_tick(), 0)
+                self.assertFalse(state_dir.exists(), "Removed mirror state_dir must NOT be recreated")
+                self.assertIsNone(MirrorProjectRegistry.load_or_create(mirrors_root).get("race-proj"))
+
+            # Re-onboard for Case 2: Concurrent removal DURING _bg_worker must not resurrect registry entry.
+            report2 = onboard_project_mirror(
+                src,
+                mirrors_root=mirrors_root,
+                project_id="race-proj-2",
+                profile="vault",
+                verify_sandbox=False,
+                seed_entities=False,
+            )
+            worker_done = threading.Event()
+
+            def _sync_and_remove(cfg_arg, **kwargs):
+                r = MirrorProjectRegistry.load_or_create(mirrors_root)
+                r.remove("race-proj-2")
+                r.save()
+                worker_done.set()
+                return report2.sync_result
+
+            with mock.patch.object(proxy_mod, "sync_project_mirror", side_effect=_sync_and_remove):
+                with PrivacyProxyServer(cfg, control_store=ctrl_store) as srv2:
+                    self.assertEqual(srv2._run_periodic_mirror_sync_tick(), 1)
+                    self.assertTrue(worker_done.wait(timeout=5.0))
+            self.assertIsNone(
+                MirrorProjectRegistry.load_or_create(mirrors_root).get("race-proj-2"),
+                "Concurrently removed mirror must NOT be resurrected by post_reg.upsert()",
+            )
+
+            # Case 3: Concurrent encrypt_pseudonym_maps False -> True migration before submission skips cleanly.
+            report3 = onboard_project_mirror(
+                src,
+                mirrors_root=mirrors_root,
+                project_id="race-proj-3",
+                profile="vault",
+                verify_sandbox=False,
+                seed_entities=False,
+            )
+            state_dir_3 = Path(report3.entry.state_dir)
+            # Remove existing plaintext store file so should_encrypt_mirror_sync tracks encrypt_pseudonym_maps.
+            plain_store = state_dir_3 / ProjectPseudonymStore.FILENAME
+            if plain_store.exists():
+                plain_store.unlink()
+
+            sync_called = {"n": 0}
+
+            def _fail_if_called(cfg_arg, **kwargs):
+                sync_called["n"] += 1
+                return report3.sync_result
+
+            with mock.patch.object(proxy_mod, "sync_project_mirror", side_effect=_fail_if_called):
+                with PrivacyProxyServer(cfg, control_store=ctrl_store) as srv3:
+                    orig_build3 = srv3._state.build_live_mirror_config_for_entry
+
+                    def _flip_encryption_during_prepare(entry_arg, ctrl_arg):
+                        res_cfg = orig_build3(entry_arg, ctrl_arg)
+                        ctrl_store.update({"encrypt_pseudonym_maps": True})
+                        return res_cfg
+
+                    with mock.patch.object(
+                        srv3._state,
+                        "build_live_mirror_config_for_entry",
+                        side_effect=_flip_encryption_during_prepare,
+                    ):
+                        self.assertEqual(srv3._run_periodic_mirror_sync_tick(), 0)
+            self.assertEqual(sync_called["n"], 0, "Plaintext sync must NOT run after encrypt_pseudonym_maps flips True")
+            self.assertFalse(plain_store.exists(), "Plaintext pseudonym store must NOT be created after encryption toggle")
+
 
 if __name__ == "__main__":
     unittest.main()
