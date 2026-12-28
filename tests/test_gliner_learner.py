@@ -35,9 +35,11 @@ from gateway.core.gliner_learner import (  # noqa: E402
     is_valid_learned_person_name,
     load_learned_person_names,
     normalize_candidate_name,
+    prefetch_gliner_model,
     resolve_gliner_python,
     run_default_gliner_learn,
     run_gliner_learn,
+    run_gliner_worker_on_chunks,
     save_learned_store_state,
 )
 from gateway.core.masked_mirror import (  # noqa: E402
@@ -239,7 +241,204 @@ class GlinerLearnerStoreLockAndSecurityTests(unittest.TestCase):
                 with mock.patch("importlib.util.find_spec", return_value=object()):
                     resolved_sys = resolve_gliner_python(None)
                     self.assertIsNotNone(resolved_sys)
-                    self.assertEqual(resolved_sys, Path(os.path.realpath(sys.executable)))
+                    sys_exe_path = Path(sys.executable)
+                    if (
+                        sys_exe_path.parent.name == "bin"
+                        and (sys_exe_path.parent.parent / "pyvenv.cfg").is_file()
+                    ):
+                        self.assertEqual(resolved_sys, sys_exe_path)
+                    else:
+                        self.assertEqual(resolved_sys, Path(os.path.realpath(sys.executable)))
+
+    def test_verified_venv_symlink_preserves_venv_path_end_to_end(self) -> None:
+        from gateway.core import gliner_learner as gl_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Simulate a Homebrew-like base interpreter behind an intermediate package symlink.
+            cellar_bin = base / "cellar" / "py" / "bin"
+            cellar_bin.mkdir(parents=True, mode=0o700)
+            real_py = _make_executable_stub(cellar_bin / "python3.15")
+            opt_dir = base / "opt"
+            opt_dir.mkdir(mode=0o700)
+            opt_link = opt_dir / "python@3.15"
+            os.symlink(str(base / "cellar" / "py"), str(opt_link))
+
+            # Create a trusted uv/pipx/venv layout with a 0600 pyvenv.cfg.
+            venv_root = base / "uv-tool-venv"
+            venv_bin = venv_root / "bin"
+            venv_bin.mkdir(parents=True, mode=0o700)
+            cfg_path = venv_root / "pyvenv.cfg"
+            fd = os.open(str(cfg_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.write(fd, f"home = {cellar_bin}\ninclude-system-site-packages = false\n".encode("utf-8"))
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+
+            venv_py = venv_bin / "python"
+            os.symlink(str(opt_link / "bin" / "python3.15"), str(venv_py))
+
+            # 1. Explicit python_path returns <venv>/bin/python (NOT realpath!).
+            resolved_explicit = resolve_gliner_python(venv_py)
+            self.assertEqual(resolved_explicit, venv_py)
+            self.assertNotEqual(resolved_explicit, Path(os.path.realpath(str(venv_py))))
+
+            # 2. AI_PRIVACY_KIT_GLINER_PYTHON returns <venv>/bin/python.
+            with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_GLINER_PYTHON": str(venv_py)}, clear=False):
+                self.assertEqual(resolve_gliner_python(None), venv_py)
+
+            # 3. sys.executable inside a verified venv returns <venv>/bin/python (NOT dereferenced!).
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AI_PRIVACY_KIT_GLINER_PYTHON", None)
+                with (
+                    mock.patch("importlib.util.find_spec", return_value=object()),
+                    mock.patch.object(sys, "executable", str(venv_py)),
+                ):
+                    self.assertEqual(resolve_gliner_python(None), venv_py)
+                    self.assertEqual(gl_mod._validate_sys_executable_for_gliner(), venv_py)
+
+            # 4. Both prefetch_gliner_model() and run_gliner_worker_on_chunks() accept and pass <venv>/bin/python!
+            seen_pys: list[Path] = []
+
+            def _fake_run(*, py: Path, script: str, stdin_bytes: bytes, env, timeout_s: float, error_prefix: str):
+                seen_pys.append(py)
+                if error_prefix == "prefetch":
+                    return {"status": "ok", "model": DEFAULT_GLINER_MODEL}
+                return {"status": "ok", "model": DEFAULT_GLINER_MODEL, "results": [[]]}
+
+            with mock.patch.object(gl_mod, "_run_bounded_python_subprocess", side_effect=_fake_run):
+                pf = prefetch_gliner_model(python_path=venv_py, hf_home=base / "hf")
+                self.assertEqual(pf["status"], "ok")
+                wk = run_gliner_worker_on_chunks(["Met with Bettina Lindqvist."], python_path=venv_py, hf_home=base / "hf")
+                self.assertEqual(wk, [[]])
+            self.assertEqual(seen_pys, [venv_py, venv_py])
+
+            # 5. Real Python subprocess spawned via verified venv symlink discovers pyvenv.cfg (sys.prefix == venv_root).
+            real_venv_root = base / "real-venv"
+            real_venv_bin = real_venv_root / "bin"
+            real_venv_bin.mkdir(parents=True, mode=0o700)
+            real_cfg = real_venv_root / "pyvenv.cfg"
+            fd_cfg = os.open(
+                str(real_cfg),
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                os.write(
+                    fd_cfg,
+                    f"home = {Path(os.path.realpath(sys.executable)).parent}\ninclude-system-site-packages = false\n".encode("utf-8"),
+                )
+                os.fchmod(fd_cfg, 0o600)
+            finally:
+                os.close(fd_cfg)
+            real_venv_py = real_venv_bin / "python"
+            os.symlink(sys.executable, str(real_venv_py))
+            resolved_real_venv = resolve_gliner_python(real_venv_py)
+            self.assertEqual(resolved_real_venv, real_venv_py)
+            probe = gl_mod._run_bounded_python_subprocess(
+                py=resolved_real_venv,
+                script="import json, os, sys; print(json.dumps({'status': 'ok', 'prefix': os.path.realpath(sys.prefix)}))",
+                stdin_bytes=b"",
+                env=build_offline_gliner_env(resolved_real_venv, hf_home=base / "hf"),
+                timeout_s=10.0,
+                error_prefix="worker",
+            )
+            self.assertEqual(probe["prefix"], os.path.realpath(str(real_venv_root)))
+
+    def test_venv_symlink_validation_fails_closed_on_all_attack_vectors(self) -> None:
+        from gateway.core import gliner_learner as gl_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real_py = _make_executable_stub(base / "real_python")
+
+            def _make_venv(name: str, *, cfg_mode: int = 0o600, cfg_symlink: bool = False) -> tuple[Path, Path, Path]:
+                vroot = base / name
+                vbin = vroot / "bin"
+                vbin.mkdir(parents=True, mode=0o700)
+                cfg = vroot / "pyvenv.cfg"
+                if cfg_symlink:
+                    backing = base / f"{name}_backing.cfg"
+                    fd_b = os.open(str(backing), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    try:
+                        os.write(fd_b, b"home = /usr/bin\n")
+                        os.fchmod(fd_b, 0o600)
+                    finally:
+                        os.close(fd_b)
+                    os.symlink(str(backing), str(cfg))
+                else:
+                    fd_c = os.open(str(cfg), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    try:
+                        os.write(fd_c, b"home = /usr/bin\n")
+                        os.fchmod(fd_c, cfg_mode)
+                    finally:
+                        os.close(fd_c)
+                vpy = vbin / "python"
+                return vroot, cfg, vpy
+
+            def _assert_rejected(candidate: Path | str) -> None:
+                self.assertIsNone(resolve_gliner_python(candidate))
+                with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_GLINER_PYTHON": str(candidate)}, clear=False):
+                    self.assertIsNone(resolve_gliner_python(None))
+                with self.assertRaises(GlinerLearnerSecurityError):
+                    prefetch_gliner_model(python_path=candidate, hf_home=base / "hf")
+                with self.assertRaises(GlinerLearnerSecurityError):
+                    run_gliner_worker_on_chunks(["Test chunk."], python_path=candidate, hf_home=base / "hf")
+
+            # 1. Non-venv symlink (even inside a `bin/` directory without pyvenv.cfg).
+            non_venv_bin = base / "plain" / "bin"
+            non_venv_bin.mkdir(parents=True, mode=0o700)
+            non_venv_sym = non_venv_bin / "python"
+            os.symlink(str(real_py), str(non_venv_sym))
+            _assert_rejected(non_venv_sym)
+
+            # 2. Loose group-writable pyvenv.cfg (0o620) MUST fail closed (including sys.executable!).
+            _, _, loose_cfg_py = _make_venv("venv-loose-cfg", cfg_mode=0o620)
+            os.symlink(str(real_py), str(loose_cfg_py))
+            _assert_rejected(loose_cfg_py)
+            with mock.patch.object(sys, "executable", str(loose_cfg_py)):
+                self.assertIsNone(gl_mod._validate_sys_executable_for_gliner())
+
+            # 3. Symlinked pyvenv.cfg MUST fail closed (including sys.executable!).
+            _, _, sym_cfg_py = _make_venv("venv-sym-cfg", cfg_symlink=True)
+            os.symlink(str(real_py), str(sym_cfg_py))
+            _assert_rejected(sym_cfg_py)
+            with mock.patch.object(sys, "executable", str(sym_cfg_py)):
+                self.assertIsNone(gl_mod._validate_sys_executable_for_gliner())
+
+            # 4. Symlink loop MUST fail closed.
+            _, _, loop_py = _make_venv("venv-loop")
+            loop_b = loop_py.parent / "python3"
+            os.symlink(str(loop_b), str(loop_py))
+            os.symlink(str(loop_py), str(loop_b))
+            _assert_rejected(loop_py)
+
+            # 5. World-writable immediate parent on an intermediate symlink hop MUST fail closed.
+            ww_hop_dir = base / "ww-hop-dir"
+            ww_hop_dir.mkdir(mode=0o700)
+            ww_hop_link = ww_hop_dir / "hop_python"
+            os.symlink(str(real_py), str(ww_hop_link))
+            fd_ww = os.open(str(ww_hop_dir), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fchmod(fd_ww, 0o777)
+            finally:
+                os.close(fd_ww)
+            _, _, ww_venv_py = _make_venv("venv-ww-hop")
+            os.symlink(str(ww_hop_link), str(ww_venv_py))
+            _assert_rejected(ww_venv_py)
+
+            # 6. Leaf symlink target with trailing '/' MUST fail closed.
+            _, _, slash_py = _make_venv("venv-trailing-slash")
+            os.symlink(f"{real_py}/", str(slash_py))
+            _assert_rejected(slash_py)
+
+            # 7. Untrusted owner UID MUST fail closed.
+            _, _, good_venv_py = _make_venv("venv-untrusted-uid")
+            os.symlink(str(real_py), str(good_venv_py))
+            self.assertEqual(resolve_gliner_python(good_venv_py), good_venv_py)
+            with mock.patch("os.geteuid", return_value=65530):
+                _assert_rejected(good_venv_py)
 
 
 class GlinerLearnerTwoPhaseAndMultiVaultTests(unittest.TestCase):

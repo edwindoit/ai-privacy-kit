@@ -1327,95 +1327,327 @@ def _validate_gliner_python(path: Path | str) -> Path | None:
         return None
 
 
+_GLINER_EXE_SHELL_METACHARS: frozenset[str] = frozenset(";|&$`'\"()<>*?[]\\\n\r")
+_MAX_SYMLINK_HOPS = 16
+_MAX_PATH_SEGMENTS = 256
+
+
+def _is_clean_abs_exe_str(raw: str) -> bool:
+    """Return True if `raw` is a clean absolute path with no control chars, whitespace, metachars, `..`, `~`, or trailing `/`."""
+    if not raw or not raw.startswith("/") or raw.endswith("/"):
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return False
+    if any(ch.isspace() for ch in raw):
+        return False
+    if any(ch in _GLINER_EXE_SHELL_METACHARS for ch in raw):
+        return False
+    if "~" in raw:
+        return False
+    if ".." in raw.split("/"):
+        return False
+    p = Path(raw)
+    if not p.is_absolute() or ".." in p.parts or not p.name or p.name in (".", ".."):
+        return False
+    return True
+
+
+def _is_trusted_dir_fd(dir_fd: int, *, is_immediate_parent: bool, euid: int | None) -> bool:
+    """Return True if an opened directory FD is owned by user/root and not dangerously writable."""
+    try:
+        st = os.fstat(dir_fd)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if euid is not None and st.st_uid not in (euid, 0):
+        return False
+    mode_bits = stat.S_IMODE(st.st_mode)
+    if is_immediate_parent:
+        if (mode_bits & 0o002) != 0:
+            return False
+    elif (mode_bits & 0o002) != 0 and (mode_bits & stat.S_ISVTX) == 0:
+        return False
+    return True
+
+
+def _is_trusted_venv_cfg(venv_root: Path) -> bool:
+    """Return True if `venv_root / 'pyvenv.cfg'` is a trusted regular non-symlink file (`(mode & 0o022) == 0`)."""
+    cfg_path = venv_root / "pyvenv.cfg"
+    try:
+        parent_fd, leaf_name = open_parent_dir_nofollow(
+            cfg_path,
+            create_missing=False,
+            error_cls=GlinerLearnerSecurityError,
+            label="gliner venv pyvenv.cfg",
+            allow_leaf_symlink=False,
+            verify_trusted_ancestors=True,
+        )
+    except (GlinerLearnerSecurityError, OSError):
+        return False
+    try:
+        st = os.lstat(leaf_name, dir_fd=parent_fd)
+    except OSError:
+        return False
+    finally:
+        os.close(parent_fd)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
+    if euid is not None and st.st_uid not in (euid, 0):
+        return False
+    if (stat.S_IMODE(st.st_mode) & 0o022) != 0:
+        return False
+    return True
+
+
+def _resolve_trusted_symlink_chain_target(
+    start_path: Path,
+    *,
+    max_hops: int = _MAX_SYMLINK_HOPS,
+) -> Path | None:
+    """Resolve `start_path` hop-by-hop via `dir_fd` + `O_DIRECTORY | O_NOFOLLOW` + `fstat`/`lstat`/`readlink`.
+
+    Verifies `/` and every ancestor directory on every hop (owner/root UID, no non-sticky
+    world-writable ancestors, no world-writable immediate parent on any symlink hop or leaf),
+    verifies every symlink's UID (owner/root), rejects trailing `/` on leaf targets and chains
+    longer than `max_hops`, validates the final target with `validate_executable_path_nofollow(...,
+    allow_root=True)`, and confirms `Path(os.path.realpath(str(start_path))) == canonical_target`.
+    """
+    raw_start = os.fspath(start_path)
+    if not _is_clean_abs_exe_str(raw_start):
+        return None
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
+    dir_flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        dir_flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        dir_flags |= os.O_NOFOLLOW
+
+    cur_parts = [p for p in raw_start.split("/") if p not in ("", ".")]
+    if not cur_parts or len(cur_parts) > _MAX_PATH_SEGMENTS:
+        return None
+
+    for hop in range(max_hops + 1):
+        if not cur_parts or len(cur_parts) > _MAX_PATH_SEGMENTS:
+            return None
+        if (
+            sys.platform == "darwin"
+            and is_macos_system_root_symlink(Path("/") / cur_parts[0])
+        ):
+            cur_parts = ["private", *cur_parts]
+
+        fd_stack: list[int] = []
+        walked_parts: list[str] = []
+        next_parts: list[str] | None = None
+        resolved_path: Path | None = None
+
+        try:
+            try:
+                root_fd = os.open("/", dir_flags)
+            except OSError:
+                return None
+            fd_stack.append(root_fd)
+            if not _is_trusted_dir_fd(root_fd, is_immediate_parent=False, euid=euid):
+                return None
+
+            for idx, seg in enumerate(cur_parts):
+                is_leaf = idx == len(cur_parts) - 1
+                if seg == "..":
+                    if is_leaf:
+                        return None
+                    if len(fd_stack) > 1:
+                        os.close(fd_stack.pop())
+                        walked_parts.pop()
+                    continue
+
+                cur_fd = fd_stack[-1]
+                try:
+                    st = os.lstat(seg, dir_fd=cur_fd)
+                except OSError:
+                    return None
+
+                if stat.S_ISLNK(st.st_mode):
+                    if hop >= max_hops:
+                        return None
+                    if not _is_trusted_dir_fd(cur_fd, is_immediate_parent=True, euid=euid):
+                        return None
+                    if euid is not None and st.st_uid not in (euid, 0):
+                        return None
+                    try:
+                        link_target = os.readlink(seg, dir_fd=cur_fd)
+                    except OSError:
+                        return None
+                    if not link_target or any(ord(ch) < 32 or ord(ch) == 127 for ch in link_target):
+                        return None
+                    rest = cur_parts[idx + 1 :]
+                    if not rest and (
+                        link_target in (".", "..")
+                        or link_target.endswith(("/", "/.", "/.."))
+                    ):
+                        return None
+                    target_segs = [p for p in link_target.split("/") if p not in ("", ".")]
+                    if not rest and (not target_segs or target_segs[-1] == ".."):
+                        return None
+                    if link_target.startswith("/"):
+                        candidate_parts = target_segs + rest
+                    else:
+                        candidate_parts = walked_parts + target_segs + rest
+                    if not candidate_parts or len(candidate_parts) > _MAX_PATH_SEGMENTS:
+                        return None
+                    next_parts = candidate_parts
+                    break
+
+                if is_leaf:
+                    if not stat.S_ISREG(st.st_mode):
+                        return None
+                    if not _is_trusted_dir_fd(cur_fd, is_immediate_parent=True, euid=euid):
+                        return None
+                    resolved_path = Path("/").joinpath(*walked_parts, seg)
+                    break
+
+                try:
+                    next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                except OSError:
+                    return None
+                fd_stack.append(next_fd)
+                walked_parts.append(seg)
+                if not _is_trusted_dir_fd(next_fd, is_immediate_parent=False, euid=euid):
+                    return None
+        finally:
+            while fd_stack:
+                try:
+                    os.close(fd_stack.pop())
+                except OSError:
+                    pass
+
+        if next_parts is not None:
+            cur_parts = next_parts
+            continue
+
+        if resolved_path is None:
+            return None
+
+        try:
+            canonical_target = validate_executable_path_nofollow(
+                str(resolved_path),
+                error_cls=GlinerLearnerSecurityError,
+                label="gliner python interpreter",
+                allow_root=True,
+            )
+            real_start = Path(os.path.realpath(str(start_path)))
+        except (GlinerLearnerSecurityError, OSError):
+            return None
+
+        if real_start != canonical_target:
+            return None
+        return canonical_target
+
+    return None
+
+
+def _validate_gliner_python_or_venv(raw_path: Path | str) -> Path | None:
+    """Validate a direct GLiNER Python executable OR a trusted `<venv>/bin/<python>` symlink.
+
+    When `raw_path` is a verified venv symlink (trusted `pyvenv.cfg`, trusted non-symlink parent
+    directory, every symlink hop verified via `dir_fd`, and final target passes
+    `validate_executable_path_nofollow`), returns the verified venv symlink `Path` itself (NOT the
+    dereferenced base interpreter) so spawned subprocesses discover `<venv>/pyvenv.cfg`.
+    """
+    direct = _validate_gliner_python(raw_path)
+    if direct is not None:
+        return direct
+
+    if not isinstance(raw_path, (Path, str)):
+        return None
+    raw_str = os.fspath(raw_path)
+    if not _is_clean_abs_exe_str(raw_str):
+        return None
+
+    py_path = Path(raw_str)
+    if py_path.parent.name != "bin":
+        return None
+    if not _is_trusted_venv_cfg(py_path.parent.parent):
+        return None
+
+    try:
+        parent_fd, leaf_name = open_parent_dir_nofollow(
+            py_path,
+            create_missing=False,
+            error_cls=GlinerLearnerSecurityError,
+            label="gliner python interpreter",
+            allow_leaf_symlink=True,
+            verify_trusted_ancestors=True,
+        )
+    except (GlinerLearnerSecurityError, OSError):
+        return None
+    try:
+        leaf_st = os.lstat(leaf_name, dir_fd=parent_fd)
+    except OSError:
+        return None
+    finally:
+        os.close(parent_fd)
+
+    if not stat.S_ISLNK(leaf_st.st_mode):
+        return None
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
+    if euid is not None and leaf_st.st_uid not in (euid, 0):
+        return None
+
+    canonical_target = _resolve_trusted_symlink_chain_target(py_path)
+    if canonical_target is None:
+        return None
+    return py_path
+
+
 def _validate_sys_executable_for_gliner() -> Path | None:
-    """Validate `sys.executable` via `validate_executable_path_nofollow` (supporting venv/Homebrew symlinks safely)."""
+    """Validate `sys.executable`, preserving verified venv symlinks (`uv`/`pipx`/`venv`).
+
+    Returns the verified venv symlink when `sys.executable` is inside a trusted virtual
+    environment (so subprocesses discover `pyvenv.cfg`), or the validated canonical target for
+    non-venv package-manager symlinks (e.g., Homebrew Python without `pyvenv.cfg`). Fails closed
+    if a venv's `pyvenv.cfg` is present but untrusted.
+    """
     raw_exe = getattr(sys, "executable", "") or ""
     if not raw_exe:
         return None
-    direct = _validate_gliner_python(raw_exe)
-    if direct is not None:
-        return direct
-    # Support symlinked venv / package-manager Python (e.g., `uv tool install`, Homebrew) ONLY when
-    # every symlink hop along `raw_exe` (including intermediate package links like Homebrew `opt/python@...`)
-    # sits inside trusted ancestors (`open_parent_dir_nofollow(..., verify_trusted_ancestors=True, allow_leaf_symlink=True)`),
-    # is owned by current euid/root, and resolves to a realpath that passes full nofollow validation.
-    cur_path = Path(raw_exe).expanduser()
-    if not cur_path.is_absolute():
+    validated = _validate_gliner_python_or_venv(raw_exe)
+    if validated is not None:
+        return validated
+
+    # Fallback ONLY for non-venv package-manager/Homebrew `sys.executable` symlinks (no `pyvenv.cfg`).
+    # If `pyvenv.cfg` exists (even as a symlink or with loose permissions), fail closed rather than
+    # silently dereferencing an untrusted venv into its base interpreter.
+    if not _is_clean_abs_exe_str(raw_exe):
         return None
-    euid = os.geteuid() if hasattr(os, "geteuid") else None
-
-    for _hop in range(16):
-        validated = _validate_gliner_python(cur_path)
-        if validated is not None:
-            return validated
-
-        parts = cur_path.parts
-        if len(parts) < 2:
-            return None
-        prefix = Path(parts[0])
-        symlink_idx: int | None = None
-        for idx in range(1, len(parts)):
-            prefix = prefix / parts[idx]
-            if idx == 1 and sys.platform == "darwin" and parts[0] == "/" and is_macos_system_root_symlink(prefix):
-                continue
-            try:
-                st = os.lstat(prefix)
-            except OSError:
-                return None
-            if stat.S_ISLNK(st.st_mode):
-                symlink_idx = idx
-                break
-
-        if symlink_idx is None:
-            return None
-
-        hop_path = Path(*parts[: symlink_idx + 1])
+    py_path = Path(raw_exe)
+    if py_path.parent.name == "bin":
         try:
-            parent_fd, leaf_name = open_parent_dir_nofollow(
-                hop_path,
-                create_missing=False,
-                error_cls=GlinerLearnerSecurityError,
-                label="gliner python interpreter",
-                allow_leaf_symlink=True,
-                verify_trusted_ancestors=True,
-            )
-        except (GlinerLearnerSecurityError, OSError):
-            return None
-        try:
-            lstat_st = os.lstat(leaf_name, dir_fd=parent_fd)
-            if not stat.S_ISLNK(lstat_st.st_mode):
-                return None
-            if euid is not None and lstat_st.st_uid not in (euid, 0):
-                return None
-            link_target = os.readlink(leaf_name, dir_fd=parent_fd)
+            os.lstat(py_path.parent.parent / "pyvenv.cfg")
+        except FileNotFoundError:
+            pass
         except OSError:
             return None
-        finally:
-            os.close(parent_fd)
-
-        if os.path.isabs(link_target):
-            expanded_prefix = Path(os.path.normpath(link_target))
         else:
-            expanded_prefix = Path(os.path.normpath(str(hop_path.parent / link_target)))
-        rest = parts[symlink_idx + 1 :]
-        cur_path = expanded_prefix.joinpath(*rest) if rest else expanded_prefix
-
-    return None
+            return None
+    return _resolve_trusted_symlink_chain_target(py_path)
 
 
 def resolve_gliner_python(python_path: Path | str | None = None) -> Path | None:
     """Resolve and validate the local GLiNER Python interpreter, or return `None` if unavailable.
 
     Validates explicit candidates strictly via `validate_executable_path_nofollow` (owner or
-    root UID, no symlinks, no world/group-writable bits, trusted ancestors). Defaults to
-    `sys.executable` when optional `gliner` is installed in the current environment.
+    root UID, no symlinks, no world/group-writable bits, trusted ancestors), or as verified
+    `<venv>/bin/<python>` symlinks backed by a trusted `pyvenv.cfg` and fully verified symlink
+    chain. Defaults to `sys.executable` when optional `gliner` is installed in the current
+    environment.
     """
     if python_path is not None:
-        return _validate_gliner_python(python_path)
+        return _validate_gliner_python_or_venv(python_path)
 
     env_val = os.environ.get("AI_PRIVACY_KIT_GLINER_PYTHON")
     if env_val is not None and env_val.strip():
-        return _validate_gliner_python(env_val.strip())
+        return _validate_gliner_python_or_venv(env_val.strip())
 
     if _has_gliner_spec():
         return _validate_sys_executable_for_gliner()
@@ -1479,6 +1711,10 @@ def is_gliner_model_cached(
 
 def _venv_site_packages_for_python(py: Path) -> list[str]:
     """When executing the realpath of a symlinked venv `sys.executable`, return its site-packages."""
+    # When `py` is already a verified `<venv>/bin/<python>` executable, Python discovers
+    # `<venv>/pyvenv.cfg` natively — do not inject the parent process's `PYTHONPATH`.
+    if py.parent.name == "bin" and _is_trusted_venv_cfg(py.parent.parent):
+        return []
     raw_exe = getattr(sys, "executable", "") or ""
     if not raw_exe or sys.prefix == sys.base_prefix:
         return []
@@ -1786,7 +2022,7 @@ def prefetch_gliner_model(
     timeout_s: float = DEFAULT_PREFETCH_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Phase 0: Download public HuggingFace GLiNER weights in an isolated subprocess (ZERO vault data)."""
-    py = _validate_gliner_python(python_path)
+    py = _validate_gliner_python_or_venv(python_path)
     if py is None:
         raise GlinerLearnerSecurityError("Refusing invalid or unsafe GLiNER Python interpreter path.")
     model_id = _validate_model_id(model)
@@ -1813,7 +2049,7 @@ def run_gliner_worker_on_chunks(
     timeout_s: float = DEFAULT_WORKER_TIMEOUT_S,
 ) -> list[list[dict[str, Any]]]:
     """Phase 1: Run one strictly offline GLiNER subprocess on `chunks` (`shell=False`, `["person"]` only)."""
-    py = _validate_gliner_python(python_path)
+    py = _validate_gliner_python_or_venv(python_path)
     if py is None:
         raise GlinerLearnerSecurityError("Refusing invalid or unsafe GLiNER Python interpreter path.")
     if not chunks:
