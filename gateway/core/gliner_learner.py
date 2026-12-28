@@ -1312,13 +1312,12 @@ def _validate_gliner_python(path: Path | str) -> Path | None:
     """Validate an explicit GLiNER Python interpreter path via `validate_executable_path_nofollow`."""
     if not isinstance(path, (Path, str)):
         return None
-    raw = str(path).strip()
-    if not raw:
+    raw = os.fspath(path)
+    if not _is_clean_abs_exe_str(raw):
         return None
-    expanded = str(Path(raw).expanduser())
     try:
         return validate_executable_path_nofollow(
-            expanded,
+            raw,
             error_cls=GlinerLearnerSecurityError,
             label="gliner python interpreter",
             allow_root=True,
@@ -1333,7 +1332,7 @@ _MAX_PATH_SEGMENTS = 256
 
 
 def _is_clean_abs_exe_str(raw: str) -> bool:
-    """Return True if `raw` is a clean absolute path with no control chars, whitespace, metachars, `..`, `~`, or trailing `/`."""
+    """Return True if `raw` is a clean absolute path with no control chars, whitespace, metachars, `..`, `~`, or trailing `/` / `/.`."""
     if not raw or not raw.startswith("/") or raw.endswith("/"):
         return False
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
@@ -1344,7 +1343,8 @@ def _is_clean_abs_exe_str(raw: str) -> bool:
         return False
     if "~" in raw:
         return False
-    if ".." in raw.split("/"):
+    segs = raw.split("/")
+    if ".." in segs or segs[-1] in ("", ".", ".."):
         return False
     p = Path(raw)
     if not p.is_absolute() or ".." in p.parts or not p.name or p.name in (".", ".."):
@@ -1554,15 +1554,15 @@ def _validate_gliner_python_or_venv(raw_path: Path | str) -> Path | None:
     `validate_executable_path_nofollow`), returns the verified venv symlink `Path` itself (NOT the
     dereferenced base interpreter) so spawned subprocesses discover `<venv>/pyvenv.cfg`.
     """
-    direct = _validate_gliner_python(raw_path)
-    if direct is not None:
-        return direct
-
     if not isinstance(raw_path, (Path, str)):
         return None
     raw_str = os.fspath(raw_path)
     if not _is_clean_abs_exe_str(raw_str):
         return None
+
+    direct = _validate_gliner_python(raw_str)
+    if direct is not None:
+        return direct
 
     py_path = Path(raw_str)
     if py_path.parent.name != "bin":
@@ -1646,8 +1646,8 @@ def resolve_gliner_python(python_path: Path | str | None = None) -> Path | None:
         return _validate_gliner_python_or_venv(python_path)
 
     env_val = os.environ.get("AI_PRIVACY_KIT_GLINER_PYTHON")
-    if env_val is not None and env_val.strip():
-        return _validate_gliner_python_or_venv(env_val.strip())
+    if env_val is not None and env_val != "":
+        return _validate_gliner_python_or_venv(env_val)
 
     if _has_gliner_spec():
         return _validate_sys_executable_for_gliner()

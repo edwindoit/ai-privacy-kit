@@ -440,6 +440,66 @@ class GlinerLearnerStoreLockAndSecurityTests(unittest.TestCase):
             with mock.patch("os.geteuid", return_value=65530):
                 _assert_rejected(good_venv_py)
 
+            # 8. Sticky world-writable (0o1777) immediate parent on a symlink hop MUST fail closed.
+            sticky_dir = base / "sticky-hop-dir"
+            sticky_dir.mkdir(mode=0o700)
+            sticky_link = sticky_dir / "hop_python"
+            os.symlink(str(real_py), str(sticky_link))
+            fd_sticky = os.open(str(sticky_dir), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fchmod(fd_sticky, 0o1777)
+            finally:
+                os.close(fd_sticky)
+            _, _, sticky_venv_py = _make_venv("venv-sticky-hop")
+            os.symlink(str(sticky_link), str(sticky_venv_py))
+            _assert_rejected(sticky_venv_py)
+
+            # 9. Symlink depth cap: 16 hops allowed, 17 hops rejected.
+            hop_dir = base / "hops"
+            hop_dir.mkdir(mode=0o700)
+            prev = real_py
+            for idx in range(1, 17):
+                nxt = hop_dir / f"h{idx}"
+                os.symlink(str(prev), str(nxt))
+                prev = nxt
+            _, _, ok16_py = _make_venv("venv-16-hops")
+            os.symlink(str(hop_dir / "h15"), str(ok16_py))
+            self.assertEqual(resolve_gliner_python(ok16_py), ok16_py)
+            _, _, bad17_py = _make_venv("venv-17-hops")
+            os.symlink(str(hop_dir / "h16"), str(bad17_py))
+            _assert_rejected(bad17_py)
+
+            # 10. os.path.realpath mismatch MUST fail closed.
+            _orig_realpath = os.path.realpath
+            with mock.patch(
+                "os.path.realpath",
+                side_effect=lambda p, *a, **kw: "/usr/bin/false"
+                if str(p) == str(good_venv_py)
+                else _orig_realpath(p, *a, **kw),
+            ):
+                _assert_rejected(good_venv_py)
+
+            # 11. Malformed paths (trailing /, /., ~, control chars, whitespace, .., metachars) MUST fail closed
+            #     for BOTH direct executables and venv symlinks, as well as AI_PRIVACY_KIT_GLINER_PYTHON.
+            for target_exe in (real_py, good_venv_py):
+                for bad_str in (
+                    f"{target_exe}/",
+                    f"{target_exe}/.",
+                    f"{target_exe}/..",
+                    f"{target_exe}\n",
+                    f"\t{target_exe}",
+                    f" {target_exe} ",
+                    f"{target_exe}\x07",
+                    f"{target_exe};id",
+                    f"{target_exe.parent}/../{target_exe.parent.name}/{target_exe.name}",
+                ):
+                    self.assertIsNone(resolve_gliner_python(bad_str), f"should reject {bad_str!r}")
+                    with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_GLINER_PYTHON": bad_str}, clear=False):
+                        self.assertIsNone(resolve_gliner_python(), f"env should reject {bad_str!r}")
+            with mock.patch.dict(os.environ, {"HOME": str(real_py.parent)}, clear=False):
+                self.assertIsNone(resolve_gliner_python(f"~/{real_py.name}"))
+                self.assertIsNone(resolve_gliner_python(f"~/{good_venv_py.name}"))
+
 
 class GlinerLearnerTwoPhaseAndMultiVaultTests(unittest.TestCase):
     def setUp(self) -> None:
