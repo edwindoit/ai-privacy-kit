@@ -4737,6 +4737,7 @@ def sync_project_mirror(
     seed_entities: bool | None = None,
     extra_known_names: Iterable[str] = (),
     extra_known_orgs: Iterable[str] = (),
+    learned_person_names: Sequence[str] | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     max_parallel_workers: int | None = None,
 ) -> MirrorSyncResult:
@@ -4806,6 +4807,7 @@ def sync_project_mirror(
             seed_entities=seed_entities,
             extra_known_names=extra_known_names,
             extra_known_orgs=extra_known_orgs,
+            learned_person_names=learned_person_names,
             emit_progress=_emit_progress,
             max_parallel_workers=max_parallel_workers,
         )
@@ -4845,6 +4847,7 @@ def _sync_project_mirror_locked(
     seed_entities: bool | None,
     extra_known_names: Iterable[str],
     extra_known_orgs: Iterable[str],
+    learned_person_names: Sequence[str] | None,
     emit_progress: Callable[..., None],
     max_parallel_workers: int | None,
 ) -> MirrorSyncResult:
@@ -4929,9 +4932,19 @@ def _sync_project_mirror_locked(
                     f"Entity seeding skipped non-fatal error: {type(exc).__name__}"
                 )
 
+    eff_learned_names: tuple[str, ...] = (
+        tuple(learned_person_names)
+        if (config.profile == "vault" and learned_person_names)
+        else ()
+    )
+    combined_external_names = (
+        merge_known_entities(extra_known_names, eff_learned_names)
+        if eff_learned_names
+        else tuple(extra_known_names)
+    )
     merged_names = (
-        merge_known_entities(seeded_names, extra_known_names)
-        if (seeded_names or extra_known_names)
+        merge_known_entities(seeded_names, combined_external_names)
+        if (seeded_names or combined_external_names)
         else ()
     )
     merged_orgs = (
@@ -7245,6 +7258,7 @@ def onboard_project_mirror(
     seed_entities: bool = True,
     extra_known_names: Iterable[str] = (),
     extra_known_orgs: Iterable[str] = (),
+    learned_person_names: Sequence[str] | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> MirrorOnboardReport:
     """Standard one-step onboarding routine to wrap any local repo or Obsidian vault in a masked mirror."""
@@ -7287,6 +7301,7 @@ def onboard_project_mirror(
         seed_entities=bool(seed_entities),
         extra_known_names=extra_known_names,
         extra_known_orgs=extra_known_orgs,
+        learned_person_names=learned_person_names,
         progress_callback=progress_callback,
     )
 

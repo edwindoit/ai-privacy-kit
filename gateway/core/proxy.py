@@ -144,6 +144,7 @@ from .egress import (
     validate_egress_url,
     validate_local_endpoint_url,
 )
+from .gliner_learner import load_learned_person_names
 from .keystore import (
     DEFAULT_PSEUDONYM_CIPHER,
     DEFAULT_PSEUDONYM_PQ_LEVEL,
@@ -4243,6 +4244,9 @@ class ProxyConfig:
     mirrors_cache_ttl_s: float = DEFAULT_MIRRORS_CACHE_TTL_S
     browser_driver_cache_ttl_s: float = DEFAULT_BROWSER_DRIVER_CACHE_TTL_S
     gliner_run_timeout_s: float = DEFAULT_GLINER_RUN_TIMEOUT_S
+    mirror_auto_sync_interval_s: float = 0.0
+    gliner_nightly_interval_s: float = 0.0
+    learned_entities_path: Path | str | None = None
     token_id_mode: TokenIdMode = "session_hmac"
     max_vault_entries: int = DEFAULT_PROXY_VAULT_MAX_ENTRIES
     vision_reader: LocalVisionReader | None = None
@@ -4294,6 +4298,20 @@ class ProxyConfig:
             or float(self.gliner_run_timeout_s) <= 0.0
         ):
             raise ContractValidationError("gliner_run_timeout_s must be a finite positive number.")
+        if (
+            isinstance(self.mirror_auto_sync_interval_s, bool)
+            or not isinstance(self.mirror_auto_sync_interval_s, (int, float))
+            or not math.isfinite(float(self.mirror_auto_sync_interval_s))
+            or float(self.mirror_auto_sync_interval_s) < 0.0
+        ):
+            raise ContractValidationError("mirror_auto_sync_interval_s must be a finite non-negative number.")
+        if (
+            isinstance(self.gliner_nightly_interval_s, bool)
+            or not isinstance(self.gliner_nightly_interval_s, (int, float))
+            or not math.isfinite(float(self.gliner_nightly_interval_s))
+            or float(self.gliner_nightly_interval_s) < 0.0
+        ):
+            raise ContractValidationError("gliner_nightly_interval_s must be a finite non-negative number.")
         if (
             isinstance(self.diagnostics_rate_limit_max, bool)
             or not isinstance(self.diagnostics_rate_limit_max, int)
@@ -5321,6 +5339,7 @@ class _ProxyRuntimeState:
     browser_driver_available: bool | Callable[[], Any] | None = None
     gliner_status_provider: Callable[[], Mapping[str, Any]] | None = None
     gliner_run_fn: Callable[[], Mapping[str, Any]] | None = None
+    learned_entities_path: Path | None = None
     desktop_driver_info_provider: Callable[[], Mapping[str, Any]] | None = None
     desktop_permission_request_fn: Callable[[str], Mapping[str, Any]] | None = None
     desktop_fresh_probe_fn: Callable[[], Mapping[str, Any] | None] | None = None
@@ -5376,6 +5395,216 @@ class _ProxyRuntimeState:
         with self.mirror_bg_lock:
             fut = self.mirror_bg_active.get(project_id)
             return fut is not None and not fut.done()
+
+    def is_mirror_sync_active_locked(self, project_id: str, state_dir: Path | None = None) -> bool:
+        """Return True if an in-process or external CLI sync is active. Caller must hold `mirror_bg_lock`."""
+        fut = self.mirror_bg_active.get(project_id)
+        if fut is not None and not fut.done():
+            return True
+        if state_dir is not None and _probe_mirror_sync_lock_held(state_dir) is True:
+            return True
+        return False
+
+    def resolve_mirror_keystore(self, state_dir: Path) -> MirrorKeyStore:
+        """Resolve the separated keystore for mirror encryption operations."""
+        if self.mirror_keystore is not None:
+            if isinstance(self.mirror_keystore, KeyFileKeyStore):
+                self.mirror_keystore.validate_separated_from(state_dir)
+            return self.mirror_keystore
+        return resolve_default_keystore(
+            key_file_dir=self.mirror_keystore_dir,
+            state_dir=state_dir,
+        )
+
+    @staticmethod
+    def mirror_store_is_encrypted(state_dir: Path, project_id: str) -> bool:
+        """Return True when the mirror's pseudonym store is encrypted (zero Keychain calls)."""
+        try:
+            manifest = ProjectPseudonymStore.load_manifest(state_dir, project_id)
+            return bool(manifest.get("encrypted", False))
+        except Exception:
+            enc_path = state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
+            try:
+                st = os.lstat(enc_path)
+                return (not stat.S_ISLNK(st.st_mode)) and stat.S_ISREG(st.st_mode)
+            except OSError:
+                return False
+
+    def should_encrypt_mirror_sync(
+        self,
+        state_dir: Path,
+        project_id: str,
+        ctrl_settings: ControlCenterSettings,
+    ) -> bool:
+        """Return True when syncing should encrypt at rest (never downgrading encrypted mirrors)."""
+        if self.mirror_store_is_encrypted(state_dir, project_id):
+            return True
+        if not _is_regular_file_nofollow(
+            state_dir / ProjectPseudonymStore.FILENAME
+        ) and not _is_regular_file_nofollow(
+            state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
+        ):
+            return bool(ctrl_settings.encrypt_pseudonym_maps)
+        return False
+
+    @staticmethod
+    def build_live_mirror_config_for_entry(
+        entry: MirrorProjectEntry,
+        ctrl_settings: ControlCenterSettings,
+    ) -> ProjectMirrorConfig:
+        airlock_cfg = ctrl_settings.to_airlock_config(strict_outbound_leak_check=True)
+        return ProjectMirrorConfig(
+            project_id=entry.project_id,
+            source_root=Path(entry.source_root),
+            mirror_root=Path(entry.mirror_root),
+            state_dir=Path(entry.state_dir),
+            profile=entry.profile,
+            mode=entry.mode,
+            airlock_mode="typed_token",
+            exclude_strict=ctrl_settings.mirror_exclude_strict,
+            strict_allowlist=ctrl_settings.mirror_strict_allowlist,
+            strict_additions=ctrl_settings.mirror_strict_additions,
+            custom_strip_terms=ctrl_settings.custom_strip_terms,
+            disabled_mask_labels=airlock_cfg.disabled_mask_labels,
+            permanent_strip_labels=airlock_cfg.permanent_strip_labels,
+            inherit_workspace_rules=entry.inherit_workspace_rules,
+        )
+
+    def load_vault_learned_names(
+        self,
+        *,
+        profile: str,
+        ctrl_settings: ControlCenterSettings,
+    ) -> tuple[str, ...]:
+        """Load learned GLiNER person names strictly for `vault` mirrors when auto-learn is enabled."""
+        if profile != "vault" or not bool(ctrl_settings.gliner_auto_learn_enabled):
+            return ()
+        path = self.learned_entities_path
+        if path is None:
+            return ()
+        try:
+            return load_learned_person_names(path)
+        except Exception:
+            return ()
+
+    def submit_mirror_bg_job(
+        self,
+        *,
+        project_id: str,
+        state_dir: Path,
+        worker_fn: Callable[[Callable[[dict[str, Any]], None]], None],
+        pre_register_fn: Callable[[], None] | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Launch or deduplicate a single-flight background mirror job for `project_id`.
+
+        Enforces strict lock order `mirror_bg_lock -> mirrors_lock -> mirrors_cache_lock`.
+        Returns ``(already_running, sync_progress)``.
+        Raises ``RuntimeError("server_shutting_down")`` if shutdown has started.
+        """
+        with self.mirror_bg_lock:
+            if self.mirror_bg_shutting_down:
+                raise RuntimeError("server_shutting_down")
+            existing_fut = self.mirror_bg_active.get(project_id)
+            if (existing_fut is not None and not existing_fut.done()) or (
+                _probe_mirror_sync_lock_held(state_dir) is True
+            ):
+                cur_prog = self.mirror_bg_progress.get(project_id)
+                if cur_prog is None:
+                    try:
+                        cur_prog = read_mirror_sync_progress(state_dir)
+                    except (MirrorSecurityError, OSError):
+                        cur_prog = None
+                if cur_prog is None:
+                    cur_prog = build_mirror_sync_progress(
+                        state="syncing",
+                        phase="scanning",
+                        processed_files=0,
+                        total_files=0,
+                    )
+                return True, dict(cur_prog)
+
+            if pre_register_fn is not None:
+                pre_register_fn()
+
+            _ensure_dir_nofollow(state_dir, mode=0o700, label="state_dir")
+            initial_progress = write_mirror_sync_progress(
+                state_dir,
+                build_mirror_sync_progress(
+                    state="syncing",
+                    phase="scanning",
+                    processed_files=0,
+                    total_files=0,
+                ),
+            )
+            self.mirror_bg_progress[project_id] = dict(initial_progress)
+            self.mirror_bg_state_dirs[project_id] = state_dir
+            self.invalidate_mirrors_cache()
+
+            if self.mirror_bg_executor is None:
+                self.mirror_bg_executor = ThreadPoolExecutor(
+                    max_workers=2,
+                    thread_name_prefix="privacy-mirror-bg",
+                )
+
+            fut_holder: list[Future[Any]] = []
+
+            def _on_progress(prog: dict[str, Any]) -> None:
+                clean_p = _sanitize_mirror_sync_progress(prog)
+                if clean_p is None:
+                    return
+                if clean_p.get("state") == "idle" or clean_p.get("phase") == "done":
+                    clean_p = build_mirror_sync_progress(
+                        state="syncing",
+                        phase="committing",
+                        processed_files=int(clean_p.get("processed_files", 0)),
+                        total_files=int(clean_p.get("total_files", 0)),
+                        started_at=str(clean_p.get("started_at") or initial_progress["started_at"]),
+                        updated_at=str(clean_p.get("updated_at") or ""),
+                        elapsed_s=float(clean_p.get("elapsed_s", 0.0)),
+                    )
+                with self.mirror_bg_lock:
+                    self.mirror_bg_progress[project_id] = dict(clean_p)
+
+            def _runner() -> None:
+                try:
+                    worker_fn(_on_progress)
+                except BaseException as exc:
+                    err_code = _classify_sync_error_code(exc)
+                    try:
+                        cur_disk = read_mirror_sync_progress(state_dir)
+                    except Exception:
+                        cur_disk = None
+                    if cur_disk is None or cur_disk.get("state") != "error":
+                        try:
+                            err_prog = write_mirror_sync_progress(
+                                state_dir,
+                                build_mirror_sync_progress(
+                                    state="error",
+                                    phase="error",
+                                    processed_files=int((cur_disk or {}).get("processed_files", 0) or 0),
+                                    total_files=int((cur_disk or {}).get("total_files", 0) or 0),
+                                    started_at=str(
+                                        (cur_disk or {}).get("started_at") or initial_progress["started_at"]
+                                    ),
+                                    error_code=err_code,
+                                ),
+                            )
+                            with self.mirror_bg_lock:
+                                self.mirror_bg_progress[project_id] = dict(err_prog)
+                        except Exception:
+                            pass
+                finally:
+                    with self.mirror_bg_lock:
+                        self.invalidate_mirrors_cache()
+                        if fut_holder and self.mirror_bg_active.get(project_id) is fut_holder[0]:
+                            self.mirror_bg_active.pop(project_id, None)
+                            self.mirror_bg_progress.pop(project_id, None)
+                            self.mirror_bg_state_dirs.pop(project_id, None)
+
+            fut = self.mirror_bg_executor.submit(_runner)
+            fut_holder.append(fut)
+            self.mirror_bg_active[project_id] = fut
+            return False, dict(initial_progress)
 
     def get_mirror_sync_progress(
         self,
@@ -6846,28 +7075,23 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         is_running = bool(self._state.gliner_running or self._state.gliner_run_lock.locked())
         has_run_fn = self._state.gliner_run_fn is not None
         provider = self._state.gliner_status_provider
-        if provider is None:
-            return _sanitize_gliner_status(
-                None,
-                has_run_fn=has_run_fn,
-                is_running=is_running,
-                enabled=enabled,
-            )
-        try:
-            raw = provider()
-        except Exception:
-            return _sanitize_gliner_status(
-                None,
-                has_run_fn=has_run_fn,
-                is_running=is_running,
-                enabled=enabled,
-            )
-        return _sanitize_gliner_status(
+        raw: Any = None
+        if provider is not None:
+            try:
+                raw = provider()
+            except Exception:
+                raw = None
+        res = _sanitize_gliner_status(
             raw,
             has_run_fn=has_run_fn,
             is_running=is_running,
             enabled=enabled,
         )
+        if res.get("installed") and (
+            res.get("scheduled") or float(self._state.config.gliner_nightly_interval_s) > 0.0
+        ):
+            res["scheduled"] = True
+        return res
 
     def _build_pseudonym_security_capability(self) -> dict[str, Any]:
         """Return compact metadata-only pseudonym encryption capability (never invokes Keychain CLI)."""
@@ -7039,6 +7263,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "tee_models": [dict(m) for m in CURATED_ZDR_TEE_MODELS],
             "model_roles": model_roles,
             "gliner_learner": gliner_learner,
+            "mirror_auto_sync_interval_s": float(self._state.config.mirror_auto_sync_interval_s),
             "ner_backends": self._build_ner_backends_capability(),
             "pseudonym_security": pseudonym_security,
         }
@@ -8452,116 +8677,22 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
         Returns ``(already_running, sync_progress)``.
         """
-        state = self._state
-        with state.mirror_bg_lock:
-            if state.mirror_bg_shutting_down:
+        try:
+            return self._state.submit_mirror_bg_job(
+                project_id=project_id,
+                state_dir=state_dir,
+                worker_fn=worker_fn,
+                pre_register_fn=pre_register_fn,
+            )
+        except RuntimeError as exc:
+            if str(exc) == "server_shutting_down":
                 raise _HttpRequestError(
                     503,
                     "service_unavailable",
                     "server_shutting_down",
                     "Server is shutting down and cannot accept background mirror jobs.",
-                )
-            existing_fut = state.mirror_bg_active.get(project_id)
-            if (existing_fut is not None and not existing_fut.done()) or (
-                _probe_mirror_sync_lock_held(state_dir) is True
-            ):
-                cur_prog = state.mirror_bg_progress.get(project_id)
-                if cur_prog is None:
-                    try:
-                        cur_prog = read_mirror_sync_progress(state_dir)
-                    except (MirrorSecurityError, OSError):
-                        cur_prog = None
-                if cur_prog is None:
-                    cur_prog = build_mirror_sync_progress(
-                        state="syncing",
-                        phase="scanning",
-                        processed_files=0,
-                        total_files=0,
-                    )
-                return True, dict(cur_prog)
-
-            if pre_register_fn is not None:
-                pre_register_fn()
-
-            _ensure_dir_nofollow(state_dir, mode=0o700, label="state_dir")
-            initial_progress = write_mirror_sync_progress(
-                state_dir,
-                build_mirror_sync_progress(
-                    state="syncing",
-                    phase="scanning",
-                    processed_files=0,
-                    total_files=0,
-                ),
-            )
-            state.mirror_bg_progress[project_id] = dict(initial_progress)
-            state.mirror_bg_state_dirs[project_id] = state_dir
-            state.invalidate_mirrors_cache()
-
-            if state.mirror_bg_executor is None:
-                state.mirror_bg_executor = ThreadPoolExecutor(
-                    max_workers=2,
-                    thread_name_prefix="privacy-mirror-bg",
-                )
-
-            fut_holder: list[Future[Any]] = []
-
-            def _on_progress(prog: dict[str, Any]) -> None:
-                clean_p = _sanitize_mirror_sync_progress(prog)
-                if clean_p is None:
-                    return
-                # Hold in-memory progress at syncing/committing until post_reg.save() and
-                # invalidate_mirrors_cache() complete so pollers never see idle/done with stale registry metadata.
-                if clean_p.get("state") == "idle" or clean_p.get("phase") == "done":
-                    clean_p = build_mirror_sync_progress(
-                        state="syncing",
-                        phase="committing",
-                        processed_files=int(clean_p.get("processed_files", 0)),
-                        total_files=int(clean_p.get("total_files", 0)),
-                        started_at=str(clean_p.get("started_at") or initial_progress["started_at"]),
-                        updated_at=str(clean_p.get("updated_at") or ""),
-                        elapsed_s=float(clean_p.get("elapsed_s", 0.0)),
-                    )
-                with state.mirror_bg_lock:
-                    state.mirror_bg_progress[project_id] = dict(clean_p)
-
-            def _runner() -> None:
-                try:
-                    worker_fn(_on_progress)
-                except BaseException as exc:
-                    err_code = _classify_sync_error_code(exc)
-                    try:
-                        cur_disk = read_mirror_sync_progress(state_dir)
-                    except Exception:
-                        cur_disk = None
-                    if cur_disk is None or cur_disk.get("state") != "error":
-                        try:
-                            err_prog = write_mirror_sync_progress(
-                                state_dir,
-                                build_mirror_sync_progress(
-                                    state="error",
-                                    phase="error",
-                                    processed_files=int((cur_disk or {}).get("processed_files", 0) or 0),
-                                    total_files=int((cur_disk or {}).get("total_files", 0) or 0),
-                                    started_at=str((cur_disk or {}).get("started_at") or initial_progress["started_at"]),
-                                    error_code=err_code,
-                                ),
-                            )
-                            with state.mirror_bg_lock:
-                                state.mirror_bg_progress[project_id] = dict(err_prog)
-                        except Exception:
-                            pass
-                finally:
-                    with state.mirror_bg_lock:
-                        state.invalidate_mirrors_cache()
-                        if fut_holder and state.mirror_bg_active.get(project_id) is fut_holder[0]:
-                            state.mirror_bg_active.pop(project_id, None)
-                            state.mirror_bg_progress.pop(project_id, None)
-                            state.mirror_bg_state_dirs.pop(project_id, None)
-
-            fut = state.mirror_bg_executor.submit(_runner)
-            fut_holder.append(fut)
-            state.mirror_bg_active[project_id] = fut
-            return False, dict(initial_progress)
+                ) from exc
+            raise
 
     def _handle_post_mirrors_onboard(self, payload: Mapping[str, Any]) -> None:
         if self._state.mirrors_root is None:
@@ -8673,11 +8804,16 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             enable=True,
                             keystore=bg_ks,
                         )
+                    bg_learned_names = state.load_vault_learned_names(
+                        profile=bg_cfg.profile,
+                        ctrl_settings=ctrl_settings,
+                    )
                     sync_res = sync_project_mirror(
                         bg_cfg,
                         force_full=False,
                         encrypt_at_rest=want_encrypted,
                         keystore=bg_ks,
+                        learned_person_names=bg_learned_names,
                         progress_callback=on_progress,
                     )
                     with state.mirrors_lock:
@@ -8736,6 +8872,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             with self._state.mirrors_lock:
                 pre_reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
                 existing_pids = {e.project_id for e in pre_reg.list_entries()}
+                fg_learned_names = self._state.load_vault_learned_names(
+                    profile="vault" if profile in ("auto", "vault") else "code",
+                    ctrl_settings=ctrl_settings,
+                )
                 report = onboard_project_mirror(
                     source_dir,
                     mirrors_root=self._state.mirrors_root,
@@ -8748,6 +8888,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     custom_strip_terms=ctrl_settings.custom_strip_terms,
                     disabled_mask_labels=airlock_cfg.disabled_mask_labels,
                     permanent_strip_labels=airlock_cfg.permanent_strip_labels,
+                    learned_person_names=fg_learned_names,
                 )
                 if want_encrypted:
                     state_dir = Path(report.entry.state_dir)
@@ -8855,28 +8996,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _resolve_mirror_keystore(self, state_dir: Path) -> MirrorKeyStore:
         """Resolve the separated keystore for mirror encryption operations."""
-        if self._state.mirror_keystore is not None:
-            if isinstance(self._state.mirror_keystore, KeyFileKeyStore):
-                self._state.mirror_keystore.validate_separated_from(state_dir)
-            return self._state.mirror_keystore
-        return resolve_default_keystore(
-            key_file_dir=self._state.mirror_keystore_dir,
-            state_dir=state_dir,
-        )
+        return self._state.resolve_mirror_keystore(state_dir)
 
     @staticmethod
     def _mirror_store_is_encrypted(state_dir: Path, project_id: str) -> bool:
         """Return True when the mirror's pseudonym store is encrypted (zero Keychain calls)."""
-        try:
-            manifest = ProjectPseudonymStore.load_manifest(state_dir, project_id)
-            return bool(manifest.get("encrypted", False))
-        except Exception:
-            enc_path = state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
-            try:
-                st = os.lstat(enc_path)
-                return (not stat.S_ISLNK(st.st_mode)) and stat.S_ISREG(st.st_mode)
-            except OSError:
-                return False
+        return _ProxyRuntimeState.mirror_store_is_encrypted(state_dir, project_id)
 
     def _should_encrypt_mirror_sync(
         self,
@@ -8885,47 +9010,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         ctrl_settings: ControlCenterSettings,
     ) -> bool:
         """Return True when syncing should encrypt at rest (honoring global default for uninitialized stores)."""
-        if self._mirror_store_is_encrypted(state_dir, project_id):
-            return True
-        if not _is_regular_file_nofollow(
-            state_dir / ProjectPseudonymStore.FILENAME
-        ) and not _is_regular_file_nofollow(
-            state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
-        ):
-            return bool(ctrl_settings.encrypt_pseudonym_maps)
-        return False
+        return self._state.should_encrypt_mirror_sync(state_dir, project_id, ctrl_settings)
 
     def _is_mirror_sync_active_locked(self, project_id: str, state_dir: Path | None = None) -> bool:
         """Return True if an in-process or external CLI sync is active. Caller must hold `mirror_bg_lock`."""
-        fut = self._state.mirror_bg_active.get(project_id)
-        if fut is not None and not fut.done():
-            return True
-        if state_dir is not None and _probe_mirror_sync_lock_held(state_dir) is True:
-            return True
-        return False
+        return self._state.is_mirror_sync_active_locked(project_id, state_dir)
 
     def _build_live_mirror_config_for_entry(
         self,
         entry: MirrorProjectEntry,
         ctrl_settings: ControlCenterSettings,
     ) -> ProjectMirrorConfig:
-        airlock_cfg = ctrl_settings.to_airlock_config(strict_outbound_leak_check=True)
-        return ProjectMirrorConfig(
-            project_id=entry.project_id,
-            source_root=Path(entry.source_root),
-            mirror_root=Path(entry.mirror_root),
-            state_dir=Path(entry.state_dir),
-            profile=entry.profile,
-            mode=entry.mode,
-            airlock_mode="typed_token",
-            exclude_strict=ctrl_settings.mirror_exclude_strict,
-            strict_allowlist=ctrl_settings.mirror_strict_allowlist,
-            strict_additions=ctrl_settings.mirror_strict_additions,
-            custom_strip_terms=ctrl_settings.custom_strip_terms,
-            disabled_mask_labels=airlock_cfg.disabled_mask_labels,
-            permanent_strip_labels=airlock_cfg.permanent_strip_labels,
-            inherit_workspace_rules=entry.inherit_workspace_rules,
-        )
+        return self._state.build_live_mirror_config_for_entry(entry, ctrl_settings)
 
     def _handle_post_mirrors_sync(self, payload: Mapping[str, Any]) -> None:
         if self._state.mirrors_root is None:
@@ -9011,11 +9107,16 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         w_ks: MirrorKeyStore | None = item_ks,
                     ) -> Callable[[Callable[[dict[str, Any]], None]], None]:
                         def _bg_sync_worker(on_progress: Callable[[dict[str, Any]], None]) -> None:
+                            w_learned = state.load_vault_learned_names(
+                                profile=w_cfg.profile,
+                                ctrl_settings=ctrl_settings,
+                            )
                             sync_res = sync_project_mirror(
                                 w_cfg,
                                 force_full=force_full,
                                 encrypt_at_rest=w_enc,
                                 keystore=w_ks,
+                                learned_person_names=w_learned,
                                 progress_callback=on_progress,
                             )
                             with state.mirrors_lock:
@@ -9140,11 +9241,16 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         item_entry,
                         ctrl_settings,
                     )
+                    fg_learned = self._state.load_vault_learned_names(
+                        profile=cfg.profile,
+                        ctrl_settings=ctrl_settings,
+                    )
                     sync_res = sync_project_mirror(
                         cfg,
                         force_full=force_full,
                         encrypt_at_rest=item_encrypted,
                         keystore=item_ks,
+                        learned_person_names=fg_learned,
                     )
                     updated_entry = reg.upsert(cfg, sync_res)
                     scrubbed_warns = [
@@ -14092,6 +14198,7 @@ class PrivacyProxyServer:
         browser_driver_available: bool | Callable[[], Any] | None = None,
         gliner_status_provider: Callable[[], Mapping[str, Any]] | None = None,
         gliner_run_fn: Callable[[], Mapping[str, Any]] | None = None,
+        learned_entities_path: Path | str | None = None,
         desktop_driver_info_provider: Callable[[], Mapping[str, Any]] | None = None,
         desktop_permission_request_fn: Callable[[str], Mapping[str, Any]] | None = None,
         desktop_fresh_probe_fn: Callable[[], Mapping[str, Any] | None] | None = None,
@@ -14156,6 +14263,12 @@ class PrivacyProxyServer:
         )
         resolved_keystore_dir = (
             Path(raw_keystore_dir).expanduser() if raw_keystore_dir is not None else None
+        )
+        raw_learned_path = (
+            learned_entities_path if learned_entities_path is not None else cfg.learned_entities_path
+        )
+        resolved_learned_path = (
+            Path(raw_learned_path).expanduser() if raw_learned_path is not None else None
         )
         resolved_pseudonym_sec_provider = (
             pseudonym_security_provider
@@ -14277,6 +14390,7 @@ class PrivacyProxyServer:
             browser_driver_available=browser_driver_available,
             gliner_status_provider=gliner_status_provider,
             gliner_run_fn=gliner_run_fn,
+            learned_entities_path=resolved_learned_path,
             desktop_driver_info_provider=desktop_driver_info_provider,
             desktop_permission_request_fn=resolved_desktop_permission_request_fn,
             desktop_fresh_probe_fn=desktop_fresh_probe_fn,
@@ -14294,6 +14408,9 @@ class PrivacyProxyServer:
         )
         self._httpd: _PrivacyThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._scheduler_stop = threading.Event()
+        self._scheduler_thread: threading.Thread | None = None
+        self._last_gliner_attempt_mono: float | None = None
         self._lock = threading.Lock()
 
     @property
@@ -14358,6 +14475,281 @@ class PrivacyProxyServer:
             )
         return self._httpd
 
+    def _start_bg_scheduler_locked(self) -> None:
+        """Start the lightweight background scheduler thread when any periodic interval is enabled.
+
+        Caller must hold `self._lock`.
+        """
+        mirror_interval = float(self._state.config.mirror_auto_sync_interval_s)
+        gliner_interval = float(self._state.config.gliner_nightly_interval_s)
+        if mirror_interval <= 0.0 and gliner_interval <= 0.0:
+            return
+        if self._scheduler_thread is not None and self._scheduler_thread.is_alive():
+            return
+        self._scheduler_stop.clear()
+        self._scheduler_thread = threading.Thread(
+            target=self._run_bg_scheduler,
+            name="privacy-bg-scheduler",
+            daemon=True,
+        )
+        self._scheduler_thread.start()
+
+    def _run_periodic_mirror_sync_tick(
+        self,
+        *,
+        profiles: frozenset[str] | None = None,
+    ) -> int:
+        """Submit incremental background syncs for idle registered mirrors (preserving encryption)."""
+        state = self._state
+        if self._scheduler_stop.is_set() or state.mirrors_root is None:
+            return 0
+        ctrl_settings = state.control_store.get()
+        if is_local_only_lockdown(ctrl_settings):
+            return 0
+
+        mirrors_root = state.mirrors_root
+        registry_path = mirrors_root / MirrorProjectRegistry.FILENAME
+        try:
+            st_reg = os.lstat(registry_path)
+        except OSError:
+            return 0
+        if stat.S_ISLNK(st_reg.st_mode) or not stat.S_ISREG(st_reg.st_mode):
+            return 0
+
+        with state.mirrors_lock:
+            try:
+                reg = MirrorProjectRegistry.load_or_create(mirrors_root)
+                entries = reg.list_entries()
+            except Exception:
+                return 0
+
+        submitted = 0
+        for entry in entries:
+            if self._scheduler_stop.is_set():
+                break
+            if profiles is not None and entry.profile not in profiles:
+                continue
+            src_root = Path(entry.source_root)
+            try:
+                st_src = os.lstat(src_root)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st_src.st_mode) or not stat.S_ISDIR(st_src.st_mode):
+                continue
+
+            item_state_dir = Path(entry.state_dir)
+            item_encrypted = state.should_encrypt_mirror_sync(
+                item_state_dir,
+                entry.project_id,
+                ctrl_settings,
+            )
+            try:
+                item_ks = state.resolve_mirror_keystore(item_state_dir) if item_encrypted else None
+                cfg = state.build_live_mirror_config_for_entry(entry, ctrl_settings)
+                _validate_config_roots(cfg, require_source_exists=True)
+            except Exception:
+                # Fail closed: never downgrade an encrypted mirror or sync an unsafe root.
+                continue
+
+            learned_names = state.load_vault_learned_names(
+                profile=cfg.profile,
+                ctrl_settings=ctrl_settings,
+            )
+
+            def _make_worker(
+                w_cfg: ProjectMirrorConfig = cfg,
+                w_enc: bool = item_encrypted,
+                w_ks: MirrorKeyStore | None = item_ks,
+                w_learned: tuple[str, ...] = learned_names,
+            ) -> Callable[[Callable[[dict[str, Any]], None]], None]:
+                def _bg_worker(on_progress: Callable[[dict[str, Any]], None]) -> None:
+                    sync_res = sync_project_mirror(
+                        w_cfg,
+                        force_full=False,
+                        encrypt_at_rest=w_enc,
+                        keystore=w_ks,
+                        learned_person_names=w_learned,
+                        progress_callback=on_progress,
+                    )
+                    with state.mirrors_lock:
+                        post_reg = MirrorProjectRegistry.load_or_create(mirrors_root)
+                        post_reg.upsert(w_cfg, sync_res)
+                        post_reg.save()
+
+                return _bg_worker
+
+            try:
+                already_running, _ = state.submit_mirror_bg_job(
+                    project_id=cfg.project_id,
+                    state_dir=cfg.state_dir,
+                    worker_fn=_make_worker(),
+                )
+            except RuntimeError:
+                break
+            except Exception:
+                continue
+            if not already_running:
+                submitted += 1
+        return submitted
+
+    def _has_idle_vault_mirror(self) -> bool:
+        """Return True if at least one registered `vault` mirror exists and is currently idle.
+
+        Enforces strict lock order `mirror_bg_lock -> mirrors_lock`.
+        """
+        state = self._state
+        mirrors_root = state.mirrors_root
+        if mirrors_root is None:
+            return False
+        registry_path = mirrors_root / MirrorProjectRegistry.FILENAME
+        try:
+            st_reg = os.lstat(registry_path)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st_reg.st_mode) or not stat.S_ISREG(st_reg.st_mode):
+            return False
+        with state.mirror_bg_lock:
+            if state.mirror_bg_shutting_down:
+                return False
+            with state.mirrors_lock:
+                try:
+                    reg = MirrorProjectRegistry.load_or_create(mirrors_root)
+                    entries = reg.list_entries()
+                except Exception:
+                    return False
+            for entry in entries:
+                if entry.profile != "vault":
+                    continue
+                src = Path(entry.source_root)
+                try:
+                    st_src = os.lstat(src)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st_src.st_mode) or not stat.S_ISDIR(st_src.st_mode):
+                    continue
+                if not state.is_mirror_sync_active_locked(entry.project_id, Path(entry.state_dir)):
+                    return True
+        return False
+
+    def _run_nightly_gliner_tick(self) -> bool:
+        """Run local GLiNER learning on the background scheduler thread when due."""
+        state = self._state
+        if self._scheduler_stop.is_set():
+            return False
+        gliner_interval = float(state.config.gliner_nightly_interval_s)
+        if gliner_interval <= 0.0:
+            return False
+        ctrl_settings = state.control_store.get()
+        if not bool(ctrl_settings.gliner_auto_learn_enabled):
+            return False
+        run_fn = state.gliner_run_fn
+        if run_fn is None:
+            return False
+
+        now_mono = time.monotonic()
+        if (
+            self._last_gliner_attempt_mono is not None
+            and (now_mono - self._last_gliner_attempt_mono) < gliner_interval
+        ):
+            return False
+
+        status_raw: Mapping[str, Any] | None = None
+        if state.gliner_status_provider is not None:
+            try:
+                raw_st = state.gliner_status_provider()
+                if isinstance(raw_st, Mapping):
+                    status_raw = raw_st
+            except Exception:
+                status_raw = None
+
+        if status_raw is not None:
+            if status_raw.get("installed") is False:
+                return False
+            if status_raw.get("can_run_now") is False:
+                return False
+
+        last_run_str = (
+            _sanitize_iso8601_timestamp(status_raw.get("last_run_at"))
+            if status_raw is not None
+            else ""
+        )
+        should_run = False
+        if last_run_str:
+            last_dt = _parse_activity_iso_dt(last_run_str)
+            if last_dt is not None:
+                age_s = (datetime.now(timezone.utc) - last_dt).total_seconds()
+                if age_s >= gliner_interval:
+                    should_run = True
+        else:
+            if self._has_idle_vault_mirror():
+                should_run = True
+
+        if not should_run:
+            return False
+
+        if not state.gliner_run_lock.acquire(blocking=False):
+            return False
+        state.gliner_running = True
+        self._last_gliner_attempt_mono = time.monotonic()
+        raw_res: Any = None
+        try:
+            raw_res = run_fn()
+        except Exception:
+            raw_res = None
+        finally:
+            state.gliner_running = False
+            try:
+                state.gliner_run_lock.release()
+            except RuntimeError:
+                pass
+
+        if self._scheduler_stop.is_set():
+            return True
+        sanitized = _sanitize_gliner_run_result(raw_res) if isinstance(raw_res, Mapping) else None
+        if sanitized is not None and sanitized.get("ok") and int(sanitized.get("new_names_added", 0)) > 0:
+            self._run_periodic_mirror_sync_tick(profiles=frozenset({"vault"}))
+        return True
+
+    def _run_bg_scheduler(self) -> None:
+        """Daemon scheduler loop for periodic mirror auto-sync and nightly local GLiNER learning."""
+        mirror_interval = float(self._state.config.mirror_auto_sync_interval_s)
+        gliner_interval = float(self._state.config.gliner_nightly_interval_s)
+        now = time.monotonic()
+        next_mirror_tick = (now + mirror_interval) if mirror_interval > 0.0 else math.inf
+        # First GLiNER check happens shortly after startup (without stalling startup), then at most every 5 min.
+        gliner_poll_interval = min(gliner_interval, 300.0) if gliner_interval > 0.0 else math.inf
+        next_gliner_tick = (now + min(gliner_interval, 0.25)) if gliner_interval > 0.0 else math.inf
+
+        while not self._scheduler_stop.is_set():
+            now_mono = time.monotonic()
+            next_due = min(next_mirror_tick, next_gliner_tick)
+            if not math.isfinite(next_due):
+                break
+            wait_s = max(0.0, next_due - now_mono)
+            if wait_s > 0.0 and self._scheduler_stop.wait(timeout=wait_s):
+                break
+            if self._scheduler_stop.is_set():
+                break
+
+            now_mono = time.monotonic()
+            if mirror_interval > 0.0 and now_mono >= next_mirror_tick:
+                try:
+                    self._run_periodic_mirror_sync_tick()
+                except Exception:
+                    pass
+                next_mirror_tick = time.monotonic() + mirror_interval
+
+            if self._scheduler_stop.is_set():
+                break
+
+            now_mono = time.monotonic()
+            if gliner_interval > 0.0 and now_mono >= next_gliner_tick:
+                try:
+                    self._run_nightly_gliner_tick()
+                except Exception:
+                    pass
+                next_gliner_tick = time.monotonic() + gliner_poll_interval
+
     def start(self) -> None:
         """Bind the server socket and start serving requests in a background daemon thread."""
         with self._lock:
@@ -14371,22 +14763,30 @@ class PrivacyProxyServer:
                 daemon=True,
             )
             self._thread.start()
+            self._start_bg_scheduler_locked()
 
     def serve_forever(self) -> None:
         """Bind and serve requests synchronously until `shutdown()` or KeyboardInterrupt."""
-        httpd = self._bind_httpd()
+        with self._lock:
+            httpd = self._bind_httpd()
+            self._start_bg_scheduler_locked()
         try:
             httpd.serve_forever(poll_interval=0.2)
         finally:
             self.shutdown()
 
     def shutdown(self) -> None:
-        """Stop the server thread, close the listening socket, and clean up temporary state."""
+        """Stop the scheduler & server threads, close the listening socket, and clean up temporary state."""
         with self._lock:
             httpd = self._httpd
             thread = self._thread
+            sched_thread = self._scheduler_thread
             self._httpd = None
             self._thread = None
+            self._scheduler_thread = None
+        self._scheduler_stop.set()
+        if sched_thread is not None and sched_thread.is_alive():
+            sched_thread.join(timeout=5.0)
         if httpd is not None:
             try:
                 httpd.shutdown()

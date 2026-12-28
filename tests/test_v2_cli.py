@@ -5354,6 +5354,186 @@ class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
                 self.assertIn("sandbox-airlock-astra", model_ids)
                 self.assertIn("sandbox-airlock-neon", model_ids)
 
+    def test_v2_runtime_scheduler_defaults_serve_flags_and_vanilla_gliner_run(self) -> None:
+        import urllib.request
+
+        # 1. Default V2RuntimeConfig intervals (5 min mirror sync, 24h GLiNER)
+        default_cfg = v2_cli.V2RuntimeConfig()
+        self.assertEqual(default_cfg.mirror_auto_sync_interval_s, 300.0)
+        self.assertEqual(default_cfg.gliner_nightly_interval_s, 86400.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            # 2. `serve --check-only --mirror-sync-interval 0 --gliner-interval 0 --json`
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = v2_cli.main([
+                    "serve",
+                    "--port", "0",
+                    "--audit-log", str(root / "audit.v2.jsonl"),
+                    "--settings-path", str(root / "control-center.json"),
+                    "--mirrors-root", str(root / "mirrors"),
+                    "--mirror-sync-interval", "0",
+                    "--gliner-interval", "0",
+                    "--check-only",
+                    "--json",
+                ])
+            self.assertEqual(rc, 0)
+            summary = json.loads(buf.getvalue())
+            self.assertEqual(summary["mirror_auto_sync_interval_s"], 0.0)
+            self.assertEqual(summary["gliner_nightly_interval_s"], 0.0)
+
+            # 3. Vanilla `build_default_proxy_server` auto-wires GLiNER status, run_fn, and learned_entities_path,
+            #    and POST /v1/control/gliner/run returns 200 metadata-only JSON (never 501).
+            rt_cfg = v2_cli.V2RuntimeConfig(
+                proxy_host="127.0.0.1",
+                proxy_port=0,
+                audit_ledger_path=root / "audit2.jsonl",
+                control_settings_path=root / "control-center.json",
+                mirrors_root=root / "mirrors",
+                mirror_auto_sync_interval_s=0.0,
+                gliner_nightly_interval_s=86400.0,
+            )
+            with v2_cli.build_default_proxy_server(rt_cfg) as srv:
+                self.assertIsNotNone(srv._state.gliner_status_provider)
+                self.assertIsNotNone(srv._state.gliner_run_fn)
+                self.assertEqual(srv._state.learned_entities_path, root / "learned_entities.json")
+
+                req = urllib.request.Request(
+                    f"{srv.base_url}/v1/control/gliner/run",
+                    data=b"{}",
+                    method="POST",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Control-Token": srv.control_token,
+                        "Origin": srv.base_url,
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    gl_res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(gl_res["ok"])
+                self.assertEqual(gl_res["status"], "no_changes")
+                self.assertNotIn(str(root), json.dumps(gl_res))
+
+            # 4. Caller overrides are preserved cleanly.
+            custom_called = {"n": 0}
+
+            def _custom_run() -> dict[str, Any]:
+                custom_called["n"] += 1
+                return {"ok": True, "status": "ok", "new_names_added": 2, "learned_count": 5}
+
+            with v2_cli.build_default_proxy_server(
+                rt_cfg,
+                gliner_status_provider=lambda: {"installed": True, "learned_count": 5},
+                gliner_run_fn=_custom_run,
+            ) as srv_custom:
+                self.assertIs(srv_custom._state.gliner_run_fn, _custom_run)
+
+    def test_gliner_learn_cli_subcommand_flags_and_json_output(self) -> None:
+        from gateway.core.gliner_learner import GlinerLearnResult
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            vault = root / "vault"
+            vault.mkdir()
+            (vault / "note.md").write_text("Empty prose note.\n", encoding="utf-8")
+
+            captured_kwargs: dict[str, Any] = {}
+
+            def _fake_run(**kwargs: Any) -> GlinerLearnResult:
+                captured_kwargs.update(kwargs)
+                return GlinerLearnResult(
+                    status="ok",
+                    files_scanned=1,
+                    newly_learned_count=1,
+                    total_learned_count=3,
+                    newly_learned_names=("Private SecretName",),
+                )
+
+            buf = io.StringIO()
+            with mock.patch.object(v2_cli, "run_gliner_learn", side_effect=_fake_run):
+                with redirect_stdout(buf):
+                    rc = v2_cli.main([
+                        "gliner-learn",
+                        "--vault-root", str(vault),
+                        "--store-path", str(root / "learned_entities.json"),
+                        "--force",
+                        "--no-download",
+                        "--json",
+                    ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(captured_kwargs["force"])
+            self.assertFalse(captured_kwargs["allow_model_download"])
+            self.assertEqual(captured_kwargs["vault_roots"], [str(vault)])
+            out_doc = json.loads(buf.getvalue())
+            self.assertEqual(out_doc["status"], "ok")
+            self.assertEqual(out_doc["newly_learned_count"], 1)
+            self.assertEqual(out_doc["total_learned_count"], 3)
+            # Metadata-only output must NEVER print raw learned names.
+            self.assertNotIn("Private SecretName", buf.getvalue())
+
+    def test_build_default_mcp_server_passthrough_kwargs_and_keystore_deny_path(self) -> None:
+        from gateway.core.keystore import KeyFileKeyStore, KeyStoreError
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            key_dir = root / "separated-keys"
+            key_dir.mkdir(mode=0o700)
+            ks = KeyFileKeyStore(key_dir)
+
+            comms_fn = lambda **_kw: []
+            attach_fn = lambda _aid: None
+            cal_fn = lambda **_kw: []
+            thread_fn = lambda **_kw: []
+            desktop_fn = lambda _act: {"ok": True}
+            vision_stub = object()
+
+            srv = v2_cli.build_default_mcp_server(
+                settings_path=root / "state" / "control-center.json",
+                mirrors_root=root / "mirrors",
+                proposals_dir=root / "proposals",
+                audit_log_path=root / "state" / "audit.v2.jsonl",
+                comms_search_fn=comms_fn,
+                comms_attachment_fetcher_fn=attach_fn,
+                calendar_fn=cal_fn,
+                thread_search_fn=thread_fn,
+                desktop_act_fn=desktop_fn,
+                vision_reader=vision_stub,
+                keystore=ks,
+            )
+            handlers = srv._handlers
+            self.assertIs(handlers._comms_search_fn, comms_fn)
+            self.assertIs(handlers._comms_attachment_fetcher_fn, attach_fn)
+            self.assertIs(handlers._calendar_fn, cal_fn)
+            self.assertIs(handlers._thread_search_fn, thread_fn)
+            self.assertIs(handlers._desktop_act_fn, desktop_fn)
+            self.assertIs(handlers._vision_reader, vision_stub)
+            self.assertIs(handlers._keystore, ks)
+            # KeyFileKeyStore.key_dir MUST be added to extra_deny_paths!
+            real_key_dir = Path(os.path.realpath(str(key_dir)))
+            self.assertIn(real_key_dir, handlers._extra_deny_paths)
+
+            # When keystore=None, auto-wires default keystore (or cleanly falls back to None on KeyStoreError).
+            with mock.patch("gateway.core.keystore.resolve_default_keystore", return_value=ks):
+                srv_auto = v2_cli.build_default_mcp_server(
+                    settings_path=root / "state" / "control-center.json",
+                    mirrors_root=root / "mirrors",
+                    proposals_dir=root / "proposals",
+                    audit_log_path=root / "state" / "audit.v2.jsonl",
+                )
+                self.assertIs(srv_auto._handlers._keystore, ks)
+                self.assertIn(real_key_dir, srv_auto._handlers._extra_deny_paths)
+
+            with mock.patch("gateway.core.keystore.resolve_default_keystore", side_effect=KeyStoreError("no backend")):
+                srv_none = v2_cli.build_default_mcp_server(
+                    settings_path=root / "state" / "control-center.json",
+                    mirrors_root=root / "mirrors",
+                    proposals_dir=root / "proposals",
+                    audit_log_path=root / "state" / "audit.v2.jsonl",
+                )
+                self.assertIsNone(srv_none._handlers._keystore)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,609 @@
+#!/usr/bin/env python3
+"""Unit tests for portable local GLiNER prose learner (`gateway.core.gliner_learner`)."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from gateway.core.control_center import ControlCenterStore  # noqa: E402
+from gateway.core.gliner_learner import (  # noqa: E402
+    DEFAULT_GLINER_MODEL,
+    LEARNED_ENTITIES_SCHEMA_VERSION,
+    GlinerLearnerSecurityError,
+    build_offline_gliner_env,
+    build_prefetch_gliner_env,
+    chunk_prose_words,
+    clear_learned_names_cache,
+    default_learned_entities_path,
+    discover_vault_roots_from_mirrors,
+    extract_prose_from_markdown,
+    get_gliner_learner_status,
+    is_gliner_model_cached,
+    is_valid_learned_person_name,
+    load_learned_person_names,
+    normalize_candidate_name,
+    resolve_gliner_python,
+    run_default_gliner_learn,
+    run_gliner_learn,
+    save_learned_store_state,
+)
+from gateway.core.masked_mirror import (  # noqa: E402
+    MirrorProjectRegistry,
+    ProjectMirrorConfig,
+    sync_project_mirror,
+)
+
+
+def _make_executable_stub(path: Path, body: str = "#!/bin/sh\nexit 0\n") -> Path:
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+    try:
+        os.write(fd, body.encode("utf-8"))
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    return path
+
+
+class GlinerLearnerProseAndHygieneTests(unittest.TestCase):
+    def test_extract_prose_strips_frontmatter_code_urls_and_emails(self) -> None:
+        raw = (
+            "---\n"
+            "title: Private Meeting\n"
+            "owner: Secret Frontmatter\n"
+            "---\n\n"
+            "# Weekly Sync\n\n"
+            "Met with [[People/Bettina Lindqvist|Bettina Lindqvist]] about [roadmap](https://example.org/plan).\n"
+            "Contact: bettina@acme-work.example or https://internal.example.com/secret\n"
+            "Inline `AirlockSession` and `user_id = 42`.\n\n"
+            "```python\n"
+            "def hidden_code_symbol():\n"
+            "    return 'Should Never Be Scanned'\n"
+            "```\n\n"
+            "<!-- hidden comment -->\n"
+            "~~~bash\n"
+            "echo ignored\n"
+            "~~~\n\n"
+            "Follow up with Tadeusz Kowalczyk next week.\n"
+        )
+        prose = extract_prose_from_markdown(raw)
+        self.assertNotIn("Secret Frontmatter", prose)
+        self.assertNotIn("hidden_code_symbol", prose)
+        self.assertNotIn("Should Never Be Scanned", prose)
+        self.assertNotIn("AirlockSession", prose)
+        self.assertNotIn("https://", prose)
+        self.assertNotIn("bettina@acme-work.example", prose)
+        self.assertNotIn("hidden comment", prose)
+        self.assertNotIn("echo ignored", prose)
+        self.assertIn("Bettina Lindqvist", prose)
+        self.assertIn("Tadeusz Kowalczyk", prose)
+
+    def test_chunk_prose_words_overlapping_bounded_chunks(self) -> None:
+        words = [f"word{i}" for i in range(95)]
+        chunks = chunk_prose_words(" ".join(words), max_words=40, overlap_words=10)
+        self.assertEqual(len(chunks), 3)
+        self.assertEqual(len(chunks[0].split()), 40)
+        self.assertEqual(chunks[0].split()[-10:], chunks[1].split()[:10])
+        self.assertEqual(chunks[-1].split()[-1], "word94")
+
+    def test_anti_fp_hygiene_and_honorific_normalization(self) -> None:
+        self.assertEqual(normalize_candidate_name("Dr. Bettina Lindqvist,"), "Bettina Lindqvist")
+        self.assertEqual(normalize_candidate_name("Mevr. Bram van der Berg"), "Bram van der Berg")
+
+        for good in (
+            "Bettina Lindqvist",
+            "Bram van der Berg",
+            "Jean-Luc Moreau",
+            "Sean O'Connor",
+            "Fiona McAllister",
+            "Tadeusz Kowalczyk",
+        ):
+            self.assertTrue(is_valid_learned_person_name(good), f"Expected valid: {good}")
+
+        for bad in (
+            "Bettina",
+            "API Gateway",
+            "FastAPI Server",
+            "AirlockSession Manager",
+            "Action Items",
+            "Monday January",
+            "Den Haag",
+            "New York",
+            "Good Morning",
+            "PERSON_1 Test",
+            "sk-1234567890",
+            "user_name test",
+            "Acme Corp",
+            "John 123",
+            "Dear Friends",
+        ):
+            self.assertFalse(is_valid_learned_person_name(bad), f"Expected rejected: {bad}")
+
+
+class GlinerLearnerStoreLockAndSecurityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_learned_names_cache()
+
+    def tearDown(self) -> None:
+        clear_learned_names_cache()
+
+    def test_default_learned_entities_path_uses_state_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp) / "custom-state"
+            self.assertEqual(default_learned_entities_path(st), st / "learned_entities.json")
+
+    def test_store_0600_nofollow_cache_and_symlink_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store_path = base / "state" / "learned_entities.json"
+            self.assertEqual(load_learned_person_names(store_path), ())
+
+            save_learned_store_state(
+                store_path,
+                names=["Bettina Lindqvist", "Bettina Lindqvist", "API Server", "Tadeusz Kowalczyk"],
+            )
+            st_file = os.lstat(store_path)
+            st_dir = os.lstat(store_path.parent)
+            self.assertEqual(stat.S_IMODE(st_file.st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(st_dir.st_mode), 0o700)
+
+            loaded = load_learned_person_names(store_path)
+            self.assertEqual(loaded, ("Bettina Lindqvist", "Tadeusz Kowalczyk"))
+            # Second read hits cache cleanly.
+            self.assertEqual(load_learned_person_names(store_path), loaded)
+
+            # Symlink store target fails closed.
+            sym_store = base / "sym_learned.json"
+            sym_store.symlink_to(store_path)
+            with self.assertRaises(GlinerLearnerSecurityError):
+                load_learned_person_names(sym_store)
+
+            # Status fails closed on symlink store.
+            st_info = get_gliner_learner_status(store_path=sym_store, python_path=None)
+            self.assertFalse(st_info["can_run_now"])
+
+    def test_companion_lock_contention_returns_already_running(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vault = base / "vault"
+            vault.mkdir()
+            (vault / "note.md").write_text("Met with Bettina Lindqvist today.", encoding="utf-8")
+            store_path = base / "learned_entities.json"
+            lock_path = base / ".learned_entities.json.lock"
+
+            fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                res = run_gliner_learn(
+                    vault_roots=[vault],
+                    store_path=store_path,
+                    worker_fn=lambda chunks, model, th: [[] for _ in chunks],
+                )
+                self.assertEqual(res.status, "already_running")
+                self.assertEqual(res.detail, "already_running")
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+
+    def test_resolve_gliner_python_rejects_symlinks_and_world_writable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            good_exe = _make_executable_stub(base / "py_good")
+            self.assertEqual(resolve_gliner_python(good_exe), Path(os.path.realpath(str(good_exe))))
+
+            # Reject leaf symlink.
+            sym_exe = base / "py_sym"
+            sym_exe.symlink_to(good_exe)
+            self.assertIsNone(resolve_gliner_python(sym_exe))
+
+            # Reject world-writable binary (use descriptor fchmod, never pathname os.chmod).
+            ww_exe = _make_executable_stub(base / "py_ww")
+            fd = os.open(str(ww_exe), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fchmod(fd, 0o777)
+            finally:
+                os.close(fd)
+            self.assertIsNone(resolve_gliner_python(ww_exe))
+
+            # Reject group-writable binary.
+            gw_exe = _make_executable_stub(base / "py_gw")
+            fd = os.open(str(gw_exe), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fchmod(fd, 0o775)
+            finally:
+                os.close(fd)
+            self.assertIsNone(resolve_gliner_python(gw_exe))
+
+            # Reject non-executable regular file.
+            nx_exe = base / "py_nx"
+            nx_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+            self.assertIsNone(resolve_gliner_python(nx_exe))
+
+            # Default resolution checks importlib.util.find_spec("gliner").
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AI_PRIVACY_KIT_GLINER_PYTHON", None)
+                with mock.patch("importlib.util.find_spec", return_value=None):
+                    self.assertIsNone(resolve_gliner_python(None))
+                with mock.patch("importlib.util.find_spec", return_value=object()):
+                    resolved_sys = resolve_gliner_python(None)
+                    self.assertIsNotNone(resolved_sys)
+                    self.assertEqual(resolved_sys, Path(os.path.realpath(sys.executable)))
+
+
+class GlinerLearnerTwoPhaseAndMultiVaultTests(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_learned_names_cache()
+
+    def tearDown(self) -> None:
+        clear_learned_names_cache()
+
+    def test_phase0_prefetch_vs_phase1_offline_env_and_stdin_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vault = base / "vault"
+            vault.mkdir()
+            secret_prose_marker = "CONFIDENTIAL_VAULT_SENTENCE_99182"
+            (vault / "client_memo.md").write_text(
+                f"During lunch {secret_prose_marker} Orinthia Frolak attended the workshop.\n",
+                encoding="utf-8",
+            )
+            hf_home = base / "hf-cache"
+            store_path = base / "state" / "learned_entities.json"
+            fake_py = _make_executable_stub(base / "fake_python")
+
+            # Verify env builders directly with poisoned proxy vars.
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HTTP_PROXY": "http://127.0.0.1:9999",
+                    "HTTPS_PROXY": "http://127.0.0.1:9999",
+                    "ALL_PROXY": "socks5://127.0.0.1:9999",
+                    "http_proxy": "http://127.0.0.1:9999",
+                    "https_proxy": "http://127.0.0.1:9999",
+                },
+            ):
+                p0_env = build_prefetch_gliner_env(fake_py, hf_home=hf_home)
+                self.assertEqual(p0_env["HF_HUB_DISABLE_TELEMETRY"], "1")
+                self.assertEqual(p0_env["DO_NOT_TRACK"], "1")
+                self.assertNotIn("HF_HUB_OFFLINE", p0_env)
+
+                p1_env = build_offline_gliner_env(fake_py, hf_home=hf_home)
+                self.assertEqual(p1_env["HF_HUB_OFFLINE"], "1")
+                self.assertEqual(p1_env["TRANSFORMERS_OFFLINE"], "1")
+                self.assertEqual(p1_env["HF_DATASETS_OFFLINE"], "1")
+                self.assertEqual(p1_env["HF_HUB_DISABLE_TELEMETRY"], "1")
+                self.assertEqual(p1_env["DO_NOT_TRACK"], "1")
+                for pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+                    self.assertNotIn(pk, p1_env)
+
+            # Intercept subprocess.Popen to verify Phase 0 gets ZERO vault data and Phase 1 is strictly offline.
+            recorded_calls: list[dict[str, object]] = []
+
+            class _FakePipe:
+                def __init__(self, data: bytes = b"") -> None:
+                    self._buf = bytearray(data)
+                    self.written = bytearray()
+                    self.closed = False
+
+                def read(self, n: int = -1) -> bytes:
+                    if not self._buf:
+                        return b""
+                    if n < 0 or n >= len(self._buf):
+                        out = bytes(self._buf)
+                        self._buf.clear()
+                        return out
+                    out = bytes(self._buf[:n])
+                    del self._buf[:n]
+                    return out
+
+                def write(self, data: bytes) -> int:
+                    self.written.extend(data)
+                    return len(data)
+
+                def flush(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    self.closed = True
+
+            class _FakePopen:
+                def __init__(self, args, **kwargs) -> None:
+                    self.args = args
+                    self.kwargs = kwargs
+                    self.pid = 424242
+                    self.returncode = 0
+                    self.stdin = _FakePipe()
+                    is_prefetch = "local_files_only=False" in args[2]
+                    if is_prefetch:
+                        resp = json.dumps({"status": "ok", "model": DEFAULT_GLINER_MODEL}).encode("utf-8")
+                    else:
+                        resp = json.dumps(
+                            {
+                                "status": "ok",
+                                "model": DEFAULT_GLINER_MODEL,
+                                "results": [
+                                    [
+                                        {
+                                            "text": "Orinthia Frolak",
+                                            "label": "person",
+                                            "score": 0.94,
+                                            "start": 0,
+                                            "end": 15,
+                                        }
+                                    ]
+                                ],
+                            }
+                        ).encode("utf-8")
+                    self.stdout = _FakePipe(resp)
+                    self.stderr = _FakePipe(b"")
+                    recorded_calls.append({"args": args, "env": dict(kwargs.get("env") or {}), "proc": self})
+
+                def poll(self) -> int:
+                    return 0
+
+                def wait(self, timeout=None) -> int:
+                    return 0
+
+                def kill(self) -> None:
+                    return None
+
+            with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:9999"}):
+                with mock.patch.object(subprocess, "Popen", side_effect=_FakePopen):
+                    res = run_gliner_learn(
+                        vault_roots=[vault],
+                        store_path=store_path,
+                        python_path=fake_py,
+                        hf_home=hf_home,
+                        allow_model_download=True,
+                    )
+
+            self.assertEqual(res.status, "ok")
+            self.assertEqual(res.newly_learned_names, ("Orinthia Frolak",))
+            self.assertEqual(len(recorded_calls), 2)
+
+            # Phase 0 assertions: zero vault paths, zero filenames, zero vault text!
+            p0 = recorded_calls[0]
+            p0_stdin = bytes(p0["proc"].stdin.written).decode("utf-8")  # type: ignore[attr-defined]
+            p0_payload = json.loads(p0_stdin)
+            self.assertEqual(p0_payload, {"model": DEFAULT_GLINER_MODEL})
+            self.assertNotIn(secret_prose_marker, p0_stdin)
+            self.assertNotIn("client_memo.md", p0_stdin)
+            self.assertNotIn(str(vault), p0_stdin)
+            self.assertEqual(p0["env"]["HF_HUB_DISABLE_TELEMETRY"], "1")  # type: ignore[index]
+            self.assertEqual(p0["env"]["DO_NOT_TRACK"], "1")  # type: ignore[index]
+
+            # Phase 1 assertions: strictly offline, proxies stripped, person-only.
+            p1 = recorded_calls[1]
+            p1_script = p1["args"][2]  # type: ignore[index]
+            p1_stdin = bytes(p1["proc"].stdin.written).decode("utf-8")  # type: ignore[attr-defined]
+            p1_payload = json.loads(p1_stdin)
+            self.assertIn("local_files_only=True", p1_script)
+            self.assertEqual(p1_payload["labels"], ["person"])
+            self.assertEqual(p1["env"]["HF_HUB_OFFLINE"], "1")  # type: ignore[index]
+            self.assertEqual(p1["env"]["TRANSFORMERS_OFFLINE"], "1")  # type: ignore[index]
+            self.assertEqual(p1["env"]["HF_DATASETS_OFFLINE"], "1")  # type: ignore[index]
+            self.assertNotIn("HTTP_PROXY", p1["env"])  # type: ignore[operator]
+
+            # When model is already cached, Phase 0 MUST NOT run.
+            snap_dir = hf_home / "hub" / f"models--{DEFAULT_GLINER_MODEL.replace('/', '--')}" / "snapshots" / "rev1"
+            snap_dir.mkdir(parents=True)
+            (snap_dir / "gliner_config.json").write_text("{}", encoding="utf-8")
+            (snap_dir / "pytorch_model.bin").write_bytes(b"weights")
+            self.assertTrue(is_gliner_model_cached(DEFAULT_GLINER_MODEL, hf_home=hf_home))
+
+            recorded_calls.clear()
+            with mock.patch.object(subprocess, "Popen", side_effect=_FakePopen):
+                res2 = run_gliner_learn(
+                    vault_roots=[vault],
+                    store_path=store_path,
+                    python_path=fake_py,
+                    hf_home=hf_home,
+                    force=True,
+                    allow_model_download=True,
+                )
+            self.assertEqual(res2.status, "ok")
+            self.assertEqual(len(recorded_calls), 1)
+            self.assertEqual(recorded_calls[0]["env"]["HF_HUB_OFFLINE"], "1")  # type: ignore[index]
+
+            # When NOT cached and allow_model_download=False, Phase 0 MUST NOT run.
+            empty_hf = base / "hf-empty"
+            self.assertFalse(is_gliner_model_cached(DEFAULT_GLINER_MODEL, hf_home=empty_hf))
+            recorded_calls.clear()
+            with mock.patch.object(subprocess, "Popen", side_effect=_FakePopen):
+                res3 = run_gliner_learn(
+                    vault_roots=[vault],
+                    store_path=store_path,
+                    python_path=fake_py,
+                    hf_home=empty_hf,
+                    force=True,
+                    allow_model_download=False,
+                )
+            self.assertEqual(res3.status, "ok")
+            self.assertEqual(len(recorded_calls), 1)
+            self.assertEqual(recorded_calls[0]["env"]["HF_HUB_OFFLINE"], "1")  # type: ignore[index]
+
+    def test_differential_check_vs_person_scorer_and_multi_vault_registry_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            mirrors_root = base / "mirrors"
+            vault_a = base / "vault-a"
+            vault_b = base / "vault-b"
+            code_repo = base / "code-repo"
+            for d in (vault_a, vault_b, code_repo):
+                d.mkdir()
+
+            # Vault A: regular note + STRICT note + hard-locked .env + code file + symlink.
+            (vault_a / "notes.md").write_text(
+                "Spoke with Sarah Miller; Zephyra Klovar attended the session.\n",
+                encoding="utf-8",
+            )
+            (vault_a / "manual_secret.md").write_text(
+                "Secret person Hidden PrivateName must never be scanned.\n",
+                encoding="utf-8",
+            )
+            (vault_a / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+            (vault_a / "helper.py").write_text("name = 'CodeOnly Person'\n", encoding="utf-8")
+            (vault_a / "link.md").symlink_to(vault_a / "notes.md")
+
+            # Vault B: second onboarded vault (avoid STRICT filename like 'journal').
+            (vault_b / "agenda_log.txt").write_text(
+                "Orinthia Frolak attended the workshop at noon.\n",
+                encoding="utf-8",
+            )
+
+            # Code repo: should be ignored by discover_vault_roots_from_mirrors.
+            (code_repo / "README.md").write_text(
+                "Maintained by Ignored CodeAuthor.\n",
+                encoding="utf-8",
+            )
+
+            reg = MirrorProjectRegistry.load_or_create(mirrors_root)
+            for pid, src, prof in (
+                ("vault-a", vault_a, "vault"),
+                ("vault-b", vault_b, "vault"),
+                ("code-repo", code_repo, "code"),
+            ):
+                reg.upsert(
+                    ProjectMirrorConfig(
+                        project_id=pid,
+                        source_root=src,
+                        mirror_root=mirrors_root / "worktrees" / pid,
+                        state_dir=mirrors_root / "state" / pid,
+                        profile=prof,  # type: ignore[arg-type]
+                    )
+                )
+            reg.save()
+
+            found = discover_vault_roots_from_mirrors(mirrors_root)
+            self.assertEqual([pid for pid, _ in found], ["vault-a", "vault-b"])
+
+            # Mark manual_secret.md as STRICT in Control Center settings.
+            ctrl_path = base / "state" / "control-center.json"
+            ControlCenterStore(path=ctrl_path).update({"mirror_strict_additions": ["manual_secret.md"]})
+            store_path = base / "state" / "learned_entities.json"
+
+            seen_chunks: list[str] = []
+
+            def _stub_worker(chunks, model, threshold):
+                seen_chunks.extend(chunks)
+                out = []
+                for ch in chunks:
+                    dets = []
+                    if "Sarah Miller" in ch:
+                        idx = ch.index("Sarah Miller")
+                        dets.append({"text": "Sarah Miller", "label": "person", "score": 0.95, "start": idx, "end": idx + 12})
+                    if "Zephyra Klovar" in ch:
+                        idx = ch.index("Zephyra Klovar")
+                        dets.append({"text": "Zephyra Klovar", "label": "person", "score": 0.91, "start": idx, "end": idx + 14})
+                    if "Orinthia Frolak" in ch:
+                        idx = ch.index("Orinthia Frolak")
+                        dets.append({"text": "Orinthia Frolak", "label": "person", "score": 0.89, "start": idx, "end": idx + 15})
+                    # Add a false-positive candidate to verify anti-FP filter.
+                    dets.append({"text": "FastAPI Server", "label": "person", "score": 0.99, "start": 0, "end": 14})
+                    out.append(dets)
+                return out
+
+            res = run_gliner_learn(
+                mirrors_root=mirrors_root,
+                store_path=store_path,
+                control_settings_path=ctrl_path,
+                worker_fn=_stub_worker,
+            )
+            self.assertEqual(res.status, "ok")
+            self.assertEqual(res.files_scanned, 2)
+            self.assertGreaterEqual(res.files_skipped_strict, 1)
+            self.assertGreaterEqual(res.files_skipped_non_prose, 1)
+            # Manual STRICT file and code repo MUST NOT appear in scanned chunks.
+            joined = "\n".join(seen_chunks)
+            self.assertNotIn("Hidden PrivateName", joined)
+            self.assertNotIn("Ignored CodeAuthor", joined)
+            self.assertNotIn("CodeOnly Person", joined)
+            # Sarah Miller is already caught by person_scorer; Orinthia Frolak & Zephyra Klovar are newly learned!
+            self.assertGreaterEqual(res.already_caught, 1)
+            self.assertGreaterEqual(res.rejected_anti_fp, 2)
+            self.assertEqual(res.newly_learned_names, ("Orinthia Frolak", "Zephyra Klovar"))
+            self.assertEqual(load_learned_person_names(store_path), ("Orinthia Frolak", "Zephyra Klovar"))
+
+            # Metadata-only wrapper never leaks raw names or paths.
+            meta = run_default_gliner_learn(
+                mirrors_root=mirrors_root,
+                store_path=store_path,
+                control_settings_path=ctrl_path,
+                worker_fn=_stub_worker,
+            )
+            self.assertTrue(meta["ok"])
+            self.assertEqual(meta["status"], "no_changes")
+            self.assertNotIn("Orinthia Frolak", json.dumps(meta))
+            self.assertNotIn("Zephyra Klovar", json.dumps(meta))
+            self.assertNotIn(str(base), json.dumps(meta))
+
+    def test_sync_project_mirror_uses_learned_names_on_vault_only_not_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            unusual_name = "Xylophia Qwertzberg"
+
+            # 1. Vault mirror: initial sync without learned name, then incremental sync WITH learned name.
+            vault_src = base / "vault-src"
+            vault_src.mkdir()
+            (vault_src / "memo.md").write_text(
+                f"Today we reviewed quarterly goals with {unusual_name} at noon.\n",
+                encoding="utf-8",
+            )
+            vault_cfg = ProjectMirrorConfig(
+                project_id="vault-learned",
+                source_root=vault_src,
+                mirror_root=base / "mirrors" / "worktrees" / "vault-learned",
+                state_dir=base / "mirrors" / "state" / "vault-learned",
+                profile="vault",
+                seed_entities=False,
+            )
+            r1 = sync_project_mirror(vault_cfg)
+            self.assertEqual(r1.synced_files, 1)
+            mirror_file_1 = (vault_cfg.mirror_root / "memo.md").read_text(encoding="utf-8")
+            self.assertIn(unusual_name, mirror_file_1)
+
+            # Passing learned_person_names changes policy_fp and masks the name cleanly!
+            r2 = sync_project_mirror(vault_cfg, learned_person_names=[unusual_name])
+            self.assertEqual(r2.synced_files, 1)
+            mirror_file_2 = (vault_cfg.mirror_root / "memo.md").read_text(encoding="utf-8")
+            self.assertNotIn(unusual_name, mirror_file_2)
+            self.assertIn("<<PERSON_", mirror_file_2)
+
+            # 2. Code mirror: learned_person_names MUST be completely ignored (zero masking, zero policy_fp churn).
+            code_src = base / "code-src"
+            code_src.mkdir()
+            (code_src / "app.py").write_text(
+                f"# Note about {unusual_name}\nVALUE = 1\n",
+                encoding="utf-8",
+            )
+            code_cfg = ProjectMirrorConfig(
+                project_id="code-learned",
+                source_root=code_src,
+                mirror_root=base / "mirrors" / "worktrees" / "code-learned",
+                state_dir=base / "mirrors" / "state" / "code-learned",
+                profile="code",
+                seed_entities=False,
+            )
+            c1 = sync_project_mirror(code_cfg)
+            self.assertEqual(c1.synced_files, 1)
+            c2 = sync_project_mirror(code_cfg, learned_person_names=[unusual_name])
+            self.assertEqual(c2.synced_files, 0)
+            self.assertEqual(c2.unchanged_files, 1)
+            code_mirror_text = (code_cfg.mirror_root / "app.py").read_text(encoding="utf-8")
+            self.assertIn(unusual_name, code_mirror_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

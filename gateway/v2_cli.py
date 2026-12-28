@@ -101,6 +101,14 @@ from .core.egress import (
     enforce_local_fallback_policy,
     validate_egress_url,
 )
+from .core.gliner_learner import (
+    DEFAULT_GLINER_MODEL,
+    default_learned_entities_path,
+    get_gliner_learner_status,
+    load_learned_person_names,
+    run_default_gliner_learn,
+    run_gliner_learn,
+)
 from .core.dashboard import (
     DASHBOARD_SCHEMA_VERSION,
     build_synthetic_demo_entries,
@@ -198,6 +206,8 @@ _TRUSTED_OLLAMA_DIRS: tuple[str, ...] = (
 DEFAULT_MAX_COST_USD = 0.50
 DEFAULT_MAX_ATTEMPTS = 2
 DEFAULT_MAX_PARALLEL_CALLS = 4
+DEFAULT_MIRROR_AUTO_SYNC_INTERVAL_S = 300.0
+DEFAULT_GLINER_NIGHTLY_INTERVAL_S = 86400.0
 
 _HARD_REDACTED_MARKER_RE = re.compile(r"^\[[A-Z_]+_REDACTED\]$")
 
@@ -206,6 +216,7 @@ V2_COMMANDS: frozenset[str] = frozenset({
     "codex",
     "config",
     "doctor",
+    "gliner-learn",
     "init",
     "mcp",
     "proposals",
@@ -321,6 +332,28 @@ def default_mirrors_root() -> Path:
 
 def default_proposals_dir() -> Path:
     return Path.home() / DEFAULT_PROPOSALS_RELPATH
+
+
+def _resolve_learned_entities_path(
+    *,
+    explicit_path: Path | str | None = None,
+    settings_path: Path | str | None = None,
+    mirrors_root: Path | str | None = None,
+) -> Path:
+    """Resolve `learned_entities.json` path (honoring explicit path, isolated test state_dir, or default)."""
+    if explicit_path is not None and str(explicit_path).strip():
+        return Path(explicit_path).expanduser()
+    if settings_path is not None and str(settings_path).strip() and str(settings_path).strip() != ":memory:":
+        sp = Path(settings_path).expanduser()
+        if sp == default_control_settings_path():
+            return default_learned_entities_path()
+        return default_learned_entities_path(state_dir=sp.parent)
+    if mirrors_root is not None and str(mirrors_root).strip():
+        mr = Path(mirrors_root).expanduser()
+        if mr == default_mirrors_root():
+            return default_learned_entities_path()
+        return default_learned_entities_path(state_dir=mr.parent)
+    return default_learned_entities_path()
 
 
 def resolve_proposals_dir(
@@ -608,6 +641,8 @@ class V2RuntimeConfig:
     token_env_var: str | None = None
     default_preset: Preset = Preset.AUTO
     airlock_mode: AirlockMode = "typed_token"
+    mirror_auto_sync_interval_s: float = DEFAULT_MIRROR_AUTO_SYNC_INTERVAL_S
+    gliner_nightly_interval_s: float = DEFAULT_GLINER_NIGHTLY_INTERVAL_S
 
     def __post_init__(self) -> None:
         enforced = enforce_local_fallback_policy(
@@ -645,6 +680,20 @@ class V2RuntimeConfig:
         )
         if not isinstance(self.control_cors_allow_tokenless_desktop, bool):
             raise ContractValidationError("control_cors_allow_tokenless_desktop must be a bool.")
+        if (
+            isinstance(self.mirror_auto_sync_interval_s, bool)
+            or not isinstance(self.mirror_auto_sync_interval_s, (int, float))
+            or not math.isfinite(float(self.mirror_auto_sync_interval_s))
+            or float(self.mirror_auto_sync_interval_s) < 0.0
+        ):
+            raise ContractValidationError("mirror_auto_sync_interval_s must be a finite non-negative number.")
+        if (
+            isinstance(self.gliner_nightly_interval_s, bool)
+            or not isinstance(self.gliner_nightly_interval_s, (int, float))
+            or not math.isfinite(float(self.gliner_nightly_interval_s))
+            or float(self.gliner_nightly_interval_s) < 0.0
+        ):
+            raise ContractValidationError("gliner_nightly_interval_s must be a finite non-negative number.")
 
 
 def load_runtime_config(
@@ -763,6 +812,16 @@ def load_runtime_config(
             f"Invalid AI_PRIVACY_KIT_AIRLOCK_MODE: {airlock_mode_raw!r}; only 'typed_token' is supported."
         )
     airlock_mode: AirlockMode = airlock_mode_raw  # type: ignore[assignment]
+    mirror_auto_sync_interval_s = _parse_float_env(
+        source.get("AI_PRIVACY_KIT_MIRROR_SYNC_INTERVAL"),
+        default=DEFAULT_MIRROR_AUTO_SYNC_INTERVAL_S,
+        name="AI_PRIVACY_KIT_MIRROR_SYNC_INTERVAL",
+    )
+    gliner_nightly_interval_s = _parse_float_env(
+        source.get("AI_PRIVACY_KIT_GLINER_INTERVAL"),
+        default=DEFAULT_GLINER_NIGHTLY_INTERVAL_S,
+        name="AI_PRIVACY_KIT_GLINER_INTERVAL",
+    )
 
     return V2RuntimeConfig(
         local_url=local_url,
@@ -794,6 +853,8 @@ def load_runtime_config(
         token_env_var=token_env_var,
         default_preset=default_preset,
         airlock_mode=airlock_mode,
+        mirror_auto_sync_interval_s=mirror_auto_sync_interval_s,
+        gliner_nightly_interval_s=gliner_nightly_interval_s,
     )
 
 
@@ -926,11 +987,29 @@ def build_default_proxy_server(
     strict_excluded_files_provider: Callable[[], Sequence[str]] | None = None,
     mirror_status_provider: Callable[[], list[dict[str, Any]] | dict[str, Any]] | None = None,
     browser_driver_available: bool | Callable[[], Any] | None = None,
+    gliner_status_provider: Callable[[], Mapping[str, Any]] | None = None,
+    gliner_run_fn: Callable[[], Mapping[str, Any]] | None = None,
+    learned_entities_path: Path | str | None = None,
     desktop_driver_info_provider: Callable[[], Mapping[str, Any]] | None = None,
     desktop_permission_request_fn: Callable[[str], Mapping[str, Any]] | None = None,
     sandbox_chat_handler: Callable[..., Any] | None = None,
 ) -> PrivacyProxyServer:
     cfg = config or load_runtime_config()
+    pre_settings_path = (
+        proxy_config.control_settings_path if proxy_config is not None else cfg.control_settings_path
+    )
+    pre_mirrors_root = (
+        proxy_config.mirrors_root if (proxy_config is not None and proxy_config.mirrors_root is not None) else cfg.mirrors_root
+    )
+    resolved_learned_path = _resolve_learned_entities_path(
+        explicit_path=(
+            learned_entities_path
+            if learned_entities_path is not None
+            else (proxy_config.learned_entities_path if proxy_config is not None else None)
+        ),
+        settings_path=pre_settings_path,
+        mirrors_root=pre_mirrors_root,
+    )
     resolved_proxy_cfg = proxy_config or ProxyConfig(
         host=cfg.proxy_host,
         port=cfg.proxy_port,
@@ -946,6 +1025,9 @@ def build_default_proxy_server(
         mirrors_root=cfg.mirrors_root,
         proposals_dir=resolve_proposals_dir(),
         airlock_mode=cfg.airlock_mode,
+        mirror_auto_sync_interval_s=cfg.mirror_auto_sync_interval_s,
+        gliner_nightly_interval_s=cfg.gliner_nightly_interval_s,
+        learned_entities_path=resolved_learned_path,
     )
     resolved_ledger = ledger or build_default_audit_ledger(
         cfg, path=resolved_proxy_cfg.audit_ledger_path
@@ -988,6 +1070,27 @@ def build_default_proxy_server(
             dashboard_port=resolved_proxy_cfg.port,
         )
     )
+    resolved_gliner_status_provider = (
+        gliner_status_provider
+        if gliner_status_provider is not None
+        else (
+            lambda _sp=resolved_learned_path, _sched=float(resolved_proxy_cfg.gliner_nightly_interval_s) > 0.0: get_gliner_learner_status(
+                store_path=_sp,
+                scheduled=_sched,
+            )
+        )
+    )
+    resolved_gliner_run_fn = (
+        gliner_run_fn
+        if gliner_run_fn is not None
+        else (
+            lambda _mr=resolved_mirrors_root, _sp=resolved_learned_path, _csp=resolved_proxy_cfg.control_settings_path: run_default_gliner_learn(
+                mirrors_root=_mr,
+                store_path=_sp,
+                control_settings_path=_csp,
+            )
+        )
+    )
 
     return PrivacyProxyServer(
         resolved_proxy_cfg,
@@ -1000,6 +1103,9 @@ def build_default_proxy_server(
         mirrors_root=resolved_mirrors_root,
         proposals_dir=resolved_proposals_dir,
         browser_driver_available=browser_driver_available,
+        gliner_status_provider=resolved_gliner_status_provider,
+        gliner_run_fn=resolved_gliner_run_fn,
+        learned_entities_path=resolved_learned_path,
         desktop_driver_info_provider=desktop_driver_info_provider,
         desktop_permission_request_fn=desktop_permission_request_fn,
         sandbox_chat_handler=resolved_sandbox_handler,
@@ -1569,11 +1675,81 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         help="Airlock masking mode for Tier 3A (typed_token only).",
     )
     sv.add_argument(
+        "--mirror-sync-interval",
+        type=float,
+        default=None,
+        help=f"Periodic mirror auto-sync interval in seconds (0 disables; default: {int(DEFAULT_MIRROR_AUTO_SYNC_INTERVAL_S)}).",
+    )
+    sv.add_argument(
+        "--gliner-interval",
+        type=float,
+        default=None,
+        help=f"Nightly local GLiNER learning interval in seconds (0 disables; default: {int(DEFAULT_GLINER_NIGHTLY_INTERVAL_S)}).",
+    )
+    sv.add_argument(
         "--check-only",
         action="store_true",
         help="Validate bind/auth/config and print startup summary without starting the server.",
     )
     sv.add_argument("--json", action="store_true", help="Output startup summary as JSON.")
+
+    gl = sub.add_parser(
+        "gliner-learn",
+        help="Run a local prose-only GLiNER person-name learning pass across vault mirrors (0 cloud bytes for prose).",
+    )
+    gl.add_argument(
+        "--vault-root",
+        action="append",
+        default=[],
+        help="Explicit vault directory to scan (repeatable; defaults to all onboarded vault mirrors).",
+    )
+    gl.add_argument(
+        "--mirrors-root",
+        default=None,
+        help="Base directory for onboarded masked mirrors (defaults to ~/.local/state/ai-privacy-kit/mirrors).",
+    )
+    gl.add_argument(
+        "--settings-path",
+        default=None,
+        help="Path to 0600 Control Center JSON.",
+    )
+    gl.add_argument(
+        "--store-path",
+        default=None,
+        help="Path to 0600 learned_entities.json store.",
+    )
+    gl.add_argument(
+        "--python-path",
+        default=None,
+        help="Optional explicit absolute path to a Python interpreter with `gliner` installed.",
+    )
+    gl.add_argument(
+        "--model",
+        default=DEFAULT_GLINER_MODEL,
+        help=f"HuggingFace GLiNER model identifier (default: {DEFAULT_GLINER_MODEL}).",
+    )
+    gl.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional maximum number of changed prose files to scan.",
+    )
+    gl.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-scan all prose files even if unchanged since the previous pass.",
+    )
+    gl.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run without persisting learned_entities.json.",
+    )
+    gl.add_argument(
+        "--no-download",
+        action="store_true",
+        help="Disable Phase-0 HuggingFace weight download; require already-cached local weights only.",
+    )
+    gl.add_argument("--json", action="store_true", help="Output metadata-only JSON summary.")
 
     au = sub.add_parser(
         "audit",
@@ -2442,6 +2618,22 @@ def _run_serve(args: argparse.Namespace) -> int:
         if cli_tokenless_desktop is not None
         else base_cfg.control_cors_allow_tokenless_desktop
     )
+    cli_mirror_sync_interval = getattr(args, "mirror_sync_interval", None)
+    mirror_auto_sync_interval_s = (
+        float(cli_mirror_sync_interval)
+        if cli_mirror_sync_interval is not None
+        else float(base_cfg.mirror_auto_sync_interval_s)
+    )
+    cli_gliner_interval = getattr(args, "gliner_interval", None)
+    gliner_nightly_interval_s = (
+        float(cli_gliner_interval)
+        if cli_gliner_interval is not None
+        else float(base_cfg.gliner_nightly_interval_s)
+    )
+    learned_entities_path = _resolve_learned_entities_path(
+        settings_path=settings_path,
+        mirrors_root=mirrors_root,
+    )
 
     proxy_cfg = ProxyConfig(
         host=host,
@@ -2458,6 +2650,9 @@ def _run_serve(args: argparse.Namespace) -> int:
         mirrors_root=mirrors_root,
         proposals_dir=resolve_proposals_dir(getattr(args, "proposals_dir", None)),
         airlock_mode=airlock_mode,
+        mirror_auto_sync_interval_s=mirror_auto_sync_interval_s,
+        gliner_nightly_interval_s=gliner_nightly_interval_s,
+        learned_entities_path=learned_entities_path,
     )
     runtime_cfg = dataclasses.replace(
         base_cfg,
@@ -2474,6 +2669,8 @@ def _run_serve(args: argparse.Namespace) -> int:
         token_env_var=token_env,
         default_preset=preset,
         airlock_mode=airlock_mode,
+        mirror_auto_sync_interval_s=mirror_auto_sync_interval_s,
+        gliner_nightly_interval_s=gliner_nightly_interval_s,
     )
     server = build_default_proxy_server(
         runtime_cfg,
@@ -2495,6 +2692,8 @@ def _run_serve(args: argparse.Namespace) -> int:
         "local_model": runtime_cfg.local_model,
         "default_preset": proxy_cfg.default_preset.value,
         "airlock_mode": proxy_cfg.airlock_mode,
+        "mirror_auto_sync_interval_s": float(proxy_cfg.mirror_auto_sync_interval_s),
+        "gliner_nightly_interval_s": float(proxy_cfg.gliner_nightly_interval_s),
         "audit_ledger": str(server.ledger.path),
         "control_settings_path": str(settings_path) if settings_path is not None else None,
         "base_url": server.base_url,
@@ -2737,6 +2936,16 @@ def _run_mirror(args: argparse.Namespace) -> int:
     )
     settings_path = resolve_control_settings_path(getattr(args, "settings_path", None))
     cc_settings = _load_persisted_control_settings(settings_path)
+    learned_store_path = _resolve_learned_entities_path(
+        settings_path=settings_path,
+        mirrors_root=mirrors_root,
+    )
+
+    def _vault_learned_names(profile: str) -> tuple[str, ...]:
+        gliner_enabled = True if cc_settings is None else bool(cc_settings.gliner_auto_learn_enabled)
+        if not gliner_enabled or profile == "code":
+            return ()
+        return load_learned_person_names(learned_store_path)
 
     def _apply_control_settings_to_mirror(
         m_cfg: ProjectMirrorConfig,
@@ -2964,6 +3173,7 @@ def _run_mirror(args: argparse.Namespace) -> int:
             encrypt_at_rest=want_encrypt,
             keystore=onboard_ks,
             seed_entities=not bool(getattr(args, "no_seed", False)),
+            learned_person_names=_vault_learned_names(args.profile),
             progress_callback=_make_cli_mirror_progress_callback(eff_pid),
         )
         print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2) if args.json else rep.format_markdown())
@@ -3001,6 +3211,7 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 encrypt_at_rest=want_enc_sync,
                 keystore=ks,
                 seed_entities=False if no_seed_flag else cfg.seed_entities,
+                learned_person_names=_vault_learned_names(cfg.profile),
                 progress_callback=_make_cli_mirror_progress_callback(cfg.project_id),
             )
             reg.upsert(cfg, res)
@@ -3164,6 +3375,7 @@ def _run_mirror(args: argparse.Namespace) -> int:
             encrypt_at_rest=want_enc_sync,
             keystore=ks,
             seed_entities=False if no_seed_flag else sync_cfg.seed_entities,
+            learned_person_names=_vault_learned_names(sync_cfg.profile),
             progress_callback=_make_cli_mirror_progress_callback(sync_cfg.project_id),
         )
         reg.upsert(sync_cfg, res)
@@ -3439,18 +3651,30 @@ def build_default_mcp_server(
     project_ids: Sequence[str] | None = None,
     browser_driver_info: Any = None,
     web_browse_fn: Callable[..., Any] | None = None,
+    comms_search_fn: Callable[..., Any] | None = None,
+    comms_attachment_fetcher_fn: Callable[[str], Mapping[str, Any] | tuple[bytes, str] | None] | None = None,
+    calendar_fn: Callable[..., Any] | None = None,
+    thread_search_fn: Callable[..., Any] | None = None,
+    desktop_act_fn: Callable[[Mapping[str, Any]], Any] | None = None,
+    vision_reader: Any | None = None,
+    keystore: Any | None = None,
 ) -> Any:
     """Build a ready-to-run portable `PrivacyMcpServer` backed by persisted settings & mirrors.
 
     Note: `audit_log_path` is not written to directly by this MCP server; its parent
-    directory is added to `extra_deny_paths` (alongside mirror state, proposals, and
-    Control Center settings directories) so sandboxed tools cannot read or modify local
-    audit ledgers or gateway state.
+    directory is added to `extra_deny_paths` (alongside mirror state, proposals, any
+    `KeyFileKeyStore.key_dir`, and Control Center settings directories) so sandboxed
+    tools cannot read or modify local audit ledgers, wrapping keys, or gateway state.
     """
     from .core.browser_agent import (  # noqa: PLC0415
         BrowserSafetyPolicy,
         build_generic_web_browse_fn,
         discover_local_browser_driver,
+    )
+    from .core.keystore import (  # noqa: PLC0415
+        KeyFileKeyStore,
+        KeyStoreError,
+        resolve_default_keystore,
     )
     from .core.masked_mirror import MirrorProjectRegistry  # noqa: PLC0415
     from .core.privacy_mcp import PrivacyMcpHandlers, PrivacyMcpServer  # noqa: PLC0415
@@ -3511,6 +3735,13 @@ def build_default_mcp_server(
             ),
         )
 
+    eff_keystore = keystore
+    if eff_keystore is None:
+        try:
+            eff_keystore = resolve_default_keystore()
+        except KeyStoreError:
+            eff_keystore = None
+
     deny_paths: list[Path] = [
         resolved_mirrors / "state",
         resolved_proposals,
@@ -3518,11 +3749,20 @@ def build_default_mcp_server(
     ]
     if resolved_settings is not None:
         deny_paths.append(resolved_settings.parent)
+    if isinstance(eff_keystore, KeyFileKeyStore):
+        deny_paths.append(eff_keystore.key_dir)
 
     read_only = not bool(allow_edits)
     handlers = PrivacyMcpHandlers(
         settings_provider=settings_provider,
         workspaces=workspaces,
+        keystore=eff_keystore,
+        comms_search_fn=comms_search_fn,
+        comms_attachment_fetcher_fn=comms_attachment_fetcher_fn,
+        calendar_fn=calendar_fn,
+        thread_search_fn=thread_search_fn,
+        desktop_act_fn=desktop_act_fn,
+        vision_reader=vision_reader,
         web_browse_fn=eff_browse_fn,
         extra_deny_paths=deny_paths,
         read_only=read_only,
@@ -3972,7 +4212,17 @@ def _run_proposals(args: argparse.Namespace) -> int:
     proposals_dir = resolve_proposals_dir(getattr(args, "proposals_dir", None))
     mirrors_root = _resolve_mirrors_root(getattr(args, "mirrors_root", None))
     settings_path = resolve_control_settings_path(getattr(args, "settings_path", None))
-    cc_settings = _load_persisted_control_settings(settings_path) or ControlCenterSettings()
+    cc_settings = _load_persisted_control_settings(settings_path)
+    learned_store_path = _resolve_learned_entities_path(
+        settings_path=settings_path,
+        mirrors_root=mirrors_root,
+    )
+
+    def _vault_learned_names(profile: str) -> tuple[str, ...]:
+        gliner_enabled = True if cc_settings is None else bool(cc_settings.gliner_auto_learn_enabled)
+        if not gliner_enabled or profile == "code":
+            return ()
+        return load_learned_person_names(learned_store_path) or ControlCenterSettings()
     store = StagedProposalStore(proposals_dir)
     action = args.proposals_action
 
@@ -5849,6 +6099,41 @@ def _run_selftest(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def _run_gliner_learn(args: argparse.Namespace) -> int:
+    resolved_settings = resolve_control_settings_path(getattr(args, "settings_path", None))
+    resolved_mirrors = _resolve_mirrors_root(getattr(args, "mirrors_root", None))
+    resolved_store = _resolve_learned_entities_path(
+        explicit_path=getattr(args, "store_path", None),
+        settings_path=resolved_settings,
+        mirrors_root=resolved_mirrors,
+    )
+    vault_roots_raw = list(getattr(args, "vault_root", ()) or ())
+    res = run_gliner_learn(
+        vault_roots=vault_roots_raw if vault_roots_raw else None,
+        mirrors_root=None if vault_roots_raw else resolved_mirrors,
+        store_path=resolved_store,
+        control_settings_path=resolved_settings,
+        python_path=getattr(args, "python_path", None),
+        model=str(getattr(args, "model", DEFAULT_GLINER_MODEL) or DEFAULT_GLINER_MODEL),
+        limit=getattr(args, "limit", None),
+        force=bool(getattr(args, "force", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        allow_model_download=not bool(getattr(args, "no_download", False)),
+    )
+    payload = res.to_dict()
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
+    else:
+        print(
+            f"GLiNER learn ({payload['status']}): scanned={payload['files_scanned']} "
+            f"unchanged={payload['files_unchanged']} newly_learned={payload['newly_learned_count']} "
+            f"total_learned={payload['total_learned_count']} ({payload['elapsed_ms']:.0f} ms)"
+        )
+        if payload["detail"]:
+            print(f"  detail: {payload['detail']}")
+    return 0 if res.status in ("ok", "no_changes") else 1
+
+
 def _run_doctor(args: argparse.Namespace) -> int:
     report = run_environment_doctor(
         state_dir=getattr(args, "state_dir", None),
@@ -5943,6 +6228,8 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
             return _run_selftest(args)
         if cmd == "doctor":
             return _run_doctor(args)
+        if cmd == "gliner-learn":
+            return _run_gliner_learn(args)
         if cmd == "service":
             return _run_service(args)
         if cmd == "init":
@@ -6013,6 +6300,7 @@ __all__ = [
     "DEFAULT_EMBED_DIM",
     "DEFAULT_EMBED_MODEL",
     "DEFAULT_EMBED_URL",
+    "DEFAULT_GLINER_NIGHTLY_INTERVAL_S",
     "DEFAULT_LAUNCHAGENT_LABEL",
     "DEFAULT_LAUNCHAGENT_RELPATH",
     "DEFAULT_LLM_PROBE_TIMEOUT_S",
@@ -6023,6 +6311,7 @@ __all__ = [
     "DEFAULT_MAX_ATTEMPTS",
     "DEFAULT_MAX_COST_USD",
     "DEFAULT_MAX_PARALLEL_CALLS",
+    "DEFAULT_MIRROR_AUTO_SYNC_INTERVAL_S",
     "DEFAULT_MIRRORS_RELPATH",
     "DEFAULT_PROPOSALS_RELPATH",
     "DEFAULT_RERANK_MODEL",

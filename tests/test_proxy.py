@@ -261,6 +261,7 @@ class ProxyAndTelemetryPurityTests(unittest.TestCase):
                 "dashboard",
                 "diff_risk",
                 "egress",
+                "gliner_learner",
                 "keystore",
                 "masked_mirror",
                 "reconciler_review",
@@ -16747,6 +16748,270 @@ class TeeModelHealthProbeTests(unittest.TestCase):
                     self.assertEqual(st_e, 500)
                     err_doc = json.loads(raw_e.decode("utf-8"))
                     self.assertEqual(err_doc["error"]["code"], expected_code)
+
+
+class PeriodicMirrorAutoSyncAndNightlyGlinerTests(unittest.TestCase):
+    """Tests for built-in periodic mirror auto-sync and nightly local GLiNER scheduler."""
+
+    def test_proxy_config_validates_scheduler_intervals(self) -> None:
+        cfg_ok = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            mirror_auto_sync_interval_s=300.0,
+            gliner_nightly_interval_s=86400.0,
+        )
+        self.assertEqual(cfg_ok.mirror_auto_sync_interval_s, 300.0)
+        self.assertEqual(cfg_ok.gliner_nightly_interval_s, 86400.0)
+
+        for bad in (-1.0, float("nan"), float("inf"), True):
+            with self.assertRaises(ContractValidationError):
+                ProxyConfig(mirror_auto_sync_interval_s=bad)  # type: ignore[arg-type]
+            with self.assertRaises(ContractValidationError):
+                ProxyConfig(gliner_nightly_interval_s=bad)  # type: ignore[arg-type]
+
+    def test_periodic_mirror_auto_sync_incremental_learned_names_and_clean_shutdown(self) -> None:
+        import time
+        from gateway.core.gliner_learner import save_learned_store_state
+        from gateway.core.masked_mirror import onboard_project_mirror
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mirrors_root = root / "mirrors"
+            vault_src = root / "vault-src"
+            vault_src.mkdir()
+            note_path = vault_src / "brief.md"
+            unusual_name = "Zygmunt Brzezinskiy"
+            note_path.write_text("Initial note text.\n", encoding="utf-8")
+
+            report = onboard_project_mirror(
+                vault_src,
+                mirrors_root=mirrors_root,
+                project_id="auto-vault",
+                profile="vault",
+                verify_sandbox=False,
+                seed_entities=False,
+            )
+            mirror_note = Path(report.entry.mirror_root) / "brief.md"
+            self.assertIn("Initial note text.", mirror_note.read_text(encoding="utf-8"))
+
+            learned_path = root / "state" / "learned_entities.json"
+            save_learned_store_state(learned_path, names=[unusual_name])
+
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "audit.jsonl",
+                control_settings_path=root / "state" / "control-center.json",
+                mirrors_root=mirrors_root,
+                mirror_auto_sync_interval_s=0.05,
+                gliner_nightly_interval_s=0.0,
+                learned_entities_path=learned_path,
+            )
+            srv = PrivacyProxyServer(cfg)
+            srv.start()
+            try:
+                st_c, _, raw_c = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/capabilities")
+                self.assertEqual(st_c, 200)
+                caps = json.loads(raw_c.decode("utf-8"))
+                self.assertEqual(caps["mirror_auto_sync_interval_s"], 0.05)
+
+                # Update source note; periodic auto-sync should pick it up and mask the learned name!
+                note_path.write_text(
+                    f"Updated summary for {unusual_name} today.\n",
+                    encoding="utf-8",
+                )
+                deadline = time.monotonic() + 5.0
+                synced_ok = False
+                while time.monotonic() < deadline:
+                    text = mirror_note.read_text(encoding="utf-8")
+                    if "Updated summary for" in text and unusual_name not in text and "<<PERSON_" in text:
+                        synced_ok = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(synced_ok, f"Periodic auto-sync did not sync/mask note: {mirror_note.read_text(encoding='utf-8')!r}")
+            finally:
+                t0 = time.monotonic()
+                srv.shutdown()
+                shutdown_elapsed = time.monotonic() - t0
+                self.assertLess(shutdown_elapsed, 2.0)
+
+            self.assertIsNone(srv._scheduler_thread)
+            leaked = [t for t in threading.enumerate() if t.name == "privacy-bg-scheduler" and t.is_alive()]
+            self.assertEqual(leaked, [])
+
+    def test_periodic_mirror_auto_sync_skips_lockdown_active_sync_and_preserves_encryption(self) -> None:
+        import fcntl
+        from gateway.core import proxy as proxy_mod
+        from gateway.core.keystore import InMemoryKeyStore
+        from gateway.core.masked_mirror import ProjectPseudonymStore, onboard_project_mirror
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mirrors_root = root / "mirrors"
+            src = root / "proj-src"
+            src.mkdir()
+            (src / "readme.md").write_text("Hello world.\n", encoding="utf-8")
+
+            report = onboard_project_mirror(
+                src,
+                mirrors_root=mirrors_root,
+                project_id="enc-periodic",
+                profile="vault",
+                verify_sandbox=False,
+                seed_entities=False,
+            )
+            state_dir = Path(report.entry.state_dir)
+
+            # 1. Under lockdown=True, periodic tick skips cleanly.
+            ctrl_path = root / "control-locked.json"
+            ctrl_store = ControlCenterStore(path=ctrl_path)
+            ctrl_store.update({"lockdown": True})
+            cfg_lock = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "audit-lock.jsonl",
+                control_settings_path=ctrl_path,
+                mirrors_root=mirrors_root,
+                mirror_auto_sync_interval_s=0.0,
+            )
+            with PrivacyProxyServer(cfg_lock, control_store=ctrl_store) as srv_lock:
+                self.assertEqual(srv_lock._run_periodic_mirror_sync_tick(), 0)
+
+            # 2. When external sync.lock is held, periodic tick skips cleanly.
+            from gateway.core.masked_mirror import MIRROR_SYNC_LOCK_FILENAME
+
+            ctrl_store.update({"lockdown": False})
+            lock_file = state_dir / MIRROR_SYNC_LOCK_FILENAME
+            fd = os.open(str(lock_file), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with PrivacyProxyServer(cfg_lock, control_store=ctrl_store) as srv_busy:
+                    self.assertEqual(srv_busy._run_periodic_mirror_sync_tick(), 0)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+
+            # 3. Encrypted mirror preserves encrypt_at_rest=True + keystore (never downgrades to plaintext).
+            (state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME).write_bytes(b"placeholder-enc")
+            manifest_path = state_dir / ProjectPseudonymStore.MANIFEST_FILENAME
+            manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_doc["encrypted"] = True
+            manifest_path.write_text(json.dumps(manifest_doc), encoding="utf-8")
+
+            ks = InMemoryKeyStore()
+            observed_calls: list[dict[str, Any]] = []
+            done_evt = threading.Event()
+
+            def _spy_sync(cfg_arg, **kwargs):
+                observed_calls.append(dict(kwargs))
+                done_evt.set()
+                return report.sync_result
+
+            with mock.patch.object(proxy_mod, "sync_project_mirror", side_effect=_spy_sync):
+                with PrivacyProxyServer(
+                    cfg_lock,
+                    control_store=ctrl_store,
+                    mirror_keystore=ks,
+                ) as srv_enc:
+                    submitted = srv_enc._run_periodic_mirror_sync_tick()
+                    self.assertEqual(submitted, 1)
+                    self.assertTrue(done_evt.wait(timeout=5.0))
+            self.assertEqual(len(observed_calls), 1)
+            self.assertTrue(observed_calls[0]["encrypt_at_rest"])
+            self.assertIs(observed_calls[0]["keystore"], ks)
+
+    def test_nightly_gliner_trigger_capabilities_scheduled_and_resyncs_vault_mirrors(self) -> None:
+        import time
+        from gateway.core.gliner_learner import save_learned_store_state
+        from gateway.core.masked_mirror import onboard_project_mirror
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mirrors_root = root / "mirrors"
+            vault_src = root / "vault-src"
+            vault_src.mkdir()
+            unusual_name = "Xylophia Qwertzberg"
+            (vault_src / "memo.md").write_text(
+                f"Quarterly planning notes for {unusual_name} are ready.\n",
+                encoding="utf-8",
+            )
+            report = onboard_project_mirror(
+                vault_src,
+                mirrors_root=mirrors_root,
+                project_id="nightly-vault",
+                profile="vault",
+                verify_sandbox=False,
+                seed_entities=False,
+            )
+            mirror_memo = Path(report.entry.mirror_root) / "memo.md"
+            self.assertIn(unusual_name, mirror_memo.read_text(encoding="utf-8"))
+
+            learned_path = root / "state" / "learned_entities.json"
+            run_called = threading.Event()
+            run_count = {"n": 0}
+
+            def _fake_gliner_run() -> dict[str, Any]:
+                run_count["n"] += 1
+                save_learned_store_state(learned_path, names=[unusual_name])
+                run_called.set()
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "new_names_added": 1,
+                    "learned_count": 1,
+                    "files_scanned": 1,
+                    "last_run_at": "2026-12-28T03:15:00Z",
+                }
+
+            status_box: dict[str, Any] = {
+                "installed": True,
+                "scheduled": False,
+                "last_run_at": "",
+                "learned_count": 0,
+                "can_run_now": True,
+            }
+
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "audit.jsonl",
+                control_settings_path=root / "state" / "control-center.json",
+                mirrors_root=mirrors_root,
+                mirror_auto_sync_interval_s=0.0,
+                gliner_nightly_interval_s=86400.0,
+                learned_entities_path=learned_path,
+            )
+            with PrivacyProxyServer(
+                cfg,
+                gliner_status_provider=lambda: dict(status_box),
+                gliner_run_fn=_fake_gliner_run,
+            ) as srv:
+                # capabilities.gliner_learner.scheduled MUST be True when installed & gliner_nightly_interval_s > 0
+                st_c, _, raw_c = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/capabilities")
+                self.assertEqual(st_c, 200)
+                caps = json.loads(raw_c.decode("utf-8"))
+                self.assertTrue(caps["gliner_learner"]["installed"])
+                self.assertTrue(caps["gliner_learner"]["scheduled"])
+
+                # Never-run + idle vault mirror triggers nightly GLiNER and resyncs vault mirror!
+                self.assertTrue(run_called.wait(timeout=5.0))
+                self.assertEqual(run_count["n"], 1)
+
+                deadline = time.monotonic() + 5.0
+                masked_ok = False
+                while time.monotonic() < deadline:
+                    text = mirror_memo.read_text(encoding="utf-8")
+                    if unusual_name not in text and "<<PERSON_" in text:
+                        masked_ok = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(masked_ok, f"Vault mirror was not resynced after GLiNER learned name: {mirror_memo.read_text(encoding='utf-8')!r}")
+
+                # When installed=False, scheduled must remain False even when gliner_nightly_interval_s > 0.
+                status_box["installed"] = False
+                st_c2, _, raw_c2 = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/capabilities")
+                self.assertEqual(st_c2, 200)
+                self.assertFalse(json.loads(raw_c2.decode("utf-8"))["gliner_learner"]["scheduled"])
 
 
 if __name__ == "__main__":
