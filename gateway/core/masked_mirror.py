@@ -3662,23 +3662,419 @@ def _should_skip_file(
     return False
 
 
+_GITIGNORE_MAX_BYTES = 65_536
+_GITIGNORE_MAX_RULES_PER_FILE = 512
+_GITIGNORE_MAX_LINE_CHARS = 512
+
+
+@dataclass(frozen=True)
+class _GitignoreSegment:
+    """Single compiled path-segment matcher for a `.gitignore` rule (stdlib-only, zero ReDoS)."""
+
+    is_globstar: bool = False
+    literal: str | None = None
+    tokens: tuple[tuple[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class _GitignoreRule:
+    """One parsed `.gitignore` / `.git/info/exclude` rule scoped to `base_parts`."""
+
+    base_parts: tuple[str, ...]
+    segments: tuple[_GitignoreSegment, ...]
+    negated: bool
+    dir_only: bool
+    anchored: bool
+
+
+_GITIGNORE_GLOBSTAR_SEG = _GitignoreSegment(is_globstar=True)
+_GITIGNORE_ANY_SINGLE_SEG = _GitignoreSegment(tokens=(("STAR", None),))
+
+
+def _strip_unescaped_trailing_spaces(line: str) -> str:
+    """Strip trailing spaces unless escaped by an odd number of preceding backslashes."""
+    end = len(line)
+    while end > 0 and line[end - 1] == " ":
+        bs = 0
+        idx = end - 2
+        while idx >= 0 and line[idx] == "\\":
+            bs += 1
+            idx -= 1
+        if bs % 2 == 1:
+            break
+        end -= 1
+    return line[:end]
+
+
+def _compile_gitignore_segment(seg_pat: str) -> _GitignoreSegment:
+    """Compile a single `.gitignore` path segment into linear-time literal or glob tokens."""
+    i = 0
+    n = len(seg_pat)
+    tokens: list[tuple[str, Any]] = []
+    all_literal = True
+
+    while i < n:
+        ch = seg_pat[i]
+        if ch == "\\":
+            if i + 1 < n:
+                tokens.append(("LIT", seg_pat[i + 1]))
+                i += 2
+            else:
+                tokens.append(("LIT", "\\"))
+                i += 1
+        elif ch == "*":
+            all_literal = False
+            while i + 1 < n and seg_pat[i + 1] == "*":
+                i += 1
+            tokens.append(("STAR", None))
+            i += 1
+        elif ch == "?":
+            all_literal = False
+            tokens.append(("ANY", None))
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            neg = False
+            if j < n and seg_pat[j] in ("!", "^"):
+                neg = True
+                j += 1
+            chars: set[str] = set()
+            ranges: list[tuple[str, str]] = []
+            first = True
+            closed = False
+            while j < n:
+                c = seg_pat[j]
+                if c == "]" and not first:
+                    closed = True
+                    j += 1
+                    break
+                first = False
+                if c == "\\" and j + 1 < n:
+                    c = seg_pat[j + 1]
+                    j += 2
+                else:
+                    j += 1
+                if j + 1 < n and seg_pat[j] == "-" and seg_pat[j + 1] != "]":
+                    end_j = j + 1
+                    end_c = seg_pat[end_j]
+                    if end_c == "\\" and end_j + 1 < n:
+                        end_c = seg_pat[end_j + 1]
+                        end_j += 2
+                    else:
+                        end_j += 1
+                    if ord(c) <= ord(end_c):
+                        ranges.append((c, end_c))
+                    j = end_j
+                else:
+                    chars.add(c)
+            if closed:
+                all_literal = False
+                tokens.append(("CLASS", (neg, frozenset(chars), tuple(ranges))))
+                i = j
+            else:
+                tokens.append(("LIT", "["))
+                i += 1
+        else:
+            tokens.append(("LIT", ch))
+            i += 1
+
+    if all_literal:
+        return _GitignoreSegment(literal="".join(val for _, val in tokens))
+    return _GitignoreSegment(tokens=tuple(tokens))
+
+
+def _match_gitignore_segment(name: str, seg: _GitignoreSegment) -> bool:
+    """Match a single path segment name against a compiled `_GitignoreSegment` in O(|name| * |tokens|)."""
+    if seg.is_globstar:
+        return True
+    if seg.literal is not None:
+        return name == seg.literal
+    tokens = seg.tokens
+    ti = 0
+    ni = 0
+    star_ti = -1
+    star_ni = -1
+    n_tok = len(tokens)
+    n_name = len(name)
+    while ni < n_name:
+        if ti < n_tok:
+            kind, val = tokens[ti]
+            if kind == "STAR":
+                star_ti = ti
+                star_ni = ni
+                ti += 1
+                continue
+            ch = name[ni]
+            if kind == "LIT":
+                matched = ch == val
+            elif kind == "ANY":
+                matched = True
+            else:
+                neg, chars, ranges = val
+                in_set = ch in chars or any(lo <= ch <= hi for lo, hi in ranges)
+                matched = (not in_set) if neg else in_set
+            if matched:
+                ti += 1
+                ni += 1
+                continue
+        if star_ti != -1:
+            ti = star_ti + 1
+            star_ni += 1
+            ni = star_ni
+        else:
+            return False
+    while ti < n_tok and tokens[ti][0] == "STAR":
+        ti += 1
+    return ti == n_tok
+
+
+def _match_gitignore_segments(
+    path_segs: Sequence[str],
+    pat_segs: Sequence[_GitignoreSegment],
+) -> bool:
+    """Linear-time O(M * K) multi-segment matcher supporting `**` wildcards (zero ReDoS)."""
+    pi = 0
+    si = 0
+    star_pi = -1
+    star_si = -1
+    n_pat = len(pat_segs)
+    n_path = len(path_segs)
+    while si < n_path:
+        if pi < n_pat and pat_segs[pi].is_globstar:
+            star_pi = pi
+            star_si = si
+            pi += 1
+        elif pi < n_pat and _match_gitignore_segment(path_segs[si], pat_segs[pi]):
+            pi += 1
+            si += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            star_si += 1
+            si = star_si
+        else:
+            return False
+    while pi < n_pat and pat_segs[pi].is_globstar:
+        pi += 1
+    return pi == n_pat
+
+
+def _parse_gitignore_rules(
+    text: str,
+    *,
+    base_parts: tuple[str, ...] = (),
+    max_rules: int = _GITIGNORE_MAX_RULES_PER_FILE,
+    max_line_chars: int = _GITIGNORE_MAX_LINE_CHARS,
+) -> tuple[_GitignoreRule, ...]:
+    """Parse standard `.gitignore` content into compiled linear-time rules."""
+    if not text:
+        return ()
+    if text.startswith("\ufeff"):
+        text = text[1:]
+
+    rules: list[_GitignoreRule] = []
+    for raw_line in text.splitlines():
+        if len(rules) >= max_rules:
+            break
+        if len(raw_line) > max_line_chars:
+            continue
+        line = _strip_unescaped_trailing_spaces(raw_line)
+        if not line or line.startswith("#"):
+            continue
+
+        negated = False
+        if line.startswith("!"):
+            negated = True
+            line = line[1:]
+            if not line:
+                continue
+
+        dir_only = False
+        if line.endswith("/"):
+            dir_only = True
+            line = line[:-1]
+            if not line:
+                continue
+
+        anchored = "/" in line
+        if line.startswith("/"):
+            line = line[1:]
+            if not line:
+                continue
+
+        raw_segs = line.split("/")
+        collapsed_segs: list[str] = []
+        for seg in raw_segs:
+            if seg == "**" and collapsed_segs and collapsed_segs[-1] == "**":
+                continue
+            collapsed_segs.append(seg)
+
+        compiled: list[_GitignoreSegment] = []
+        if anchored and len(collapsed_segs) >= 2 and collapsed_segs[-1] == "**":
+            # Trailing `/**` (e.g. `foo/**`, `**/generated/**`) matches everything *inside*
+            # the directory, not the directory itself: require >= 1 segment after the prefix.
+            for seg in collapsed_segs[:-1]:
+                compiled.append(_GITIGNORE_GLOBSTAR_SEG if seg == "**" else _compile_gitignore_segment(seg))
+            compiled.append(_GITIGNORE_ANY_SINGLE_SEG)
+            compiled.append(_GITIGNORE_GLOBSTAR_SEG)
+        else:
+            for seg in collapsed_segs:
+                compiled.append(_GITIGNORE_GLOBSTAR_SEG if seg == "**" else _compile_gitignore_segment(seg))
+
+        rules.append(
+            _GitignoreRule(
+                base_parts=base_parts,
+                segments=tuple(compiled),
+                negated=negated,
+                dir_only=dir_only,
+                anchored=anchored,
+            )
+        )
+    return tuple(rules)
+
+
+def _gitignore_rule_matches(rule: _GitignoreRule, rel_parts: tuple[str, ...]) -> bool:
+    """Return True if `rule` matches `rel_parts` (ignoring `dir_only`, checked by caller)."""
+    base_len = len(rule.base_parts)
+    if len(rel_parts) <= base_len:
+        return False
+    if base_len and rel_parts[:base_len] != rule.base_parts:
+        return False
+    if not rule.anchored:
+        return _match_gitignore_segment(rel_parts[-1], rule.segments[0])
+    return _match_gitignore_segments(rel_parts[base_len:], rule.segments)
+
+
+def _is_gitignored(
+    rel_parts: tuple[str, ...],
+    *,
+    is_dir: bool,
+    rules: Sequence[_GitignoreRule],
+) -> bool:
+    """Evaluate active `.gitignore` rules in git order (last matching rule wins)."""
+    ignored = False
+    for rule in rules:
+        if rule.dir_only and not is_dir:
+            continue
+        if rule.negated:
+            if not ignored:
+                continue
+        elif ignored:
+            continue
+        if _gitignore_rule_matches(rule, rel_parts):
+            ignored = not rule.negated
+    return ignored
+
+
+def _read_gitignore_file_safe(
+    path: Path,
+    *,
+    max_bytes: int = _GITIGNORE_MAX_BYTES,
+) -> str | None:
+    """Safely read a regular non-symlink `.gitignore` or `.git/info/exclude` file, fail-safe on errors."""
+    try:
+        parent_fd, leaf_name = open_parent_dir_nofollow(
+            path,
+            create_missing=False,
+            error_cls=MirrorSecurityError,
+            label="gitignore file",
+        )
+    except (MirrorSecurityError, OSError):
+        return None
+    fd: int | None = None
+    try:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        try:
+            fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(8192, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            return None
+        raw = b"".join(chunks)
+        if b"\x00" in raw:
+            return None
+        return raw.decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.close(parent_fd)
+        except OSError:
+            pass
+
+
 def _discover_source_files(
     source_root: Path,
     *,
     extra_exclude_globs: Sequence[str] = (),
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    respect_gitignore: bool | None = None,
 ) -> tuple[list[tuple[str, Path, os.stat_result]], int]:
     """Safely discover eligible text files under `source_root` without following symlinks."""
     discovered: list[tuple[str, Path, os.stat_result]] = []
     skipped = 0
+    use_gitignore = bool(respect_gitignore)
 
-    def _walk(cur_dir: Path, rel_prefix: str) -> None:
+    initial_rules: tuple[_GitignoreRule, ...] = ()
+    if use_gitignore:
+        git_dir = source_root / ".git"
+        try:
+            st_git = os.lstat(git_dir)
+        except OSError:
+            st_git = None
+        if st_git is not None and stat.S_ISDIR(st_git.st_mode) and not stat.S_ISLNK(st_git.st_mode):
+            exclude_text = _read_gitignore_file_safe(git_dir / "info" / "exclude")
+            if exclude_text:
+                initial_rules = _parse_gitignore_rules(exclude_text, base_parts=())
+
+    def _walk(
+        cur_dir: Path,
+        rel_prefix: str,
+        rel_parts_prefix: tuple[str, ...],
+        active_rules: tuple[_GitignoreRule, ...],
+    ) -> None:
         nonlocal skipped
         try:
             with os.scandir(cur_dir) as it:
                 entries = sorted(it, key=lambda e: e.name)
         except OSError as exc:
             raise MirrorSecurityError(f"Failed to scan directory {cur_dir}: {exc}") from exc
+
+        cur_rules = active_rules
+        if use_gitignore:
+            for entry in entries:
+                if entry.name == ".gitignore":
+                    gi_text = _read_gitignore_file_safe(cur_dir / ".gitignore")
+                    if gi_text:
+                        local_rules = _parse_gitignore_rules(gi_text, base_parts=rel_parts_prefix)
+                        if local_rules:
+                            cur_rules = (*active_rules, *local_rules)
+                    break
+                if entry.name > ".gitignore":
+                    break
 
         for entry in entries:
             name = entry.name
@@ -3696,13 +4092,16 @@ def _discover_source_files(
                 continue
 
             relpath = f"{rel_prefix}/{name}" if rel_prefix else name
+            rel_parts = (*rel_parts_prefix, name)
 
             if stat.S_ISDIR(st.st_mode):
                 if name in _ALWAYS_SKIP_DIRS:
                     continue
                 if extra_exclude_globs and _matches_exclude_glob(relpath, name, extra_exclude_globs):
                     continue
-                _walk(cur_dir / name, relpath)
+                if use_gitignore and cur_rules and _is_gitignored(rel_parts, is_dir=True, rules=cur_rules):
+                    continue
+                _walk(cur_dir / name, relpath, rel_parts, cur_rules)
                 continue
 
             if not stat.S_ISREG(st.st_mode):
@@ -3713,13 +4112,17 @@ def _discover_source_files(
                 skipped += 1
                 continue
 
+            if use_gitignore and cur_rules and _is_gitignored(rel_parts, is_dir=False, rules=cur_rules):
+                skipped += 1
+                continue
+
             if st.st_size > max_file_bytes:
                 skipped += 1
                 continue
 
             discovered.append((relpath, cur_dir / name, st))
 
-    _walk(source_root, "")
+    _walk(source_root, "", (), initial_rules)
     return discovered, skipped
 
 
@@ -4934,6 +5337,7 @@ def _sync_project_mirror_locked(
         config.source_root,
         extra_exclude_globs=config.extra_exclude_globs,
         max_file_bytes=config.max_file_bytes,
+        respect_gitignore=(config.profile == "code"),
     )
     scanned_files = len(discovered)
     discovered_relpaths = [rel for rel, _, _ in discovered]
