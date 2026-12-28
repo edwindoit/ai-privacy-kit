@@ -7267,6 +7267,152 @@ class ParallelNewmeanAndSyncProgressTests(unittest.TestCase):
             self.assertRegex(mir_cfg_text, r"<<EMAIL_[0-9a-f]+_\d+>>")
             self.assertRegex(mir_cfg_text, r"<<PHONE_[0-9a-f]+_\d+>>")
 
+    def test_policy_fingerprint_and_vault_invalidation_for_newmean_pii_toggle(self) -> None:
+        import types
+        from unittest import mock
+
+        sentinel_entity = "Kestrelmark Collective"
+
+        class _StubNewmeanRedactor:
+            def detect(self, text: str) -> list[dict[str, Any]]:
+                spans: list[dict[str, Any]] = []
+                pos = 0
+                while True:
+                    idx = text.find(sentinel_entity, pos)
+                    if idx == -1:
+                        break
+                    spans.append(
+                        {
+                            "start": idx,
+                            "end": idx + len(sentinel_entity),
+                            "label": "ORG",
+                            "score": 0.99,
+                        }
+                    )
+                    pos = idx + len(sentinel_entity)
+                return spans
+
+        fake_mod = types.ModuleType("newmean_pii")
+        fake_mod.create_redactor = lambda **kwargs: _StubNewmeanRedactor()  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory(prefix="mir-newmean-fp-") as tmp:
+            root = Path(tmp).resolve()
+            src = root / "vault"
+            src.mkdir()
+            (src / "memo.md").write_text(
+                f"Quarterly roadmap synced with {sentinel_entity} yesterday.\n",
+                encoding="utf-8",
+            )
+
+            vault_cfg = ProjectMirrorConfig(
+                project_id="vault-newmean-fp",
+                source_root=src,
+                mirror_root=root / "mir_vault",
+                state_dir=root / "st_vault",
+                profile="vault",
+                seed_entities=False,
+            )
+            code_cfg = ProjectMirrorConfig(
+                project_id="code-newmean-fp",
+                source_root=src,
+                mirror_root=root / "mir_code",
+                state_dir=root / "st_code",
+                profile="code",
+                seed_entities=False,
+            )
+
+            # Backward compatibility: default vault (True) matches omitted; code ignores toggle.
+            fp_vault_omitted = masked_mirror._compute_policy_fingerprint(vault_cfg)
+            fp_vault_true = masked_mirror._compute_policy_fingerprint(vault_cfg, newmean_pii_enabled=True)
+            fp_vault_false = masked_mirror._compute_policy_fingerprint(vault_cfg, newmean_pii_enabled=False)
+            self.assertEqual(fp_vault_omitted, fp_vault_true)
+            self.assertNotEqual(fp_vault_true, fp_vault_false)
+
+            fp_code_omitted = masked_mirror._compute_policy_fingerprint(code_cfg)
+            fp_code_true = masked_mirror._compute_policy_fingerprint(code_cfg, newmean_pii_enabled=True)
+            fp_code_false = masked_mirror._compute_policy_fingerprint(code_cfg, newmean_pii_enabled=False)
+            self.assertEqual(fp_code_omitted, fp_code_true)
+            self.assertEqual(fp_code_true, fp_code_false)
+
+            with self.assertRaises(ContractValidationError):
+                masked_mirror._compute_policy_fingerprint(vault_cfg, newmean_pii_enabled="false")  # type: ignore[arg-type]
+
+            with mock.patch.dict(sys.modules, {"newmean_pii": fake_mod}):
+                # 1. Initial sync with newmean_pii_enabled=False leaves the stubbed entity plaintext.
+                res_off = sync_project_mirror(vault_cfg, max_parallel_workers=1, newmean_pii_enabled=False)
+                self.assertEqual(res_off.blocked_files, ())
+                self.assertEqual(res_off.synced_files, 1)
+
+                store_off = ProjectPseudonymStore.load(vault_cfg.state_dir, project_id=vault_cfg.project_id)
+                self.assertEqual(store_off.policy_fingerprint, fp_vault_false)
+                mir_rel = store_off.real_relpath_to_mirror_relpath["memo.md"]
+                mir_text_off = (vault_cfg.mirror_root / mir_rel).read_text(encoding="utf-8")
+                self.assertIn(sentinel_entity, mir_text_off)
+
+                git_log_off = subprocess.run(
+                    ["git", "-C", str(vault_cfg.mirror_root), "log", "--all", "-p"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+                self.assertIn(sentinel_entity, git_log_off)
+
+                # 2. Toggle False -> True without force_full=True: policy_fingerprint changes,
+                # unchanged file is re-masked, and prior unmasked mirror .git history is purged.
+                res_on = sync_project_mirror(vault_cfg, max_parallel_workers=1, newmean_pii_enabled=True)
+                self.assertEqual(res_on.blocked_files, ())
+                self.assertEqual(res_on.synced_files, 1)
+                self.assertEqual(res_on.unchanged_files, 0)
+                self.assertTrue(
+                    any("policy changed" in w.lower() for w in res_on.warnings),
+                    f"Expected policy change warning, got: {res_on.warnings}",
+                )
+
+                store_on = ProjectPseudonymStore.load(vault_cfg.state_dir, project_id=vault_cfg.project_id)
+                self.assertEqual(store_on.policy_fingerprint, fp_vault_true)
+                self.assertNotEqual(store_on.policy_fingerprint, store_off.policy_fingerprint)
+                mir_rel_on = store_on.real_relpath_to_mirror_relpath["memo.md"]
+                mir_text_on = (vault_cfg.mirror_root / mir_rel_on).read_text(encoding="utf-8")
+                self.assertNotIn(sentinel_entity, mir_text_on)
+                self.assertRegex(mir_text_on, r"<<ORG_[0-9a-f]+_\d+>>")
+
+                git_log_on = subprocess.run(
+                    ["git", "-C", str(vault_cfg.mirror_root), "log", "--all", "-p"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+                self.assertNotIn(sentinel_entity, git_log_on)
+                commit_count_on = subprocess.run(
+                    ["git", "-C", str(vault_cfg.mirror_root), "rev-list", "--all", "--count"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+                self.assertEqual(commit_count_on, "1")
+
+                # 3. Toggle True -> False without force_full=True: policy_fingerprint changes again,
+                # unchanged file is rebuilt, and git history is reset.
+                res_off_again = sync_project_mirror(vault_cfg, max_parallel_workers=1, newmean_pii_enabled=False)
+                self.assertEqual(res_off_again.blocked_files, ())
+                self.assertEqual(res_off_again.synced_files, 1)
+                self.assertEqual(res_off_again.unchanged_files, 0)
+                self.assertTrue(
+                    any("policy changed" in w.lower() for w in res_off_again.warnings),
+                    f"Expected policy change warning, got: {res_off_again.warnings}",
+                )
+
+                store_off_again = ProjectPseudonymStore.load(vault_cfg.state_dir, project_id=vault_cfg.project_id)
+                self.assertEqual(store_off_again.policy_fingerprint, fp_vault_false)
+                self.assertNotEqual(store_off_again.policy_fingerprint, store_on.policy_fingerprint)
+                commit_count_off_again = subprocess.run(
+                    ["git", "-C", str(vault_cfg.mirror_root), "rev-list", "--all", "--count"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+                self.assertEqual(commit_count_off_again, "1")
+
 
 if __name__ == "__main__":
     unittest.main()

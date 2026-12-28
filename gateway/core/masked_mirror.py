@@ -3509,8 +3509,11 @@ def _compute_policy_fingerprint(
     seed_entities: bool | None = None,
     extra_known_names: Sequence[str] = (),
     extra_known_orgs: Sequence[str] = (),
+    newmean_pii_enabled: bool = True,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint of all masking and exclusion policy settings."""
+    if not isinstance(newmean_pii_enabled, bool):
+        raise ContractValidationError("newmean_pii_enabled must be a bool.")
     eff_seed = config.seed_entities if seed_entities is None else bool(seed_entities)
     payload: dict[str, Any] = {
         "policy_version": MIRROR_POLICY_FINGERPRINT_VERSION,
@@ -3530,6 +3533,8 @@ def _compute_policy_fingerprint(
         payload["strict_additions"] = sorted(config.strict_additions)
     if not eff_seed:
         payload["seed_entities"] = False
+    if config.profile != "code" and not newmean_pii_enabled:
+        payload["newmean_pii_enabled"] = False
     canon_names = sorted(
         {" ".join(n.split()).casefold() for n in extra_known_names if isinstance(n, str) and n.strip()}
     )
@@ -5008,6 +5013,7 @@ def _sync_project_mirror_locked(
         seed_entities=eff_seed,
         extra_known_names=merged_names,
         extra_known_orgs=merged_orgs,
+        newmean_pii_enabled=newmean_pii_enabled,
     )
     has_prior_state = bool(store.file_manifest or store.base_commit_sha or store.real_to_mask)
     purged_invalid_vault_entries = store.purge_invalid_vault_entries(
