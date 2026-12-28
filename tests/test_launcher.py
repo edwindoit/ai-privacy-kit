@@ -1702,6 +1702,8 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             "https://<host>.<tailnet>.ts.net:<port>/",
             "CGPreflightScreenCaptureAccess()",
             "launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway",
+            "POST /v1/control/desktop/check",
+            "http://127.0.0.1:8787/#safe-tools",
             "sandbox-airlock-*",
             "--mcp-command",
             "AI_PRIVACY_KIT_MCP_COMMAND",
@@ -1809,8 +1811,21 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
         # The finish message hands over to the Dashboard, with exactly two things to do there, and is honest about what is protected.
         left = finish[finish.index("**What's left in the [Dashboard](http://127.0.0.1:8787/) (~1 min)**"):finish.index("**How to start a protected chat**")]
         self.assertEqual(re.findall(r"^(\d)\. \*\*(.+?)\*\*", left, re.M), [("1", "Check your Sensitive files list"), ("2", "Tick off [Cloud provider privacy](http://127.0.0.1:8787/#retention)")])
-        for fact in ("(stage 2)", "(stage 4)", "turn on **Python** under Screen Recording and Accessibility"):
+        for fact in (
+            "(stage 2)",
+            "(stage 4)",
+            "toggle **Python** on under Screen Recording and Accessibility (I opened the page on your Mac), then select **Check again** \u2014 Privacy Shield detects the new permission and refreshes automatically.",
+        ):
             self.assertIn(fact, left)
+        # Never ask the user to paste `launchctl kickstart` in Step 3 or Desktop permission notes.
+        self.assertNotIn("launchctl kickstart", steps)
+        self.assertNotIn("launchctl kickstart", finish)
+        helpers_section = reference[reference.index("## Local helpers"):reference.index("## Private Cloud AI")]
+        self.assertNotIn("launchctl kickstart", helpers_section)
+        self.assertIn("http://127.0.0.1:8787/#safe-tools", helpers_section)
+        reload_section = reference[reference.index("### Reload after a settings change"):reference.index("## Connect the AI apps")]
+        self.assertIn("launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway", reload_section)
+        self.assertIn("POST /v1/control/desktop/check", reload_section)
         for fact in ("syncs in the background", "it is not a full sandbox", "Privacy Shield Custom Frontend", "the whole AI agent runs inside the sandbox"):
             self.assertIn(fact, finish)
         self.assertNotRegex(finish, r"(claude|codex|opencode) mcp add|pbpaste")  # The agent did this itself.
