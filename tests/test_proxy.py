@@ -7633,6 +7633,495 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 self.assertTrue(resp["opened_settings"])
                 self.assertEqual(resp["grant_target_name"], "Python")
 
+    def test_macos_fresh_tcc_probe_and_managed_launchagent_helpers(self) -> None:
+        import subprocess
+        from unittest import mock
+        from gateway.core import proxy as proxy_mod
+
+        # 1. Non-macOS fails closed immediately without spawning subprocess
+        with (
+            mock.patch.object(sys, "platform", "linux"),
+            mock.patch.object(proxy_mod.subprocess, "run") as run_spy,
+        ):
+            self.assertIsNone(proxy_mod._probe_macos_desktop_permissions_fresh())
+            run_spy.assert_not_called()
+            self.assertFalse(
+                proxy_mod._is_managed_macos_launchagent(
+                    {"XPC_SERVICE_NAME": "com.ai-privacy-kit.gateway"}
+                )
+            )
+
+        # 2. _is_managed_macos_launchagent on darwin
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertTrue(
+                proxy_mod._is_managed_macos_launchagent(
+                    {"XPC_SERVICE_NAME": "com.ai-privacy-kit.gateway"}
+                )
+            )
+            self.assertTrue(
+                proxy_mod._is_managed_macos_launchagent(
+                    {"XPC_SERVICE_NAME": "  com.ai-privacy-kit.custom  "}
+                )
+            )
+            for bad_env in (
+                {},
+                {"XPC_SERVICE_NAME": ""},
+                {"XPC_SERVICE_NAME": "0"},
+                {"XPC_SERVICE_NAME": "com.ai-privacy-kit."},
+                {"XPC_SERVICE_NAME": "com.example.other"},
+            ):
+                self.assertFalse(proxy_mod._is_managed_macos_launchagent(bad_env), bad_env)
+
+        # 3. _probe_macos_desktop_permissions_fresh happy path + fail-closed error handling
+        with mock.patch.object(sys, "platform", "darwin"):
+            captured_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+            def _ok_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                captured_calls.append((list(cmd), dict(kwargs)))
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout='{"screen_recording_granted": true, "accessibility_granted": false}\n',
+                    stderr="",
+                )
+
+            with mock.patch.object(proxy_mod.subprocess, "run", side_effect=_ok_run):
+                res = proxy_mod._probe_macos_desktop_permissions_fresh(timeout_s=2.5)
+            self.assertEqual(
+                res,
+                {"screen_recording_granted": True, "accessibility_granted": False},
+            )
+            self.assertEqual(len(captured_calls), 1)
+            cmd, kw = captured_calls[0]
+            self.assertEqual(cmd[:3], [sys.executable, "-I", "-c"])
+            self.assertIn("CGPreflightScreenCaptureAccess", cmd[3])
+            self.assertIn("AXIsProcessTrusted", cmd[3])
+            self.assertIs(kw["shell"], False)
+            self.assertEqual(kw["timeout"], 2.5)
+            self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+            self.assertIs(kw["capture_output"], True)
+            self.assertIs(kw["text"], True)
+
+            # Invalid timeout fails closed without spawning subprocess
+            with mock.patch.object(proxy_mod.subprocess, "run") as run_spy:
+                for bad_to in (0, -1.0, float("nan"), float("inf"), True):
+                    self.assertIsNone(
+                        proxy_mod._probe_macos_desktop_permissions_fresh(timeout_s=bad_to)  # type: ignore[arg-type]
+                    )
+                run_spy.assert_not_called()
+
+            # TimeoutExpired -> None
+            with mock.patch.object(
+                proxy_mod.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(["python3"], 3.0),
+            ):
+                self.assertIsNone(proxy_mod._probe_macos_desktop_permissions_fresh())
+
+            # Non-zero exit -> None
+            with mock.patch.object(
+                proxy_mod.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["python3"], 1, stdout='{"screen_recording_granted": true, "accessibility_granted": true}', stderr="err"),
+            ):
+                self.assertIsNone(proxy_mod._probe_macos_desktop_permissions_fresh())
+
+            # Bad JSON, oversized stdout (> 4 KiB), unexpected keys, bad types, both None -> None
+            for bad_stdout in (
+                "not-json",
+                "",
+                "[]",
+                "x" * 5000,
+                '{"screen_recording_granted": true}',
+                '{"screen_recording_granted": true, "accessibility_granted": true, "extra": 1}',
+                '{"screen_recording_granted": "yes", "accessibility_granted": true}',
+                '{"screen_recording_granted": null, "accessibility_granted": null}',
+            ):
+                with mock.patch.object(
+                    proxy_mod.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["python3"], 0, stdout=bad_stdout, stderr=""),
+                ):
+                    self.assertIsNone(proxy_mod._probe_macos_desktop_permissions_fresh(), bad_stdout[:40])
+
+    def test_desktop_check_endpoint_guards_fresh_probe_and_single_flight_restart(self) -> None:
+        import os
+        import threading
+        from unittest import mock
+        from gateway.core import proxy as proxy_mod
+
+        # Validate constructor rejects non-callable desktop_fresh_probe_fn / desktop_restart_fn
+        cfg_val = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "desk_chk_val.jsonl")
+        with self.assertRaises(ContractValidationError):
+            PrivacyProxyServer(cfg_val, desktop_fresh_probe_fn="not-callable")  # type: ignore[arg-type]
+        with self.assertRaises(ContractValidationError):
+            PrivacyProxyServer(cfg_val, desktop_restart_fn=123)  # type: ignore[arg-type]
+
+        # 1. Guards: GET 405, Funnel 403, untrusted Origin 403, missing token on tailnet 403,
+        #    tokenless desktop CORS blocked 403, valid tailnet token 200.
+        cfg_guard = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "desk_chk_guard.jsonl",
+            allowed_host_headers=("host.example.ts.net:8445",),
+            control_cors_allowed_origins=("desktopapp://app",),
+            control_cors_allow_tokenless_desktop=True,
+        )
+        probe_calls_guard = 0
+
+        def _guard_probe() -> dict[str, Any]:
+            nonlocal probe_calls_guard
+            probe_calls_guard += 1
+            return {"screen_recording_granted": False, "accessibility_granted": False}
+
+        with PrivacyProxyServer(
+            cfg_guard,
+            browser_driver_available=False,
+            desktop_driver_info_provider=lambda: {
+                "screen_recording_granted": True,
+                "accessibility_granted": True,
+                "grant_target_name": "Python",
+            },
+            desktop_fresh_probe_fn=_guard_probe,
+        ) as srv_g:
+            # GET -> 405 Allow: POST
+            st_405, hdrs_405, _ = _http_raw_request("127.0.0.1", srv_g.port, "GET", "/v1/control/desktop/check")
+            self.assertEqual(st_405, 405)
+            self.assertEqual(hdrs_405.get("allow"), "POST")
+
+            # Missing control token on loopback -> 403
+            st_notok, _, _ = _http_raw_request("127.0.0.1", srv_g.port, "POST", "/v1/control/desktop/check")
+            self.assertEqual(st_notok, 403)
+
+            # Funnel request -> 403
+            st_funnel, _, raw_funnel = _http_raw_request(
+                "127.0.0.1",
+                srv_g.port,
+                "POST",
+                "/v1/control/desktop/check",
+                host_header="host.example.ts.net:8445",
+                headers={
+                    "X-Forwarded-For": "100.64.0.12",
+                    "Tailscale-Funnel-Request": "?1",
+                    "X-Privacy-Control-Token": srv_g.control_token,
+                },
+            )
+            self.assertEqual(st_funnel, 403)
+            self.assertEqual(json.loads(raw_funnel.decode("utf-8"))["error"]["code"], "loopback_only")
+
+            # Untrusted Origin -> 403
+            st_origin, _, raw_origin = _http_raw_request(
+                "127.0.0.1",
+                srv_g.port,
+                "POST",
+                "/v1/control/desktop/check",
+                headers={
+                    "Origin": "https://evil.example",
+                    "X-Privacy-Control-Token": srv_g.control_token,
+                },
+            )
+            self.assertEqual(st_origin, 403)
+            self.assertEqual(json.loads(raw_origin.decode("utf-8"))["error"]["code"], "invalid_origin")
+
+            # Missing control token on tailnet -> 403
+            st_tn_notok, _, raw_tn_notok = _http_raw_request(
+                "127.0.0.1",
+                srv_g.port,
+                "POST",
+                "/v1/control/desktop/check",
+                host_header="host.example.ts.net:8445",
+                headers={
+                    "X-Forwarded-For": "100.64.0.12",
+                },
+            )
+            self.assertEqual(st_tn_notok, 403)
+            self.assertEqual(json.loads(raw_tn_notok.decode("utf-8"))["error"]["code"], "invalid_control_token")
+
+            # Tokenless desktop CORS must NOT bypass token on /v1/control/desktop/check
+            st_cors, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv_g.port,
+                "POST",
+                "/v1/control/desktop/check",
+                headers={
+                    "Origin": "desktopapp://app",
+                    "X-Privacy-Client": "desktopapp",
+                },
+            )
+            self.assertEqual(st_cors, 403)
+
+            # Valid tailnet request WITH control token -> 200; cached True skips fresh probe!
+            st_tn_ok, _, raw_tn_ok = _http_raw_request(
+                "127.0.0.1",
+                srv_g.port,
+                "POST",
+                "/v1/control/desktop/check",
+                host_header="host.example.ts.net:8445",
+                headers={
+                    "X-Forwarded-For": "100.64.0.12",
+                    "X-Privacy-Control-Token": srv_g.control_token,
+                },
+            )
+            self.assertEqual(st_tn_ok, 200)
+            parsed_tn = json.loads(raw_tn_ok.decode("utf-8"))
+            self.assertTrue(parsed_tn["ok"])
+            self.assertFalse(parsed_tn["restarting"])
+            self.assertFalse(parsed_tn["restart_required"])
+            self.assertTrue(parsed_tn["desktop_driver"]["screen_recording_granted"])
+            self.assertTrue(parsed_tn["desktop_driver"]["available"])
+            self.assertEqual(probe_calls_guard, 0)
+
+        # 2. Cached False + fresh True + managed restart hook -> 200 restarting=True, single-flight!
+        restart_event = threading.Event()
+        restart_lock = threading.Lock()
+        restart_count = 0
+
+        def _managed_restart() -> bool:
+            nonlocal restart_count
+            with restart_lock:
+                restart_count += 1
+            restart_event.set()
+            return True
+
+        cfg_m = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "desk_chk_managed.jsonl")
+        with PrivacyProxyServer(
+            cfg_m,
+            browser_driver_available=False,
+            desktop_driver_info_provider=lambda: {
+                "screen_recording_granted": False,
+                "accessibility_granted": True,
+                "grant_target_name": "Python",
+            },
+            desktop_fresh_probe_fn=lambda: {
+                "screen_recording_granted": True,
+                "accessibility_granted": True,
+            },
+            desktop_restart_fn=_managed_restart,
+        ) as srv_m:
+            hdrs_m = {
+                "Content-Type": "application/json",
+                "X-Privacy-Control-Token": srv_m.control_token,
+            }
+            # Fire concurrent clicks to verify single-flight lock
+            results: list[tuple[int, dict[str, Any]]] = []
+            res_lock = threading.Lock()
+            barrier = threading.Barrier(3)
+
+            def _click() -> None:
+                barrier.wait()
+                st, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv_m.port,
+                    "POST",
+                    "/v1/control/desktop/check",
+                    headers=hdrs_m,
+                    body=b"{}",
+                )
+                with res_lock:
+                    results.append((st, json.loads(raw.decode("utf-8"))))
+
+            threads = [threading.Thread(target=_click) for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            self.assertTrue(restart_event.wait(timeout=2.0))
+            self.assertEqual(len(results), 3)
+            for st, data in results:
+                self.assertEqual(st, 200)
+                self.assertTrue(data["ok"])
+                self.assertTrue(data["restarting"])
+                self.assertFalse(data["restart_required"])
+                self.assertTrue(data["desktop_driver"]["screen_recording_granted"])
+                self.assertTrue(data["desktop_driver"]["accessibility_granted"])
+                self.assertTrue(data["desktop_driver"]["available"])
+                self.assertIn("Restarting Privacy Shield automatically", data["detail"])
+            self.assertEqual(restart_count, 1)
+
+        # 3. Cached False + fresh True + managed LaunchAgent (no injected restart hook) -> schedules 0.2s Timer(os._exit, (0,)) once
+        timer_calls: list[tuple[float, Any, tuple[Any, ...], bool]] = []
+        timer_started = threading.Event()
+
+        class _FakeTimer:
+            def __init__(self, interval: float, fn: Any, args: tuple[Any, ...] = ()) -> None:
+                self.interval = interval
+                self.fn = fn
+                self.args = tuple(args)
+                self.daemon = False
+
+            def start(self) -> None:
+                timer_calls.append((self.interval, self.fn, self.args, self.daemon))
+                timer_started.set()
+
+        cfg_la = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "desk_chk_la.jsonl")
+        with (
+            mock.patch.object(proxy_mod, "_is_managed_macos_launchagent", return_value=True),
+            mock.patch.object(proxy_mod.threading, "Timer", _FakeTimer),
+            PrivacyProxyServer(
+                cfg_la,
+                browser_driver_available=False,
+                desktop_driver_info_provider=lambda: {
+                    "screen_recording_granted": False,
+                    "accessibility_granted": False,
+                    "grant_target_name": "Python",
+                },
+                desktop_fresh_probe_fn=lambda: {
+                    "screen_recording_granted": True,
+                    "accessibility_granted": False,
+                },
+            ) as srv_la,
+        ):
+            hdrs_la = {"X-Privacy-Control-Token": srv_la.control_token}
+            for _ in range(2):
+                st_la, _, raw_la = _http_raw_request(
+                    "127.0.0.1",
+                    srv_la.port,
+                    "POST",
+                    "/v1/control/desktop/check",
+                    headers=hdrs_la,
+                )
+                self.assertEqual(st_la, 200)
+                data_la = json.loads(raw_la.decode("utf-8"))
+                self.assertTrue(data_la["ok"])
+                self.assertTrue(data_la["restarting"])
+                self.assertFalse(data_la["restart_required"])
+                self.assertTrue(data_la["desktop_driver"]["screen_recording_granted"])
+                self.assertFalse(data_la["desktop_driver"]["accessibility_granted"])
+                self.assertFalse(data_la["desktop_driver"]["available"])
+            self.assertTrue(timer_started.wait(timeout=2.0))
+            self.assertEqual(len(timer_calls), 1)
+            interval, fn, args, is_daemon = timer_calls[0]
+            self.assertAlmostEqual(interval, 0.2)
+            self.assertIs(fn, os._exit)
+            self.assertEqual(args, (0,))
+            self.assertTrue(is_daemon)
+
+        # 4. Cached False + fresh True + unmanaged process -> 200 restarting=False, restart_required=True, no exit
+        cfg_un = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "desk_chk_unmanaged.jsonl")
+        with (
+            mock.patch.object(proxy_mod, "_is_managed_macos_launchagent", return_value=False),
+            mock.patch.object(proxy_mod.threading, "Timer") as timer_spy,
+            PrivacyProxyServer(
+                cfg_un,
+                browser_driver_available=False,
+                desktop_driver_info_provider=lambda: {
+                    "screen_recording_granted": False,
+                    "accessibility_granted": True,
+                    "grant_target_name": "Python",
+                },
+                desktop_fresh_probe_fn=lambda: {
+                    "screen_recording_granted": True,
+                    "accessibility_granted": True,
+                },
+            ) as srv_un,
+        ):
+            st_un, _, raw_un = _http_raw_request(
+                "127.0.0.1",
+                srv_un.port,
+                "POST",
+                "/v1/control/desktop/check",
+                headers={"X-Privacy-Control-Token": srv_un.control_token},
+            )
+            self.assertEqual(st_un, 200)
+            data_un = json.loads(raw_un.decode("utf-8"))
+            self.assertTrue(data_un["ok"])
+            self.assertFalse(data_un["restarting"])
+            self.assertTrue(data_un["restart_required"])
+            self.assertTrue(data_un["desktop_driver"]["screen_recording_granted"])
+            self.assertTrue(data_un["desktop_driver"]["available"])
+            self.assertIn("privacy-kit serve", data_un["detail"])
+            timer_spy.assert_not_called()
+
+        # 5. Cached False + fresh False -> 200 restarting=False, restart_required=False, no exit
+        restart_spy = mock.Mock(return_value=True)
+        cfg_ff = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "desk_chk_ff.jsonl")
+        with PrivacyProxyServer(
+            cfg_ff,
+            browser_driver_available=False,
+            desktop_driver_info_provider=lambda: {
+                "screen_recording_granted": False,
+                "accessibility_granted": True,
+                "grant_target_name": "Python",
+            },
+            desktop_fresh_probe_fn=lambda: {
+                "screen_recording_granted": False,
+                "accessibility_granted": True,
+            },
+            desktop_restart_fn=restart_spy,
+        ) as srv_ff:
+            st_ff, _, raw_ff = _http_raw_request(
+                "127.0.0.1",
+                srv_ff.port,
+                "POST",
+                "/v1/control/desktop/check",
+                headers={"X-Privacy-Control-Token": srv_ff.control_token},
+            )
+            self.assertEqual(st_ff, 200)
+            data_ff = json.loads(raw_ff.decode("utf-8"))
+            self.assertTrue(data_ff["ok"])
+            self.assertFalse(data_ff["restarting"])
+            self.assertFalse(data_ff["restart_required"])
+            self.assertFalse(data_ff["desktop_driver"]["screen_recording_granted"])
+            self.assertFalse(data_ff["desktop_driver"]["available"])
+            restart_spy.assert_not_called()
+
+        # 6. Cached False + fresh probe raises exception -> fail closed cleanly (200, no restart)
+        cfg_err = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "desk_chk_err.jsonl")
+        with PrivacyProxyServer(
+            cfg_err,
+            browser_driver_available=False,
+            desktop_driver_info_provider=lambda: {
+                "screen_recording_granted": False,
+                "accessibility_granted": False,
+                "grant_target_name": "Python",
+            },
+            desktop_fresh_probe_fn=mock.Mock(side_effect=RuntimeError("probe boom")),
+            desktop_restart_fn=restart_spy,
+        ) as srv_err:
+            st_err, _, raw_err = _http_raw_request(
+                "127.0.0.1",
+                srv_err.port,
+                "POST",
+                "/v1/control/desktop/check",
+                headers={"X-Privacy-Control-Token": srv_err.control_token},
+            )
+            self.assertEqual(st_err, 200)
+            data_err = json.loads(raw_err.decode("utf-8"))
+            self.assertTrue(data_err["ok"])
+            self.assertFalse(data_err["restarting"])
+            self.assertFalse(data_err["restart_required"])
+            restart_spy.assert_not_called()
+
+        # 7. Cached True -> 200 restarting=False, fresh probe NOT called
+        probe_spy_true = mock.Mock(return_value={"screen_recording_granted": True, "accessibility_granted": True})
+        cfg_t = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "desk_chk_true.jsonl")
+        with PrivacyProxyServer(
+            cfg_t,
+            browser_driver_available=False,
+            desktop_driver_info_provider=lambda: {
+                "screen_recording_granted": True,
+                "accessibility_granted": True,
+                "grant_target_name": "Python",
+            },
+            desktop_fresh_probe_fn=probe_spy_true,
+            desktop_restart_fn=restart_spy,
+        ) as srv_t:
+            st_t, _, raw_t = _http_raw_request(
+                "127.0.0.1",
+                srv_t.port,
+                "POST",
+                "/v1/control/desktop/check",
+                headers={"X-Privacy-Control-Token": srv_t.control_token},
+            )
+            self.assertEqual(st_t, 200)
+            data_t = json.loads(raw_t.decode("utf-8"))
+            self.assertTrue(data_t["ok"])
+            self.assertFalse(data_t["restarting"])
+            self.assertFalse(data_t["restart_required"])
+            self.assertTrue(data_t["desktop_driver"]["screen_recording_granted"])
+            probe_spy_true.assert_not_called()
+            restart_spy.assert_not_called()
+
 
 class PromptCacheAndAutoSessionReuseTests(unittest.TestCase):
     """Amended Brief #2: prompt-cache stability via per-session HMAC + automatic session reuse."""

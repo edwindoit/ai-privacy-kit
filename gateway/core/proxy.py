@@ -326,6 +326,32 @@ _MACOS_PRIVACY_SETTINGS_URLS: dict[str, str] = {
     "screen_recording": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
 }
+_MAX_FRESH_TCC_PROBE_STDOUT_BYTES = 4096
+_DEFAULT_FRESH_TCC_PROBE_TIMEOUT_S = 3.0
+_DESKTOP_AUTO_RESTART_DELAY_S = 0.2
+_MANAGED_MACOS_LAUNCHAGENT_PREFIX = "com.ai-privacy-kit."
+_FRESH_MACOS_TCC_PROBE_SCRIPT = (
+    "import ctypes, json\n"
+    "sr = None\n"
+    "ax = None\n"
+    "try:\n"
+    "    cg = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')\n"
+    "    pf = cg.CGPreflightScreenCaptureAccess\n"
+    "    pf.argtypes = []\n"
+    "    pf.restype = ctypes.c_bool\n"
+    "    sr = bool(pf())\n"
+    "except Exception:\n"
+    "    sr = None\n"
+    "try:\n"
+    "    aps = ctypes.CDLL('/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices')\n"
+    "    axf = aps.AXIsProcessTrusted\n"
+    "    axf.argtypes = []\n"
+    "    axf.restype = ctypes.c_bool\n"
+    "    ax = bool(axf())\n"
+    "except Exception:\n"
+    "    ax = None\n"
+    "print(json.dumps({'screen_recording_granted': sr, 'accessibility_granted': ax}))\n"
+)
 _PYTHON_BASENAME_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$", re.IGNORECASE)
 _VALID_KEYSTORE_BACKENDS: frozenset[str] = VALID_KEYSTORE_BACKENDS
 _DEFAULT_PSEUDONYM_CIPHER = DEFAULT_PSEUDONYM_CIPHER
@@ -1316,6 +1342,81 @@ def _probe_macos_desktop_permissions() -> dict[str, Any]:
         "accessibility_granted": accessibility,
         "grant_target_name": _detect_macos_grant_target_name() or "Python",
     }
+
+
+def _probe_macos_desktop_permissions_fresh(
+    timeout_s: float = _DEFAULT_FRESH_TCC_PROBE_TIMEOUT_S,
+) -> dict[str, Any] | None:
+    """Spawn a tiny read-only 1-shot subprocess to query uncached macOS TCC permissions."""
+    if sys.platform != "darwin":
+        return None
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(float(timeout_s))
+        or float(timeout_s) <= 0.0
+    ):
+        return None
+    exe = sys.executable
+    if not isinstance(exe, str) or not exe:
+        return None
+    try:
+        proc = subprocess.run(
+            [exe, "-I", "-c", _FRESH_MACOS_TCC_PROBE_SCRIPT],
+            shell=False,
+            timeout=float(timeout_s),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    raw_out = proc.stdout
+    if not isinstance(raw_out, str):
+        return None
+    if len(raw_out.encode("utf-8", errors="replace")) > _MAX_FRESH_TCC_PROBE_STDOUT_BYTES:
+        return None
+    text_out = raw_out.strip()
+    if not text_out:
+        return None
+    try:
+        parsed = _core_parse_strict_json(text_out, require_object=True)
+    except Exception:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    if set(parsed.keys()) != {"screen_recording_granted", "accessibility_granted"}:
+        return None
+    sr = parsed.get("screen_recording_granted")
+    ax = parsed.get("accessibility_granted")
+    if sr is not None and not isinstance(sr, bool):
+        return None
+    if ax is not None and not isinstance(ax, bool):
+        return None
+    if sr is None and ax is None:
+        return None
+    return {
+        "screen_recording_granted": sr,
+        "accessibility_granted": ax,
+    }
+
+
+def _is_managed_macos_launchagent(env: Mapping[str, str] | None = None) -> bool:
+    """Return True only on macOS when running under a managed ai-privacy-kit LaunchAgent."""
+    if sys.platform != "darwin":
+        return False
+    source = os.environ if env is None else env
+    raw_xpc = source.get("XPC_SERVICE_NAME")
+    if not isinstance(raw_xpc, str):
+        return False
+    xpc = raw_xpc.strip()
+    return (
+        xpc.startswith(_MANAGED_MACOS_LAUNCHAGENT_PREFIX)
+        and len(xpc) > len(_MANAGED_MACOS_LAUNCHAGENT_PREFIX)
+    )
 
 
 def _reap_subprocess_quietly(proc: Any) -> None:
@@ -5221,6 +5322,10 @@ class _ProxyRuntimeState:
     gliner_run_fn: Callable[[], Mapping[str, Any]] | None = None
     desktop_driver_info_provider: Callable[[], Mapping[str, Any]] | None = None
     desktop_permission_request_fn: Callable[[str], Mapping[str, Any]] | None = None
+    desktop_fresh_probe_fn: Callable[[], Mapping[str, Any] | None] | None = None
+    desktop_restart_fn: Callable[[], bool] | None = None
+    _desktop_restart_lock: threading.Lock = field(default_factory=threading.Lock)
+    _desktop_restart_scheduled: bool = False
     gliner_run_lock: threading.Lock = field(default_factory=threading.Lock)
     gliner_running: bool = False
     browser_driver_cache_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -5738,6 +5843,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/control/mirrors/remove",
             "/v1/control/mirrors/encrypt",
             "/v1/control/gliner/run",
+            "/v1/control/desktop/check",
             "/v1/control/desktop/request-permission",
             "/v1/control/retention/apply-cli",
             "/v1/diagnostics/selftest",
@@ -10781,6 +10887,112 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             _sanitize_desktop_permission_response(raw_res, permission=permission),
         )
 
+    def _handle_post_desktop_check(self) -> None:
+        current_info = self._build_desktop_driver_capability()
+        if current_info.get("screen_recording_granted") is False:
+            probe_fn = self._state.desktop_fresh_probe_fn
+            fresh: Mapping[str, Any] | None = None
+            try:
+                candidate = (
+                    probe_fn()
+                    if probe_fn is not None
+                    else _probe_macos_desktop_permissions_fresh()
+                )
+                if isinstance(candidate, Mapping):
+                    fresh = candidate
+            except Exception:
+                fresh = None
+
+            if fresh is not None and fresh.get("screen_recording_granted") is True:
+                updated_info = dict(current_info)
+                updated_info["screen_recording_granted"] = True
+                fresh_ax = fresh.get("accessibility_granted")
+                if isinstance(fresh_ax, bool):
+                    updated_info["accessibility_granted"] = fresh_ax
+                if isinstance(updated_info.get("accessibility_granted"), bool):
+                    updated_info["available"] = bool(
+                        updated_info["screen_recording_granted"]
+                        and updated_info["accessibility_granted"]
+                    )
+
+                restart_fn = self._state.desktop_restart_fn
+                managed = _is_managed_macos_launchagent() or (restart_fn is not None)
+                if managed:
+                    with self._state._desktop_restart_lock:
+                        should_trigger = not self._state._desktop_restart_scheduled
+                        self._state._desktop_restart_scheduled = True
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "restarting": True,
+                            "restart_required": False,
+                            "desktop_driver": updated_info,
+                            "detail": (
+                                "Screen Recording permission detected. "
+                                "Restarting Privacy Shield automatically to apply it."
+                            ),
+                        },
+                        close_connection=True,
+                    )
+                    if should_trigger:
+                        if restart_fn is not None:
+                            try:
+                                restart_fn()
+                            except Exception:
+                                pass
+                        else:
+                            timer = threading.Timer(
+                                _DESKTOP_AUTO_RESTART_DELAY_S,
+                                os._exit,
+                                args=(0,),
+                            )
+                            timer.daemon = True
+                            timer.start()
+                    return
+
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "restarting": False,
+                        "restart_required": True,
+                        "desktop_driver": updated_info,
+                        "detail": (
+                            "Screen Recording permission is granted. "
+                            "Restart privacy-kit serve once to activate it."
+                        ),
+                    },
+                )
+                return
+
+        if current_info.get("screen_recording_granted") is True:
+            if current_info.get("accessibility_granted") is False:
+                detail = (
+                    "Screen Recording is granted. Grant Accessibility permission in "
+                    "System Settings to finish Desktop Control setup."
+                )
+            else:
+                detail = "Desktop Control permissions are granted."
+        elif current_info.get("screen_recording_granted") is False:
+            detail = (
+                "Screen Recording permission is not granted yet. "
+                "Toggle it on in System Settings and check again."
+            )
+        else:
+            detail = "Checked desktop permission status."
+
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "restarting": False,
+                "restart_required": False,
+                "desktop_driver": current_info,
+                "detail": detail,
+            },
+        )
+
     def _health_payload(self) -> dict[str, Any]:
         """Return metadata-only `/health` JSON payload (subclasses may add mode/capability flags)."""
         return {
@@ -10978,6 +11190,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/v1/control/mirrors/remove",
                     "/v1/control/mirrors/encrypt",
                     "/v1/control/gliner/run",
+                    "/v1/control/desktop/check",
                     "/v1/control/desktop/request-permission",
                     "/v1/control/retention/apply-cli",
                     "/v1/diagnostics/selftest",
@@ -11275,6 +11488,15 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                     body_consumed = True
                     self._handle_post_gliner_run()
+                    return
+
+                if route_path == "/v1/control/desktop/check":
+                    _ = self._read_guarded_control_json(
+                        allow_empty=True,
+                        require_content_type_when_empty=False,
+                    )
+                    body_consumed = True
+                    self._handle_post_desktop_check()
                     return
 
                 if route_path == "/v1/control/desktop/request-permission":
@@ -13864,6 +14086,8 @@ class PrivacyProxyServer:
         gliner_run_fn: Callable[[], Mapping[str, Any]] | None = None,
         desktop_driver_info_provider: Callable[[], Mapping[str, Any]] | None = None,
         desktop_permission_request_fn: Callable[[str], Mapping[str, Any]] | None = None,
+        desktop_fresh_probe_fn: Callable[[], Mapping[str, Any] | None] | None = None,
+        desktop_restart_fn: Callable[[], bool] | None = None,
         expose_local_shield_originals: bool | None = None,
         vision_reader: LocalVisionReader | None = None,
         tool_sink_policy: ToolSinkPolicy | None = None,
@@ -13879,6 +14103,10 @@ class PrivacyProxyServer:
             raise ContractValidationError("config must be a ProxyConfig instance or None.")
         if expose_local_shield_originals is not None and not isinstance(expose_local_shield_originals, bool):
             raise ContractValidationError("expose_local_shield_originals must be a bool or None.")
+        if desktop_fresh_probe_fn is not None and not callable(desktop_fresh_probe_fn):
+            raise ContractValidationError("desktop_fresh_probe_fn must be callable or None.")
+        if desktop_restart_fn is not None and not callable(desktop_restart_fn):
+            raise ContractValidationError("desktop_restart_fn must be callable or None.")
         resolved_vision_reader = (
             vision_reader if vision_reader is not None else cfg.vision_reader
         )
@@ -14043,6 +14271,8 @@ class PrivacyProxyServer:
             gliner_run_fn=gliner_run_fn,
             desktop_driver_info_provider=desktop_driver_info_provider,
             desktop_permission_request_fn=resolved_desktop_permission_request_fn,
+            desktop_fresh_probe_fn=desktop_fresh_probe_fn,
+            desktop_restart_fn=desktop_restart_fn,
             expose_local_shield_originals=eff_expose_originals,
             vision_reader=resolved_vision_reader,
             default_vision_reader=default_offline_vision_reader,

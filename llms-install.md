@@ -148,7 +148,7 @@ privacy-kit mirror list   # the exact project names
 
 If an older install does not know `--background`, run the same command without it. Never list the names of Sensitive files.
 
-6. **Check:** run `privacy-kit doctor`. Say "connected" only for what really answers. If a part fails, follow Safety Rule 4.
+6. **Check:** run `privacy-kit doctor`. Say "connected" only for what really answers. If a part fails, follow Safety Rule 4. If the user chose **Desktop Control** on macOS, open the Dashboard Safe Tools view (or macOS Privacy & Security) on the host Mac right before sending the finish message (see the Desktop Control note below).
 
 **Say:**
 
@@ -165,7 +165,7 @@ If an older install does not know `--background`, run the same command without i
 > 1. **Check your Sensitive files list** when the background sync is done: open **Folders** (stage 2) and select **Sensitive**.
 > 2. **Tick off [Cloud provider privacy](http://127.0.0.1:8787/#retention)** in **Agents & Guard** (stage 4). These are one-click switches on the websites of your AI providers, and the only ones that I cannot click for you.
 >
-> *You also chose Desktop Control: in macOS, open System Settings → Privacy & Security, and turn on **Python** under Screen Recording and Accessibility, then run `launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway` once so Privacy Shield picks up the new Screen Recording permission.*
+> *To finish Desktop Control, toggle **Python** on under Screen Recording and Accessibility (I opened the page on your Mac), then select **Check again** — Privacy Shield detects the new permission and refreshes automatically.*
 >
 > **How to start a protected chat**
 > - **Full sandbox in Terminal (recommended on Mac):** run `privacy-kit claude` or `privacy-kit codex` (add `--allow-edits` when you want edits staged for review). The whole AI agent runs inside the offline sandbox with Safe Tools and zero access to the rest of your Mac.
@@ -174,6 +174,8 @@ If an older install does not know `--background`, run the same command without i
 > - Your real files change only when you say so. To see the waiting edits, paste this in Terminal: `privacy-kit mirror diff --project notes` (or `privacy-kit proposals review <proposal_id>` after a sandboxed Terminal chat). To accept them: `privacy-kit mirror apply --project notes` or `privacy-kit proposals apply <proposal_id>`.
 
 Leave out what the user skipped, and say what is not protected yet. Show the Desktop Control line only if the user chose it, and the Custom Frontend line only inside T3 Code. If the user gave no key yet, say that Sensitive files wait safely until then, and how to add it.
+
+- **Desktop Control on macOS:** when the user enables **Desktop Control**, open the Dashboard on the host Mac (`open http://127.0.0.1:8787/#safe-tools`, or `open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"`) right before sending the finish message. When the user selects **Check again**, the Dashboard calls `POST /v1/control/desktop/check`, detects newly granted Screen Recording access via a fresh probe, and refreshes the managed service automatically — never ask the user to paste a `launchctl` restart command.
 
 - **Remote Dashboard URL (Tailscale Serve):** if `tailscale serve status` shows Tailscale Serve is proxying `:8787` on a remote host (such as a home server Mac), give the clickable HTTPS Tailscale URL (for example `https://<host>.<tailnet>.ts.net:<port>/` and `https://<host>.<tailnet>.ts.net:<port>/#retention`) instead of `http://127.0.0.1:8787/`.
 
@@ -254,7 +256,7 @@ The running service reads its settings when it starts. After `privacy-kit config
 
 - **macOS:** run `privacy-kit service install` again, with the same options as before.
 - **Linux:** run `systemctl --user restart ai-privacy-kit.service`.
-- **macOS Screen Recording permission:** macOS caches Screen Recording (`CGPreflightScreenCaptureAccess()`) for the lifetime of the running `privacy-kit serve` process. After the user grants Screen Recording to **Python** in System Settings, restart the LaunchAgent in place with `launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway` so it picks up the new permission (preserving any custom `--allowed-host` or `--control-cors-*` flags in the plist) and Dashboard **Check again** turns green.
+- **macOS (in-place reload / troubleshooting):** to restart the LaunchAgent in place without rewriting its plist (preserving any custom `--allowed-host` or `--control-cors-*` flags), run `launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway`. Note: macOS caches Screen Recording (`CGPreflightScreenCaptureAccess()`) per process, so Dashboard **Check again** (`POST /v1/control/desktop/check`) probes permissions in a fresh subprocess and restarts the managed LaunchAgent automatically — users never need to run `launchctl kickstart` manually after granting Desktop Control permissions.
 
 ## Connect the AI apps
 
@@ -372,7 +374,7 @@ Install only what the user approved. On Linux, a command that needs `sudo` is fo
 | `tesseract` | Reads text in images offline | `brew install tesseract` (Linux: package `tesseract-ocr`) |
 | OpenCode Browse (`browse`) | Browser Control, first choice | Nothing to install if `browse` is there. `browse status` shows if its browser is connected |
 | Playwright | Browser Control, only if `browse` is missing | `npm install -g playwright && playwright install chromium` |
-| macOS permissions | Desktop Control | The user turns on **Python** in System Settings → Privacy & Security, under Screen Recording and Accessibility, then restarts the service in place with `launchctl kickstart -k gui/$(id -u)/com.ai-privacy-kit.gateway` so it picks up Screen Recording. You cannot toggle permissions for them |
+| macOS permissions | Desktop Control | Open the Dashboard on the host Mac (`open http://127.0.0.1:8787/#safe-tools`) or macOS Privacy & Security so the user can toggle **Python** on under Screen Recording and Accessibility, then select **Check again** — Privacy Shield detects the new permission and refreshes automatically. You cannot toggle permissions for them |
 
 ## Private Cloud AI (TEE) Providers
 
