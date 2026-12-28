@@ -205,6 +205,7 @@ from .sandbox_bridge import (
     SandboxBridgeResult,
     is_sandbox_bridge_model,
     list_sandbox_bridge_models,
+    strip_airlock_model_prefix,
 )
 from .telemetry import (
     AuditLedger,
@@ -12005,8 +12006,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         trace_id: str,
     ) -> None:
         raw_model = str(payload.get("model") or "").strip()
+        norm_model = strip_airlock_model_prefix(raw_model)
         ctrl_settings = self._state.control_store.get()
-        if is_local_only_lockdown(ctrl_settings) or ctrl_settings.default_engine == "local_only":
+        if is_local_only_lockdown(ctrl_settings):
             self._record_routing_failure(
                 request_id=request_id,
                 trace_id=trace_id,
@@ -12020,10 +12022,44 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 403,
                 "privacy_policy_error",
                 "local_only_lockdown",
-                "Cloud sandbox models are blocked while Local-Only Lockdown or default_engine='local_only' is active.",
+                "Sandbox models are blocked while Local-Only Lockdown is active.",
             )
 
         handler = self._state.sandbox_chat_handler
+        if ctrl_settings.default_engine == "local_only":
+            if norm_model != "sandbox-airlock-tee":
+                self._record_routing_failure(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    preset=Preset.SAFE_FRONTIER,
+                    sensitivity=SensitivityLevel.HIGH,
+                    outcome="blocked_policy",
+                    error_code="local_only_lockdown",
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                )
+                raise _HttpRequestError(
+                    403,
+                    "privacy_policy_error",
+                    "local_only_lockdown",
+                    "Cloud sandbox models are blocked while Local-Only Lockdown or default_engine='local_only' is active.",
+                )
+            if handler is None:
+                self._record_routing_failure(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    preset=Preset.SAFE_FRONTIER,
+                    sensitivity=SensitivityLevel.HIGH,
+                    outcome="blocked_policy",
+                    error_code="tee_disabled_local_only",
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                )
+                raise _HttpRequestError(
+                    403,
+                    "privacy_policy_error",
+                    "tee_disabled_local_only",
+                    "Model 'sandbox-airlock-tee' is disabled while default_engine='local_only' is active.",
+                )
+
         if handler is None:
             self._record_routing_failure(
                 request_id=request_id,

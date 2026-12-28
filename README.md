@@ -99,7 +99,7 @@ Full 3-Wall Sandbox protection is **macOS-only today** because Wall 3 uses macOS
 |---|---|---|
 | **Privacy Shield** | The local gateway on your device that masks and leak-checks prompts and tool outputs. | `privacy-kit serve`, `privacy-kit setup` |
 | **Masked Mirror (Wall 1)** | A masked copy of approved folders. Hard Safety Floor removes secrets, IBANs, cards, national IDs, and excludes `sensitivity: strict` Sensitive files. | `privacy-kit mirror onboard <dir>`, `mirror sync` |
-| **Safe Tools & Airlock (Wall 2)** | 13 read-only / staged MCP tools (`read_document` for `.pdf`, `.docx`, `.pptx`, `.odt`, `.odp`, `.rtf`, `.eml`, `.zip`/`.tar.gz`; `analyze_table` for CSV/TSV/Excel/`.ods`/read-only `.sqlite`; `read_image`, `search_comms`, `get_calendar`, `web_search`, `sandbox_exec`, `propose_action`, etc.) that mask and leak-check every output. | `privacy-kit mcp` |
+| **Safe Tools & Airlock (Wall 2)** | 14 read-only / staged MCP tools (`read_document` for `.pdf`, `.docx`, `.pptx`, `.odt`, `.odp`, `.rtf`, `.eml`, `.zip`/`.tar.gz`; `analyze_table` for CSV/TSV/Excel/`.ods`/read-only `.sqlite`; `read_image`, `search_comms`, `get_calendar`, `web_search`, `sandbox_exec`, `propose_action`, one-way `ask_private_files` for sealed TEE subagent handoff, etc.) that mask and leak-check every output. | `privacy-kit mcp` |
 | **Offline Sandbox (Wall 3)** | Default-deny macOS Seatbelt sandbox around the Masked Mirror (`allow_network=False`, no `$HOME` access). | `privacy-kit mcp`, `privacy-kit doctor` |
 | **Review & Apply** | Restores real values locally, runs deterministic diff risk checks + optional local AI review, and applies only edits you approve. | `privacy-kit proposals` |
 

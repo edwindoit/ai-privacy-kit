@@ -88,6 +88,7 @@ TRACK_A_MODULES = (
     "rules_inheritance",
     "sandbox_bridge",
     "sandbox_cli",
+    "tee_subagent",
     "vision_reader",
     "web_search",
     "browser_agent",
@@ -145,6 +146,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "masked_mirror",
                 "schema_exec",
                 "telemetry",
+                "tee_subagent",
                 "vision_reader",
                 "web_search",
             },
@@ -159,6 +161,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "privacy_mcp",
                 "sandbox_cli",
                 "telemetry",
+                "tee_subagent",
                 "tool_restore",
                 "vision_reader",
             },
@@ -169,6 +172,15 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "keystore",
                 "masked_mirror",
                 "privacy_mcp",
+                "telemetry",
+            },
+            "tee_subagent": {
+                "airlock",
+                "contracts",
+                "control_center",
+                "egress",
+                "keystore",
+                "masked_mirror",
                 "telemetry",
             },
             "vision_reader": {"airlock", "contracts", "egress", "keystore", "telemetry"},
@@ -200,6 +212,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "sandbox_cli",
                 "schema_exec",
                 "telemetry",
+                "tee_subagent",
                 "tool_restore",
                 "vision_reader",
                 "web_search",
@@ -246,10 +259,11 @@ class CoreDagAndPurityTests(unittest.TestCase):
         self.assertTrue(callable(PrivacyMcpServer))
         self.assertTrue(callable(PrivacyMcpHandlers))
         self.assertEqual(PRIVACY_MCP_PROTOCOL_VERSIONS, ("2025-03-26", "2024-11-05"))
-        self.assertEqual(len(PRIVACY_MCP_TOOL_NAMES), 13)
+        self.assertEqual(len(PRIVACY_MCP_TOOL_NAMES), 14)
         self.assertIn("read_document", PRIVACY_MCP_TOOL_NAMES)
         self.assertIn("sandbox_exec", PRIVACY_MCP_TOOL_NAMES)
         self.assertIn("spawn_subagent", PRIVACY_MCP_TOOL_NAMES)
+        self.assertIn("ask_private_files", PRIVACY_MCP_TOOL_NAMES)
         self.assertEqual(VALID_SANDBOX_HARNESS_MODES, ("portable", "native_antigravity", "auto"))
 
     def test_core_modules_contain_zero_private_strings_or_paths(self) -> None:

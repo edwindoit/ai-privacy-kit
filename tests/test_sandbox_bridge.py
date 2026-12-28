@@ -204,6 +204,7 @@ class SandboxBridgeModelAndEffortTests(unittest.TestCase):
             "sandbox-airlock-neon-xhigh": ("antigravity", "gemini-4-neon", "xhigh"),
             "sandbox-airlock-helium": ("antigravity", "gemini-helium", "medium"),
             "sandbox-airlock-gemini": ("antigravity", "gemini-helium", "high"),
+            "sandbox-airlock-tee": ("tee", None, None),
         }
         for model_id, (cli, cli_model, def_eff) in expected_clis.items():
             spec = resolve_sandbox_bridge_model(model_id)

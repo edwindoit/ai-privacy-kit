@@ -1271,10 +1271,11 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
     def test_core_exports_include_mcp_and_harness_mode_constants(self) -> None:
         self.assertEqual(PRIVACY_MCP_PROTOCOL_VERSIONS, ("2025-03-26", "2024-11-05"))
         self.assertEqual(VALID_SANDBOX_HARNESS_MODES, ("portable", "native_antigravity", "auto"))
-        self.assertEqual(len(PRIVACY_MCP_TOOL_NAMES), 13)
+        self.assertEqual(len(PRIVACY_MCP_TOOL_NAMES), 14)
         self.assertIn("read_document", PRIVACY_MCP_TOOL_NAMES)
         self.assertIn("sandbox_exec", PRIVACY_MCP_TOOL_NAMES)
         self.assertIn("spawn_subagent", PRIVACY_MCP_TOOL_NAMES)
+        self.assertIn("ask_private_files", PRIVACY_MCP_TOOL_NAMES)
 
     def test_sandbox_exec_policy_gating_lockdown_read_only_and_unavailable(self) -> None:
         exec_calls: list[tuple[str, Any, float]] = []
@@ -4778,6 +4779,8 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             self.assertTrue(r11.ok, r11.text)
             r12 = handlers.call_tool("propose_action", {"kind": "run_tests", "title": "Run suite"})
             self.assertTrue(r12.ok, r12.text)
+            r12b = handlers.call_tool("ask_private_files", {"question": "Check my annual checkup"})
+            self.assertTrue(r12b.ok, r12b.text)
             # Blocked call (personal comms when mode=off)
             r13 = handlers.call_tool("search_comms", {"query": "private_dinner_query", "scope": "personal"})
             self.assertTrue(r13.is_error)
@@ -4787,8 +4790,8 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             self.assertTrue(r14.is_error)
             self.assertEqual(r14.error_code, "invalid_params")
 
-            self.assertEqual(len(tool_events), 15)
-            self.assertEqual(len(handlers.tool_call_events), 15)
+            self.assertEqual(len(tool_events), 16)
+            self.assertEqual(len(handlers.tool_call_events), 16)
             seen_tools = {ev["tool_name"] for ev in tool_events}
             self.assertEqual(seen_tools, set(PRIVACY_MCP_TOOL_NAMES))
 
@@ -4815,7 +4818,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
                 self.assertIsInstance(ev["blocked"], bool)
                 self.assertIsInstance(ev["model_used"], str)
 
-            by_name = {ev["tool_name"]: ev for ev in tool_events[:13]}
+            by_name = {ev["tool_name"]: ev for ev in tool_events[:14]}
             self.assertEqual(
                 by_name["read_image"]["kept_local_summary"],
                 "Read image locally on-device (0 raw pixels sent)",
@@ -4852,10 +4855,10 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             self.assertEqual(by_name["spawn_subagent"]["model_used"], "neon")
 
             # Blocked & error event flags
-            self.assertEqual(tool_events[13]["status"], "blocked")
-            self.assertTrue(tool_events[13]["blocked"])
-            self.assertEqual(tool_events[14]["status"], "error")
-            self.assertFalse(tool_events[14]["blocked"])
+            self.assertEqual(tool_events[14]["status"], "blocked")
+            self.assertTrue(tool_events[14]["blocked"])
+            self.assertEqual(tool_events[15]["status"], "error")
+            self.assertFalse(tool_events[15]["blocked"])
 
             # Zero raw queries, filenames, paths, or PII in tool_call_events OR shield_log summaries!
             tool_blob = json.dumps(tool_events)
@@ -4879,8 +4882,8 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
                 self.assertNotIn(forbidden, tool_blob)
                 self.assertNotIn(forbidden, shield_meta_blob)
 
-            # LocalShieldEventLog stored all 14 Safe Tool calls with zero schema break!
-            self.assertEqual(len(shield_log.snapshot()), 15)
+            # LocalShieldEventLog stored all 16 Safe Tool calls with zero schema break!
+            self.assertEqual(len(shield_log.snapshot()), 16)
 
             # spawn_subagent shield summary uses clean user-facing text (no raw status=/depth=/elapsed_ms=)
             sub_shield = next(ev for ev in shield_log.snapshot() if "MCP spawn_subagent" in ev["summary"])

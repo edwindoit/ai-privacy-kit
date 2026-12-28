@@ -16659,6 +16659,7 @@ class TeeModelHealthProbeTests(unittest.TestCase):
                 wired_ids = {m["id"] for m in json.loads(raw_m2.decode("utf-8"))["data"]}
                 self.assertIn("sandbox-airlock-opus", wired_ids)
                 self.assertIn("sandbox-airlock-neon", wired_ids)
+                self.assertIn("sandbox-airlock-tee", wired_ids)
 
                 body = json.dumps({
                     "model": "sandbox-airlock-opus",

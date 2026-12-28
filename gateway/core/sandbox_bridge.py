@@ -122,6 +122,21 @@ from .telemetry import (
     sanitize_error_code,
     validate_executable_path_nofollow,
 )
+from .tee_subagent import (
+    AI_PRIVACY_KIT_SEALED_TEE_REQUEST_FILE_ENV,
+    LoadedLocalFile,
+    SealedBackendConfig,
+    TeeSubagentError,
+    build_enclave_messages,
+    clean_sealed_markers_for_enclave,
+    dispatch_sealed_private_chat,
+    format_sealed_tee_section,
+    read_local_files_for_tee,
+    read_sealed_tee_requests,
+    resolve_sealed_private_backend,
+    select_matching_strict_files,
+    strip_sealed_tee_sections_from_turns,
+)
 from .tool_restore import ToolProtocolError, parse_image_data_uri
 from .vision_reader import (
     ImagePolicyMode,
@@ -134,7 +149,7 @@ from .vision_reader import (
 
 
 SANDBOX_BRIDGE_SCHEMA_VERSION = "sandbox_bridge.v1"
-SandboxBridgeCli = Literal["claude", "codex", "antigravity", "zdr"]
+SandboxBridgeCli = Literal["claude", "codex", "antigravity", "tee", "zdr"]
 
 AI_PRIVACY_KIT_MCP_COMMAND_ENV = "AI_PRIVACY_KIT_MCP_COMMAND"
 AI_PRIVACY_KIT_ANTIGRAVITY_BIN_ENV = "AI_PRIVACY_KIT_ANTIGRAVITY_BIN"
@@ -376,6 +391,12 @@ SANDBOX_BRIDGE_MODELS: dict[str, SandboxBridgeModelSpec] = {
         cli_model="gemini-helium",
         default_effort="high",
         description="Sandboxed Antigravity CLI (Gemini) with Masked Mirror confinement",
+    ),
+    "sandbox-airlock-tee": SandboxBridgeModelSpec(
+        model_id="sandbox-airlock-tee",
+        cli="tee",
+        cli_model=None,
+        description="Private Cloud AI (Verified E2EE TEE) with local Sensitive file retrieval",
     ),
 }
 
@@ -2717,6 +2738,8 @@ def _record_bridge_telemetry(
     error_code: str | None = None,
     proposal_id: str | None = None,
     warnings: Sequence[str] = (),
+    tee_subagent_used: bool = False,
+    tee_files_count: int = 0,
 ) -> None:
     reversibly_masked = sum(int(v) for v in entities_masked_counts.values())
     permanently_removed = sum(int(v) for v in permanently_removed_counts.values())
@@ -2767,6 +2790,11 @@ def _record_bridge_telemetry(
         }
         if proposal_id:
             call_meta["staged_proposal_id"] = proposal_id
+        if tee_subagent_used:
+            call_meta["tee_subagent_used"] = True
+            call_meta["tee_files_count"] = max(0, int(tee_files_count))
+        elif cli == "tee":
+            call_meta["tee_files_count"] = max(0, int(tee_files_count))
         rec = build_audit_record(
             request_id=request_id,
             trace_id=trace_id,
@@ -2849,6 +2877,7 @@ class SandboxBridgeHandler:
         vision_reader: LocalVisionReader | None = None,
         image_policy_mode: ImagePolicyMode | None = None,
         dashboard_port: int = DEFAULT_DASHBOARD_PORT,
+        tee_chat_fn: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.mirrors_root = (
             Path(mirrors_root).expanduser()
@@ -2883,6 +2912,7 @@ class SandboxBridgeHandler:
             parse_image_policy_mode(image_policy_mode) if image_policy_mode is not None else None
         )
         self.dashboard_port = int(dashboard_port)
+        self.tee_chat_fn = tee_chat_fn
 
     def __call__(
         self,
@@ -3012,7 +3042,32 @@ class SandboxBridgeHandler:
             )
         stream = raw_stream
 
-        # 2. Local-only lockdown gate (0 cloud bytes)
+        # 2. Explicit `sandbox-airlock-tee` branch (cross-platform; no Seatbelt CLI subprocess spawned)
+        if spec.cli == "tee":
+            return self._handle_explicit_tee_completion(
+                payload=payload,
+                spec=spec,
+                stream=stream,
+                ctrl=ctrl,
+                raw_model=raw_model,
+                eff_req_id=eff_req_id,
+                eff_trace_id=eff_trace_id,
+                eff_mirrors_root=eff_mirrors_root,
+                eff_keystore=eff_keystore,
+                eff_keystore_dir=eff_keystore_dir,
+                eff_vision=eff_vision,
+                eff_env=eff_env,
+                eff_home=eff_home,
+                proxy_image_policy_mode=proxy_image_policy_mode,
+                audit_ledger=audit_ledger,
+                shield_event_log=shield_event_log,
+                on_sse_start=on_sse_start,
+                on_sse_chunk=on_sse_chunk,
+                started=started,
+                record_blocked=_record_blocked,
+            )
+
+        # 2b. Local-only lockdown gate for cloud CLI models (0 cloud bytes)
         if is_local_only_lockdown(ctrl) or ctrl.default_engine == "local_only":
             _record_blocked(
                 cli_label=spec.cli,
@@ -3093,13 +3148,24 @@ class SandboxBridgeHandler:
         eff_proxy_img_policy = (
             proxy_image_policy_mode if proxy_image_policy_mode is not None else self.image_policy_mode
         )
-        turns, images_processed_local = _extract_and_validate_openai_messages(
+        raw_turns, images_processed_local = _extract_and_validate_openai_messages(
             payload.get("messages"),
             settings=ctrl,
             airlock_session=airlock_session,
             vision_reader=eff_vision,
             proxy_image_policy_mode=eff_proxy_img_policy,
         )
+
+        # Turn 2+ Sealed-Section History Stripping:
+        # Keep `enclave_turns` (unstripped prose, HTML comments cleaned) strictly in memory for
+        # Sealed TEE Subagent continuity, while passing ONLY stripped `frontier_turns` to Frontier.
+        frontier_turns, _stripped_sealed_count = strip_sealed_tee_sections_from_turns(raw_turns)
+        enclave_turns = clean_sealed_markers_for_enclave(raw_turns)
+        latest_user_prompt = ""
+        for _role, _content in reversed(raw_turns):
+            if _role == "user" and _content.strip():
+                latest_user_prompt = _content
+                break
 
         try:
             (
@@ -3109,7 +3175,7 @@ class SandboxBridgeHandler:
                 hidden_items,
                 _custom_hits,
             ) = _format_and_mask_conversation(
-                turns,
+                frontier_turns,
                 airlock_session=airlock_session,
                 settings=ctrl,
                 mirror_stores=mirror_stores,
@@ -3189,6 +3255,14 @@ class SandboxBridgeHandler:
             label="session pid file",
         )
 
+        # Host-only ephemeral dropbox inside `session_dir` (never mounted into Seatbelt
+        # mirror or workspace paths) passed strictly to host-side MCP server env.
+        sealed_tee_request_file = session_dir / "sealed_tee_requests.jsonl"
+        mcp_env = {
+            **mcp_env,
+            AI_PRIVACY_KIT_SEALED_TEE_REQUEST_FILE_ENV: str(sealed_tee_request_file),
+        }
+
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:20]}"
         created_ts = int(time.time())
         response_model = raw_model or spec.model_id
@@ -3263,6 +3337,8 @@ class SandboxBridgeHandler:
         final_text = ""
         prompt_tokens = 0
         completion_tokens = 0
+        tee_subagent_used = False
+        tee_files_count = 0
 
         try:
             with contextlib.ExitStack() as stack:
@@ -3354,7 +3430,7 @@ class SandboxBridgeHandler:
                     rehydrator=rehydrator,
                     max_wall_seconds=float(ctrl.sandbox_max_wall_seconds),
                     on_text_delta=_emit_sse_text if stream else None,
-                    collect_full_text=(not stream),
+                    collect_full_text=True,
                     popen_fn=self.popen_fn,
                 )
 
@@ -3377,6 +3453,39 @@ class SandboxBridgeHandler:
                             final_text += footer
                         else:
                             _emit_sse_text(footer)
+
+            # One-Way Sealed Private Cloud AI (TEE) / Local AI Subagent post-Frontier step:
+            # Runs strictly AFTER Frontier finishes and BEFORE SSE `[DONE]`.
+            queued_requests = read_sealed_tee_requests(sealed_tee_request_file)
+            matched_strict = select_matching_strict_files(
+                entries=entries,
+                mirror_stores=mirror_stores,
+                user_prompt=latest_user_prompt,
+                frontier_output=final_text,
+                explicit_requests=queued_requests,
+                include_normal_files=False,
+            )
+            if queued_requests or matched_strict:
+                sealed_block, used_subagent, read_count = self._run_sealed_subagent(
+                    ctrl=ctrl,
+                    enclave_turns=enclave_turns,
+                    frontier_findings=final_text,
+                    queued_requests=queued_requests,
+                    matched_strict=matched_strict,
+                    eff_env=eff_env,
+                    eff_home=eff_home,
+                )
+                if sealed_block:
+                    tee_subagent_used = used_subagent
+                    tee_files_count = read_count
+                    if used_subagent:
+                        privacy_headers["X-Privacy-TEE-Subagent"] = "1"
+                        privacy_headers["X-Privacy-TEE-Files"] = str(read_count)
+                    appended_chunk = ("\n\n" if final_text.strip() else "") + sealed_block
+                    if not stream:
+                        final_text += appended_chunk
+                    else:
+                        _emit_sse_text(appended_chunk)
 
             if stream:
                 _ensure_sse_started()
@@ -3419,6 +3528,8 @@ class SandboxBridgeHandler:
                 leak_guard_passed=True,
                 proposal_id=staged.proposal_id if staged is not None else None,
                 warnings=_collect_warnings(),
+                tee_subagent_used=tee_subagent_used,
+                tee_files_count=tee_files_count,
             )
 
             if stream:
@@ -3520,6 +3631,337 @@ class SandboxBridgeHandler:
             )
         finally:
             _cleanup_session_dir(session_dir, base_real=base_real)
+
+    def _invoke_tee_chat(
+        self,
+        *,
+        backend: SealedBackendConfig,
+        messages: Sequence[Mapping[str, Any]],
+        loaded_files: Sequence[LoadedLocalFile],
+        mode: Literal["subagent", "direct_tee"],
+    ) -> dict[str, Any]:
+        if self.tee_chat_fn is not None:
+            raw_res = self.tee_chat_fn(
+                backend=backend,
+                messages=messages,
+                loaded_files=tuple(loaded_files),
+                mode=mode,
+            )
+            if isinstance(raw_res, str):
+                return {"content": raw_res, "prompt_tokens": 0, "completion_tokens": 0, "bytes_sent": 0}
+            if isinstance(raw_res, Mapping):
+                return dict(raw_res)
+            raise TeeSubagentError(
+                "Invalid response from sealed private chat backend.",
+                http_status=502,
+                error_type="upstream_error",
+                error_code="tee_invalid_response",
+            )
+        return dispatch_sealed_private_chat(backend=backend, messages=messages)
+
+    def _run_sealed_subagent(
+        self,
+        *,
+        ctrl: ControlCenterSettings,
+        enclave_turns: Sequence[tuple[str, str]],
+        frontier_findings: str,
+        queued_requests: Sequence[Any],
+        matched_strict: Sequence[Any],
+        eff_env: Mapping[str, str],
+        eff_home: Path,
+    ) -> tuple[str, bool, int]:
+        """Execute the one-way sealed TEE/Local subagent and return `(markdown_block, used_backend, files_count)`."""
+        try:
+            backend = resolve_sealed_private_backend(
+                ctrl,
+                env=eff_env,
+                home_dir=eff_home,
+                require_tee=False,
+            )
+        except TeeSubagentError as exc:
+            if exc.error_code == "tee_strict_policy_blocked":
+                block = format_sealed_tee_section(
+                    engine_label="Privacy Shield",
+                    status_note="Sensitive files blocked by policy (0 bytes sent)",
+                    answer_text=(
+                        "Sensitive file handling is set to Block. "
+                        "No sensitive files were read or sent to Private Cloud AI or Local AI."
+                    ),
+                )
+                return block, False, 0
+            block = format_sealed_tee_section(
+                engine_label="Private Cloud AI",
+                status_note="Unavailable (0 bytes sent to regular cloud AI)",
+                answer_text=sanitize_audit_text(str(exc), max_length=240),
+            )
+            return block, False, 0
+
+        loaded_files = read_local_files_for_tee(matched_strict)
+        if not loaded_files and not queued_requests:
+            return "", False, 0
+
+        enclave_messages = build_enclave_messages(
+            enclave_turns=enclave_turns,
+            loaded_files=loaded_files,
+            frontier_findings=frontier_findings,
+            explicit_requests=queued_requests,
+            mode="subagent",
+            extra_system_prompt=ctrl.extra_system_prompt,
+        )
+
+        try:
+            resp = self._invoke_tee_chat(
+                backend=backend,
+                messages=enclave_messages,
+                loaded_files=loaded_files,
+                mode="subagent",
+            )
+        except TeeSubagentError as exc:
+            err_block = format_sealed_tee_section(
+                engine_label=backend.engine_label,
+                status_note="Unavailable (fail-closed; 0 bytes sent to regular cloud AI)",
+                answer_text=sanitize_audit_text(str(exc), max_length=320),
+            )
+            return err_block, False, 0
+
+        answer_text = str(resp.get("content") or "").strip() or (
+            "No additional details found in the matched sensitive local files."
+        )
+        sealed_block = format_sealed_tee_section(
+            engine_label=backend.engine_label,
+            answer_text=answer_text,
+            file_paths=[f.real_relpath for f in loaded_files],
+        )
+        return sealed_block, True, len(loaded_files)
+
+    def _handle_explicit_tee_completion(
+        self,
+        *,
+        payload: Mapping[str, Any],
+        spec: SandboxBridgeModelSpec,
+        stream: bool,
+        ctrl: ControlCenterSettings,
+        raw_model: str,
+        eff_req_id: str,
+        eff_trace_id: str,
+        eff_mirrors_root: Path,
+        eff_keystore: MirrorKeyStore | None,
+        eff_keystore_dir: Path | None,
+        eff_vision: LocalVisionReader | None,
+        eff_env: Mapping[str, str],
+        eff_home: Path,
+        proxy_image_policy_mode: ImagePolicyMode | None,
+        audit_ledger: AuditLedger | None,
+        shield_event_log: LocalShieldEventLog | None,
+        on_sse_start: Callable[[Mapping[str, str]], None] | None,
+        on_sse_chunk: Callable[[Mapping[str, Any] | str], None] | None,
+        started: float,
+        record_blocked: Callable[..., None],
+    ) -> SandboxBridgeResult:
+        """Handle explicit `sandbox-airlock-tee` requests directly via verified loopback E2EE TEE."""
+        response_model = raw_model or spec.model_id
+        try:
+            backend = resolve_sealed_private_backend(
+                ctrl,
+                env=eff_env,
+                home_dir=eff_home,
+                require_tee=True,
+            )
+        except TeeSubagentError as exc:
+            record_blocked(
+                cli_label="tee",
+                outcome="blocked_policy" if exc.http_status == 403 else "unavailable",
+                verdict="blocked",
+                error_code=exc.error_code,
+            )
+            raise SandboxBridgeError(
+                str(exc),
+                http_status=exc.http_status,
+                error_type=exc.error_type,
+                error_code=exc.error_code,
+            ) from exc
+
+        try:
+            entries = load_onboarded_mirrors(eff_mirrors_root, allow_empty=True)
+        except SandboxCliSecurityError as exc:
+            raise SandboxBridgeSecurityError(str(exc)) from exc
+        mirror_stores = _load_mirror_pseudonym_stores(
+            entries,
+            keystore=eff_keystore,
+            keystore_dir=eff_keystore_dir,
+        )
+        airlock_session = _build_seeded_airlock_session(
+            ctrl,
+            mirror_stores,
+            session_id=f"bridge-tee:{eff_req_id}",
+        )
+
+        eff_proxy_img_policy = (
+            proxy_image_policy_mode if proxy_image_policy_mode is not None else self.image_policy_mode
+        )
+        raw_turns, images_processed_local = _extract_and_validate_openai_messages(
+            payload.get("messages"),
+            settings=ctrl,
+            airlock_session=airlock_session,
+            vision_reader=eff_vision,
+            proxy_image_policy_mode=eff_proxy_img_policy,
+        )
+        enclave_turns = clean_sealed_markers_for_enclave(raw_turns)
+        latest_user_prompt = ""
+        for _role, _content in reversed(raw_turns):
+            if _role == "user" and _content.strip():
+                latest_user_prompt = _content
+                break
+        if not latest_user_prompt:
+            for _role, _content in reversed(raw_turns):
+                if _content.strip():
+                    latest_user_prompt = _content
+                    break
+        if not latest_user_prompt:
+            raise SandboxBridgeError(
+                "Conversation contains no prompt text to process.",
+                http_status=400,
+                error_type="invalid_request_error",
+                error_code="empty_prompt",
+            )
+
+        matched_files = select_matching_strict_files(
+            entries=entries,
+            mirror_stores=mirror_stores,
+            user_prompt=latest_user_prompt,
+            include_normal_files=True,
+        )
+        loaded_files = read_local_files_for_tee(matched_files)
+        enclave_messages = build_enclave_messages(
+            enclave_turns=enclave_turns,
+            loaded_files=loaded_files,
+            mode="direct_tee",
+            extra_system_prompt=ctrl.extra_system_prompt,
+        )
+
+        try:
+            resp = self._invoke_tee_chat(
+                backend=backend,
+                messages=enclave_messages,
+                loaded_files=loaded_files,
+                mode="direct_tee",
+            )
+        except TeeSubagentError as exc:
+            record_blocked(
+                cli_label="tee",
+                outcome="unavailable" if exc.http_status >= 500 else "blocked_policy",
+                verdict="error" if exc.http_status >= 500 else "blocked",
+                error_code=exc.error_code,
+                imgs=images_processed_local,
+            )
+            raise SandboxBridgeError(
+                str(exc),
+                http_status=exc.http_status,
+                error_type=exc.error_type,
+                error_code=exc.error_code,
+            ) from exc
+
+        answer = str(resp.get("content") or "").strip()
+        prompt_tokens = int(resp.get("prompt_tokens") or 0)
+        completion_tokens = int(resp.get("completion_tokens") or 0)
+        bytes_sent = int(resp.get("bytes_sent") or len(json.dumps(enclave_messages, ensure_ascii=False).encode("utf-8")))
+
+        if loaded_files:
+            paths_md = ", ".join(f"`{f.real_relpath}`" for f in loaded_files)
+            header_line = f"**Private Cloud AI ({backend.engine_label})** · *Read {len(loaded_files)} local file(s): {paths_md}*"
+        else:
+            header_line = f"**Private Cloud AI ({backend.engine_label})** · *No matching local files read*"
+        final_text = f"{header_line}\n\n{answer}" if answer else header_line
+
+        completion_id = f"chatcmpl-{uuid.uuid4().hex[:20]}"
+        created_ts = int(time.time())
+        privacy_headers = {
+            "X-Privacy-Tier": "tee_enclave",
+            "X-Privacy-Preset": Preset.SAFE_FRONTIER.value,
+            "X-Privacy-Trace-Id": eff_trace_id,
+            "X-Privacy-Sandbox-Cli": "tee",
+            "X-Privacy-TEE-Files": str(len(loaded_files)),
+        }
+
+        if stream:
+            try:
+                if on_sse_start is not None:
+                    on_sse_start(privacy_headers)
+                if on_sse_chunk is not None:
+                    on_sse_chunk(
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": response_model,
+                            "choices": [
+                                {"index": 0, "delta": {"role": "assistant", "content": final_text}, "finish_reason": None}
+                            ],
+                        }
+                    )
+                    on_sse_chunk(
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": response_model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        }
+                    )
+                    on_sse_chunk("[DONE]")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        _record_bridge_telemetry(
+            audit_ledger=audit_ledger,
+            shield_event_log=shield_event_log,
+            request_id=eff_req_id,
+            trace_id=eff_trace_id,
+            model_id=response_model,
+            cli="tee",
+            outcome="ok",
+            verdict="protected",
+            bytes_outbound=bytes_sent,
+            latency_ms=(time.monotonic() - started) * 1000.0,
+            entities_masked_counts={},
+            permanently_removed_counts={},
+            hidden_items=(),
+            images_processed_local=images_processed_local,
+            leak_guard_passed=True,
+            tee_subagent_used=False,
+            tee_files_count=len(loaded_files),
+        )
+
+        if stream:
+            return SandboxBridgeResult(
+                streamed=True,
+                response_body=None,
+                privacy_headers=privacy_headers,
+            )
+
+        resp_body = {
+            "id": completion_id,
+            "object": "chat.completion",
+            "created": created_ts,
+            "model": response_model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": final_text},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        }
+        return SandboxBridgeResult(
+            streamed=False,
+            response_body=resp_body,
+            privacy_headers=privacy_headers,
+        )
 
 
 def build_default_sandbox_chat_handler(

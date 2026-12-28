@@ -145,6 +145,16 @@ from .telemetry import (
     sanitize_audit_text,
     utc_now_iso,
 )
+from .tee_subagent import (
+    AI_PRIVACY_KIT_SEALED_TEE_REQUEST_FILE_ENV,
+    MAX_TEE_QUESTION_CHARS,
+    MAX_TEE_REQUESTS_PER_TURN,
+    MAX_TEE_REQUEST_PATHS,
+    MAX_TEE_REQUEST_PATH_CHARS,
+    MAX_TEE_REQUEST_PROJECT_ID_CHARS,
+    TeeSubagentError,
+    append_sealed_tee_request,
+)
 from .vision_reader import (
     DEFAULT_VISION_PROMPT,
     ImageReadResult,
@@ -225,6 +235,7 @@ PRIVACY_MCP_TOOL_NAMES: tuple[str, ...] = (
     "read_document",
     "sandbox_exec",
     "spawn_subagent",
+    "ask_private_files",
 )
 
 PolicyErrorCode = Literal[
@@ -2205,6 +2216,7 @@ _SAFE_TOOL_PRODUCT_MAP: dict[str, ShieldProduct] = {
     "read_document": "sandbox",
     "sandbox_exec": "sandbox",
     "spawn_subagent": "sandbox",
+    "ask_private_files": "sandbox",
 }
 _SAFE_TOOL_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _SAFE_TOOL_MODEL_LABEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,64}$")
@@ -2299,6 +2311,8 @@ def _build_tool_call_kept_local_summary(
         return f"Ran read-only subagent ({model_lbl}) on masked mirror"
     if safe_tool == "propose_action":
         return "Recorded host action proposal locally with policy gate"
+    if safe_tool == "ask_private_files":
+        return "Queued one-way request for sealed Private Cloud AI (TEE) subagent (0 private bytes returned)"
     return f"Executed {safe_tool} locally with privacy guard"
 
 
@@ -2497,6 +2511,7 @@ class PrivacyMcpHandlers:
         max_tool_output_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_BYTES,
         hide_unconfigured_tools: bool = False,
         resolve_public_dns: bool = True,
+        sealed_tee_request_file: Path | str | None = None,
     ) -> None:
         if isinstance(max_tool_output_bytes, bool) or not isinstance(max_tool_output_bytes, int) or max_tool_output_bytes < 512:
             raise ContractValidationError("max_tool_output_bytes must be an integer >= 512.")
@@ -2550,6 +2565,9 @@ class PrivacyMcpHandlers:
         self._max_tool_output_bytes = max_tool_output_bytes
         self._hide_unconfigured_tools = bool(hide_unconfigured_tools)
         self._resolve_public_dns = bool(resolve_public_dns)
+        self._sealed_tee_request_file = (
+            Path(sealed_tee_request_file) if sealed_tee_request_file is not None else None
+        )
 
         self._lock = threading.Lock()
         self._session_lock = threading.RLock()
@@ -3846,6 +3864,45 @@ class PrivacyMcpHandlers:
                 }
             )
 
+        # 13. ask_private_files (one-way blind handoff to sealed TEE subagent; hidden under lockdown)
+        if not local_lockdown:
+            tools.append(
+                {
+                    "name": "ask_private_files",
+                    "description": (
+                        "One-way blind handoff to the user's sealed Private Cloud AI (TEE) subagent for "
+                        "sensitive/[STRICT_EXCLUDED] local files. Returns only a blind receipt (0 private bytes "
+                        "returned to you); the sealed answer is appended privately to the user's reply."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "question": {
+                                "type": "string",
+                                "maxLength": MAX_TEE_QUESTION_CHARS,
+                                "description": "Question to answer from the user's private/sensitive local files.",
+                            },
+                            "project_id": {
+                                "type": "string",
+                                "maxLength": MAX_TEE_REQUEST_PROJECT_ID_CHARS,
+                                "description": "Optional onboarded project identifier.",
+                            },
+                            "paths": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string",
+                                    "maxLength": MAX_TEE_REQUEST_PATH_CHARS,
+                                },
+                                "maxItems": MAX_TEE_REQUEST_PATHS,
+                                "description": "Optional list of up to 12 relative file paths (including [STRICT_EXCLUDED] stub paths).",
+                            },
+                        },
+                        "required": ["question"],
+                        "additionalProperties": False,
+                    },
+                }
+            )
+
         return tools
 
     # -----------------------------------------------------------------------
@@ -3903,6 +3960,7 @@ class PrivacyMcpHandlers:
                 "propose_action": self._tool_propose_action,
                 "read_image": self._tool_read_image,
                 "read_document": self._tool_read_document,
+                "ask_private_files": self._tool_ask_private_files,
             }
             result = dispatch_map[name](args, settings, collector)
         self._emit_tool_call_event(tool_name=name, result=result, collector=collector)
@@ -9163,6 +9221,197 @@ class PrivacyMcpHandlers:
             is_error=False,
             error_code="",
             bytes_outbound=total_bytes_outbound,
+            hidden_items=tuple(collector.items),
+            entities_masked_counts=dict(collector.counts),
+        )
+
+    # -----------------------------------------------------------------------
+    # Tool 13: ask_private_files (One-Way Blind Valve to Sealed TEE Subagent)
+    # -----------------------------------------------------------------------
+
+    def _tool_ask_private_files(
+        self,
+        args: Mapping[str, Any],
+        settings: ControlCenterSettings,
+        collector: _CallShieldCollector,
+    ) -> McpToolResult:
+        if is_local_only_lockdown(settings):
+            return self._safe_policy_error(
+                "ask_private_files", "sandbox", "disabled_by_policy",
+                "Private file handoff via MCP is disabled under local-only / Maximum Privacy lockdown.",
+                "Disable Maximum Privacy lockdown in Privacy Control Center to enable ask_private_files.",
+                settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy"},
+            )
+
+        allowed_keys = {"question", "project_id", "paths"}
+        unknown_keys = sorted(str(k) for k in args.keys() if k not in allowed_keys)
+        if unknown_keys:
+            return self._safe_policy_error(
+                "ask_private_files", "sandbox", "invalid_params",
+                f"Unsupported ask_private_files argument(s): {', '.join(unknown_keys[:5])}.",
+                "Pass only question, optional project_id, and optional paths.",
+                settings=settings, collector=collector,
+            )
+
+        raw_question = args.get("question")
+        if not isinstance(raw_question, str) or not raw_question.strip():
+            return self._safe_policy_error(
+                "ask_private_files", "sandbox", "invalid_params",
+                "ask_private_files requires a non-empty string 'question'.",
+                "Provide a concise question to queue for the user's sealed Private Cloud AI subagent.",
+                settings=settings, collector=collector,
+            )
+        clean_question = raw_question.strip()
+        if len(clean_question) > MAX_TEE_QUESTION_CHARS:
+            return self._safe_policy_error(
+                "ask_private_files", "sandbox", "invalid_params",
+                f"question exceeds maximum length of {MAX_TEE_QUESTION_CHARS} characters.",
+                "Shorten the question to 2000 characters or fewer.",
+                settings=settings, collector=collector,
+            )
+        if "\x00" in clean_question:
+            return self._safe_policy_error(
+                "ask_private_files", "sandbox", "invalid_params",
+                "question must not contain NUL bytes.",
+                "Remove control characters from question.",
+                settings=settings, collector=collector,
+            )
+
+        raw_project_id = args.get("project_id", "")
+        clean_project_id = ""
+        if raw_project_id is not None and raw_project_id != "":
+            if not isinstance(raw_project_id, str):
+                return self._safe_policy_error(
+                    "ask_private_files", "sandbox", "invalid_params",
+                    "project_id must be a string when provided.",
+                    "Pass a string project_id or omit it.",
+                    settings=settings, collector=collector,
+                )
+            clean_project_id = raw_project_id.strip()
+            if (
+                len(clean_project_id) > MAX_TEE_REQUEST_PROJECT_ID_CHARS
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_project_id)
+            ):
+                return self._safe_policy_error(
+                    "ask_private_files", "sandbox", "invalid_params",
+                    "Invalid project_id.",
+                    "Pass a clean project_id string (<= 128 chars).",
+                    settings=settings, collector=collector,
+                )
+
+        raw_paths = args.get("paths")
+        clean_paths: list[str] = []
+        if raw_paths is not None:
+            if not isinstance(raw_paths, list):
+                return self._safe_policy_error(
+                    "ask_private_files", "sandbox", "invalid_params",
+                    "paths must be an array of relative path strings when provided.",
+                    "Pass a list of up to 12 relative file paths.",
+                    settings=settings, collector=collector,
+                )
+            if len(raw_paths) > MAX_TEE_REQUEST_PATHS:
+                return self._safe_policy_error(
+                    "ask_private_files", "sandbox", "invalid_params",
+                    f"paths exceeds maximum of {MAX_TEE_REQUEST_PATHS} entries.",
+                    f"Pass at most {MAX_TEE_REQUEST_PATHS} relative file paths.",
+                    settings=settings, collector=collector,
+                )
+            for item in raw_paths:
+                if not isinstance(item, str) or not item.strip():
+                    return self._safe_policy_error(
+                        "ask_private_files", "sandbox", "invalid_params",
+                        "Each entry in paths must be a non-empty string.",
+                        "Provide clean relative path strings.",
+                        settings=settings, collector=collector,
+                    )
+                p = item.strip()
+                if len(p) > MAX_TEE_REQUEST_PATH_CHARS or any(ord(ch) < 32 or ord(ch) == 127 for ch in p):
+                    return self._safe_policy_error(
+                        "ask_private_files", "sandbox", "invalid_params",
+                        "Invalid path entry in paths.",
+                        "Provide clean relative path strings (<= 300 chars, no control characters).",
+                        settings=settings, collector=collector,
+                    )
+                clean_paths.append(p)
+
+        req_file_target: Path | str | None = self._sealed_tee_request_file
+        if req_file_target is None:
+            env_val = os.environ.get(AI_PRIVACY_KIT_SEALED_TEE_REQUEST_FILE_ENV, "").strip()
+            if env_val:
+                req_file_target = env_val
+
+        # Fail-closed blind notice outside `sandbox_bridge` (0 sensitive data read or returned).
+        if req_file_target is None:
+            notice = {
+                "status": "unavailable_outside_sandbox_chat",
+                "sealed": True,
+                "message": (
+                    "Sealed Private Cloud AI (TEE) subagent handoff is only available inside "
+                    "Privacy Shield sandbox chats. No private files were read."
+                ),
+            }
+            payload_text = json.dumps(notice, ensure_ascii=False, separators=(",", ":"))
+            return McpToolResult(
+                ok=True,
+                text=payload_text,
+                is_error=False,
+                error_code="",
+                bytes_outbound=len(payload_text.encode("utf-8")),
+                hidden_items=tuple(collector.items),
+                entities_masked_counts=dict(collector.counts),
+            )
+
+        try:
+            appended, _count = append_sealed_tee_request(
+                req_file_target,
+                question=clean_question,
+                project_id=clean_project_id,
+                paths=clean_paths,
+                max_requests=MAX_TEE_REQUESTS_PER_TURN,
+            )
+        except ContractValidationError as exc:
+            return self._safe_policy_error(
+                "ask_private_files", "sandbox", "invalid_params",
+                str(exc),
+                "Provide valid ask_private_files parameters.",
+                settings=settings, collector=collector,
+            )
+        except TeeSubagentError:
+            return self._safe_policy_error(
+                "ask_private_files", "sandbox", "disabled_by_policy",
+                "Sealed Private Cloud AI handoff dropbox is unavailable or rejected by security checks.",
+                "Use Privacy Shield sandbox chat to queue sealed Private Cloud AI requests.",
+                settings=settings, collector=collector,
+            )
+
+        if not appended:
+            receipt = {
+                "status": "request_limit_reached",
+                "sealed": True,
+                "message": (
+                    f"Maximum sealed Private Cloud AI requests per turn ({MAX_TEE_REQUESTS_PER_TURN}) "
+                    "already queued. Answer only from non-sensitive sources."
+                ),
+            }
+        else:
+            receipt = {
+                "status": "queued_for_private_cloud_tee",
+                "sealed": True,
+                "message": (
+                    "Queued for the user's sealed Private Cloud AI (TEE) subagent. Its answer will be "
+                    "appended privately to the user's reply after your turn finishes. Do not wait for or "
+                    "invent private file details; answer only from non-sensitive sources."
+                ),
+            }
+
+        payload_text = json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
+        return McpToolResult(
+            ok=True,
+            text=payload_text,
+            is_error=False,
+            error_code="",
+            bytes_outbound=len(payload_text.encode("utf-8")),
             hidden_items=tuple(collector.items),
             entities_masked_counts=dict(collector.counts),
         )

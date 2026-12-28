@@ -838,6 +838,8 @@ def _build_boundary_prompt(
         "Personal names, emails, and secrets are masked or excluded; never ask the user to paste secrets or raw files. "
         "Use Privacy Shield Safe Tools (mcp__privacy_shield__read_image, read_document, web_search, web_fetch, propose_action) "
         f"for images, documents, public web lookups, and host actions.{table_hint} "
+        "If you encounter [STRICT_EXCLUDED] files or need private/sensitive local files checked for the user, "
+        "call mcp__privacy_shield__ask_private_files (it returns a blind receipt and appends the sealed Private Cloud AI answer directly to the user). "
         "If an operation is blocked by the sandbox boundary, stop and explain clearly instead of trying to bypass it."
     )
 
