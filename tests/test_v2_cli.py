@@ -5720,6 +5720,36 @@ class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
                 finally:
                     srv_def.shutdown()
 
+                # Non-127.0.0.1 bind host (::1) propagates to dashboard_base_url
+                cfg_v6 = v2_cli.V2RuntimeConfig(
+                    audit_ledger_path=ledger_path,
+                    control_settings_path=None,
+                    proxy_host="::1",
+                    proxy_port=8793,
+                )
+                srv_v6 = v2_cli.build_default_proxy_server(cfg_v6)
+                try:
+                    self.assertEqual(
+                        srv_v6._state.sandbox_chat_handler.dashboard_base_url,
+                        "http://[::1]:8793",
+                    )
+                finally:
+                    srv_v6.shutdown()
+
+                rc_v6, out_v6, err_v6 = _run_cli([
+                    "serve",
+                    "--host", "::1",
+                    "--port", "8795",
+                    "--audit-log", str(ledger_path),
+                    "--settings-path", ":memory:",
+                    "--check-only",
+                    "--json",
+                ])
+                self.assertEqual(rc_v6, 0, err_v6)
+                sum_v6 = json.loads(out_v6)
+                self.assertEqual(sum_v6["host"], "::1")
+                self.assertEqual(sum_v6["dashboard_base_url"], "http://[::1]:8795")
+
                 # 3. `serve --check-only --json` CLI flags & env propagation
                 rc_flg, out_flg, err_flg = _run_cli([
                     "serve",
@@ -5807,6 +5837,38 @@ class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
                 svc_env_content = json.loads(out_svc_env)["content"]
                 self.assertIn("--public-url", svc_env_content)
                 self.assertIn("https://env-host.tailnet.example:8445", svc_env_content)
+
+                # Programmatic V2RuntimeConfig(public_url=None) ignores ambient AI_PRIVACY_KIT_PUBLIC_URL
+                cfg_prog = v2_cli.V2RuntimeConfig(
+                    audit_ledger_path=ledger_path,
+                    control_settings_path=None,
+                    proxy_host="::1",
+                    proxy_port=8794,
+                    public_url=None,
+                )
+                srv_prog = v2_cli.build_default_proxy_server(cfg_prog)
+                try:
+                    self.assertEqual(
+                        srv_prog._state.sandbox_chat_handler.dashboard_base_url,
+                        "http://[::1]:8794",
+                    )
+                finally:
+                    srv_prog.shutdown()
+
+                cfg_prog_zero = v2_cli.V2RuntimeConfig(
+                    audit_ledger_path=ledger_path,
+                    control_settings_path=None,
+                    proxy_port=0,
+                    public_url=None,
+                )
+                srv_prog_zero = v2_cli.build_default_proxy_server(cfg_prog_zero)
+                try:
+                    self.assertEqual(
+                        srv_prog_zero._state.sandbox_chat_handler.dashboard_base_url,
+                        f"http://127.0.0.1:{v2_cli.DEFAULT_PROXY_PORT}",
+                    )
+                finally:
+                    srv_prog_zero.shutdown()
 
 
 if __name__ == "__main__":

@@ -301,6 +301,7 @@ from .document_reader import (
     read_file_bytes_nofollow,
 )
 from .egress import (
+    AI_PRIVACY_KIT_PUBLIC_URL_ENV,
     DEFAULT_HTTP_TIMEOUT_S,
     NoRedirectHandler,
     Reservation,
@@ -308,7 +309,9 @@ from .egress import (
     SpendReservation,
     build_safe_opener,
     enforce_local_fallback_policy,
+    normalize_public_dashboard_url,
     post_local_json,
+    resolve_dashboard_base_url,
     resolve_local_endpoint,
     validate_egress_url,
     validate_local_endpoint_url,
@@ -525,7 +528,6 @@ from .privacy_mcp import (
 from .sandbox_bridge import (
     AI_PRIVACY_KIT_ANTIGRAVITY_BIN_ENV,
     AI_PRIVACY_KIT_MCP_COMMAND_ENV,
-    AI_PRIVACY_KIT_PUBLIC_URL_ENV,
     SANDBOX_BRIDGE_MODELS,
     SANDBOX_BRIDGE_SCHEMA_VERSION,
     SANDBOX_REASONING_EFFORTS,
@@ -541,9 +543,7 @@ from .sandbox_bridge import (
     extract_reasoning_effort,
     is_sandbox_bridge_model,
     list_sandbox_bridge_models,
-    normalize_public_dashboard_url,
     resolve_bridge_mcp_command,
-    resolve_dashboard_base_url,
     resolve_sandbox_bridge_model,
     strip_airlock_model_prefix,
     validate_custom_mcp_command,

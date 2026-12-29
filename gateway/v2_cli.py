@@ -96,9 +96,12 @@ from .core.control_center import (
     is_pseudonym_encryption_available,
 )
 from .core.egress import (
+    AI_PRIVACY_KIT_PUBLIC_URL_ENV,
     SpendGuard,
     build_safe_opener,
     enforce_local_fallback_policy,
+    normalize_public_dashboard_url,
+    resolve_dashboard_base_url,
     validate_egress_url,
 )
 from .core.gliner_learner import (
@@ -156,12 +159,7 @@ from .core.proxy import (
     normalize_control_cors_origins,
 )
 from .core.router import PrivacyRouter, TierAvailability
-from .core.sandbox_bridge import (
-    AI_PRIVACY_KIT_PUBLIC_URL_ENV,
-    build_default_sandbox_chat_handler,
-    normalize_public_dashboard_url,
-    resolve_dashboard_base_url,
-)
+from .core.sandbox_bridge import build_default_sandbox_chat_handler
 from .core.schema_exec import execute_restricted_sqlite, extract_sanitized_schema, load_tabular_bytes
 from .core.telemetry import AuditLedger, TelemetrySecurityError, open_parent_dir_nofollow, reject_symlinks
 
@@ -1082,11 +1080,6 @@ def build_default_proxy_server(
     eff_dashboard_port = (
         resolved_proxy_cfg.port if resolved_proxy_cfg.port > 0 else DEFAULT_PROXY_PORT
     )
-    eff_dashboard_base_url = resolve_dashboard_base_url(
-        public_url=cfg.public_url,
-        allowed_host_headers=resolved_proxy_cfg.allowed_host_headers,
-        dashboard_port=eff_dashboard_port,
-    )
     resolved_sandbox_handler = (
         sandbox_chat_handler
         if sandbox_chat_handler is not None
@@ -1097,7 +1090,7 @@ def build_default_proxy_server(
             audit_log_path=resolved_proxy_cfg.audit_ledger_path or cfg.audit_ledger_path,
             image_policy_mode=resolved_proxy_cfg.image_policy_mode,
             dashboard_port=eff_dashboard_port,
-            dashboard_base_url=eff_dashboard_base_url,
+            dashboard_base_url=cfg.public_url,
         )
     )
     resolved_gliner_status_provider = (
@@ -1140,12 +1133,15 @@ def build_default_proxy_server(
         desktop_permission_request_fn=desktop_permission_request_fn,
         sandbox_chat_handler=resolved_sandbox_handler,
     )
-    if sandbox_chat_handler is None and resolved_proxy_cfg.port == 0 and server.port > 0:
-        resolved_sandbox_handler.dashboard_port = server.port
+    if sandbox_chat_handler is None:
+        eff_port = server.port if server.port > 0 else DEFAULT_PROXY_PORT
+        resolved_sandbox_handler.dashboard_port = eff_port
         resolved_sandbox_handler.dashboard_base_url = resolve_dashboard_base_url(
             public_url=cfg.public_url,
             allowed_host_headers=resolved_proxy_cfg.allowed_host_headers,
-            dashboard_port=server.port,
+            dashboard_host=server.host,
+            dashboard_port=eff_port,
+            env={},
         )
     return server
 
@@ -2749,11 +2745,7 @@ def _run_serve(args: argparse.Namespace) -> int:
         "auth_required": server.auth_required,
         "allowed_host_headers": list(proxy_cfg.allowed_host_headers),
         "public_url": runtime_cfg.public_url,
-        "dashboard_base_url": resolve_dashboard_base_url(
-            public_url=runtime_cfg.public_url,
-            allowed_host_headers=proxy_cfg.allowed_host_headers,
-            dashboard_port=server.port if server.port > 0 else DEFAULT_PROXY_PORT,
-        ),
+        "dashboard_base_url": server._state.sandbox_chat_handler.dashboard_base_url,
         "control_cors_allowed_origins": list(proxy_cfg.control_cors_allowed_origins),
         "control_cors_allow_tokenless_desktop": proxy_cfg.control_cors_allow_tokenless_desktop,
         "local_available": server._state.availability.local_available,

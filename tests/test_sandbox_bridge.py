@@ -2488,6 +2488,20 @@ class PublicDashboardUrlAndProposalDeepLinkTests(unittest.TestCase):
             normalize_public_dashboard_url("https://demo-host.tailnet.example"),
             "https://demo-host.tailnet.example",
         )
+        self.assertEqual(
+            normalize_public_dashboard_url("https://demo-host.tailnet.example/v1.0_beta~test-1/"),
+            "https://demo-host.tailnet.example/v1.0_beta~test-1",
+        )
+
+        # Canonical implementation lives in gateway.core.egress and is re-exported cleanly
+        import gateway.core as core_pkg
+        import gateway.core.egress as egress_mod
+
+        self.assertIs(egress_mod.normalize_public_dashboard_url, normalize_public_dashboard_url)
+        self.assertIs(egress_mod.resolve_dashboard_base_url, resolve_dashboard_base_url)
+        self.assertIs(core_pkg.normalize_public_dashboard_url, normalize_public_dashboard_url)
+        self.assertIs(core_pkg.resolve_dashboard_base_url, resolve_dashboard_base_url)
+        self.assertEqual(egress_mod.AI_PRIVACY_KIT_PUBLIC_URL_ENV, AI_PRIVACY_KIT_PUBLIC_URL_ENV)
 
         invalid_urls: tuple[Any, ...] = (
             "",
@@ -2515,6 +2529,19 @@ class PublicDashboardUrlAndProposalDeepLinkTests(unittest.TestCase):
             "https://demo-host.tailnet.example:8445/..",
             "https://demo-host.tailnet.example:8445/.",
             "https://demo-host.tailnet.example:8445/%2e%2e/secret",
+            "https://demo.example/<script>alert(1)</script>",
+            "https://demo.example/foo)bar",
+            "https://demo.example/foo(bar",
+            "https://demo.example/foo[bar]",
+            "https://demo.example/foo;bar",
+            "https://demo.example/foo$bar",
+            'https://demo.example/foo"bar',
+            "https://demo.example/foo'bar",
+            "https://demo.example/foo`bar",
+            "https://demo.example/%20",
+            "https://demo.example/%3f",
+            "https://demo.example/%23",
+            "https://demo.example/%252e%252e/etc",
             "https://demo-host.tailnet.example:8445//double",
             "https://demo-host.tailnet.example:8445\\evil",
             "https://demo-host.tailnet.example:",
@@ -2759,11 +2786,57 @@ class PublicDashboardUrlAndProposalDeepLinkTests(unittest.TestCase):
                 local_text,
             )
 
-            # 4. Invalid dashboard_base_url fails closed at construction time
+            # 4. Invalid dashboard_base_url or env AI_PRIVACY_KIT_PUBLIC_URL fails closed eagerly
             with self.assertRaises(ContractValidationError):
                 SandboxBridgeHandler(dashboard_base_url="javascript:alert(1)")
             with self.assertRaises(ContractValidationError):
                 build_default_sandbox_chat_handler(dashboard_base_url="https://demo.example/#frag")
+            with self.assertRaises(ContractValidationError):
+                SandboxBridgeHandler(env={AI_PRIVACY_KIT_PUBLIC_URL_ENV: "javascript:alert(1)"})
+
+            # 5. Ambient invalid AI_PRIVACY_KIT_PUBLIC_URL fails fast BEFORE launching CLI subprocess
+            popen_calls: list[list[str]] = []
+
+            def _should_not_spawn(argv: list[str], **kw: Any) -> _FakePopen:
+                popen_calls.append(list(argv))
+                raise AssertionError("CLI subprocess must not spawn on invalid public URL")
+
+            handler_ambient = SandboxBridgeHandler(
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+                audit_log_path=root / "audit.jsonl",
+                platform_name="darwin",
+                sandbox_exec_path=str(fake_seatbelt),
+                home_dir=root / "home",
+                env=None,
+                which_fn=lambda name: f"/usr/local/bin/{name}",
+                popen_fn=_should_not_spawn,
+                session_base_dir=root / "sessions",
+            )
+            with mock.patch.dict(
+                os.environ,
+                {AI_PRIVACY_KIT_PUBLIC_URL_ENV: "https://demo.example/<script>alert(1)</script>"},
+                clear=False,
+            ):
+                with self.assertRaises(SandboxBridgeError) as ctx_bad_env:
+                    handler_ambient.handle_chat_completion(
+                        {"model": "sandbox-airlock-opus", "messages": [{"role": "user", "content": "Hello"}]},
+                        settings=ControlCenterSettings(sandbox_allow_edits=True),
+                    )
+            self.assertEqual(ctx_bad_env.exception.http_status, 400)
+            self.assertEqual(ctx_bad_env.exception.error_code, "invalid_public_url")
+            self.assertEqual(popen_calls, [])
+
+            # Mutated invalid dashboard_base_url also fails fast BEFORE launching CLI subprocess
+            handler_ambient.dashboard_base_url = "https://demo.example/%252e%252e/etc"
+            with self.assertRaises(SandboxBridgeError) as ctx_bad_mut:
+                handler_ambient.handle_chat_completion(
+                    {"model": "sandbox-airlock-opus", "messages": [{"role": "user", "content": "Hello"}]},
+                    settings=ControlCenterSettings(sandbox_allow_edits=True),
+                )
+            self.assertEqual(ctx_bad_mut.exception.http_status, 400)
+            self.assertEqual(ctx_bad_mut.exception.error_code, "invalid_public_url")
+            self.assertEqual(popen_calls, [])
 
 
 if __name__ == "__main__":

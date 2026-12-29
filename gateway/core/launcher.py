@@ -31,9 +31,8 @@ import urllib.error
 import urllib.request
 
 from .contracts import ContractValidationError, CoreGatewayError
-from .egress import build_safe_opener
+from .egress import build_safe_opener, normalize_public_dashboard_url
 from .proxy import normalize_allowed_host_headers, normalize_control_cors_origins
-from .sandbox_bridge import normalize_public_dashboard_url
 from .telemetry import (
     TelemetrySecurityError,
     open_parent_dir_nofollow,
@@ -592,15 +591,12 @@ def _append_serve_opt_in_args(
     clean_cors_origins = normalize_control_cors_origins(control_cors_allowed_origins)
     if not isinstance(control_cors_allow_tokenless_desktop, bool):
         raise ContractValidationError("control_cors_allow_tokenless_desktop must be a bool.")
-    clean_public_url = (
-        normalize_public_dashboard_url(public_url) if public_url is not None else None
-    )
 
     out = list(args)
     for allowed_host in clean_allowed_hosts:
         out.extend(["--allowed-host", allowed_host])
-    if clean_public_url is not None:
-        out.extend(["--public-url", clean_public_url])
+    if public_url is not None:
+        out.extend(["--public-url", public_url])
     for cors_origin in clean_cors_origins:
         out.extend(["--control-cors-origin", cors_origin])
     if control_cors_allow_tokenless_desktop:
@@ -1101,9 +1097,6 @@ def install_background_service(
     clean_cors_origins = normalize_control_cors_origins(control_cors_allowed_origins)
     if not isinstance(control_cors_allow_tokenless_desktop, bool):
         raise ContractValidationError("control_cors_allow_tokenless_desktop must be a bool.")
-    clean_public_url = (
-        normalize_public_dashboard_url(public_url) if public_url is not None else None
-    )
     if health_probe_fn is not None and not callable(health_probe_fn):
         raise ContractValidationError("health_probe_fn must be callable or None.")
     if conflict_probe_fn is not None and not callable(conflict_probe_fn):
@@ -1133,7 +1126,7 @@ def install_background_service(
             allowed_host_headers=clean_allowed_hosts,
             control_cors_allowed_origins=clean_cors_origins,
             control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
-            public_url=clean_public_url,
+            public_url=public_url,
             path_entries=path_entries,
             mcp_command=validated_mcp_command,
         )
@@ -1152,7 +1145,7 @@ def install_background_service(
             allowed_host_headers=clean_allowed_hosts,
             control_cors_allowed_origins=clean_cors_origins,
             control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
-            public_url=clean_public_url,
+            public_url=public_url,
             path_entries=path_entries,
             mcp_command=validated_mcp_command,
         )
