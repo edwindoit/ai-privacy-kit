@@ -1863,6 +1863,8 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .g.o { opacity: .6; } .g.w { stroke-width: 2.2; }
 .ln { fill: none; stroke: var(--wire); stroke-width: 1.35; } .wire { pointer-events: none; }
 .wire.now .ln { stroke: var(--muted); stroke-width: 1.5; } .arch .wire.now .e { fill: var(--text); }
+/* A line inside a box of the map that has its own link. */
+.pend { fill: transparent; } .node:hover .pend { fill: var(--surface-2); } .node:focus-visible .pend { stroke: var(--text); stroke-width: 2; }
 .mk-dim { fill: var(--edge); } .mk-now { fill: var(--muted); }
 .node { cursor: pointer; outline: none; }
 .node:hover .bx, .node:hover .frame { stroke: var(--edge); }
@@ -1995,6 +1997,16 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .ret-d > summary, .ret-more > summary { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; cursor: pointer; list-style: none; font-size: 13px; font-weight: 600; color: var(--muted); } .ret-d > summary:hover, .ret-more > summary:hover { color: var(--text); }
 .ret-d { margin-left: 27px; } .ret-d ul { display: grid; gap: 5px; margin: 1px 0 4px; padding: 0; list-style: none; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; } .ret-more { padding: 5px 0; border-top: 1px solid var(--line); }
 .ret-u { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; } .ret-u > .note { flex: 1 1 200px; } .mini.ret-m { align-items: center; margin-top: 14px; padding-top: 11px; border-top: 1px solid var(--line); } .ret-m .btn-quiet, #retention .btn-quiet { margin-left: auto; } .btn-quiet.sm { min-height: 26px; padding: 2px 9px; font-size: 12.5px; }
+
+/* Pending edits: one bordered card for each edit. Green and red mark only the changed lines of a diff. */
+.ed { margin-top: 9px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); } .ed.hit { border-color: var(--text); } #proposals .btn-quiet { margin-left: auto; } #proposals .banner { margin-top: 9px; }
+.ed-h, .ed-fh { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; font-size: 13px; color: var(--muted); } .ed-h { min-height: 44px; padding: 7px 8px 7px 13px; } .ed-h > code { font-weight: 650; color: var(--text); } .ed-n { font-variant-numeric: tabular-nums; }
+.ed-b { padding: 3px 13px 13px; border-top: 1px solid var(--line); } .ed-f { margin-top: 10px; } .ed-fh > code { color: var(--text); }
+.ed-l { display: grid; gap: 5px; margin-top: 6px; padding: 0; list-style: none; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; } .ed-l b { font-weight: 650; color: var(--text); } .ed-l > li > code { display: block; }
+.ed-w { margin-top: 10px; padding: 10px 12px 11px; border-radius: 8px; background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--wire); font-size: 13px; overflow-wrap: anywhere; } .ed-w > .d { margin-top: 3px; }
+.diff { max-height: 420px; margin: 6px 0 0; padding: 7px 0; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); font-family: var(--mono); font-size: 12.3px; line-height: 1.55; white-space: pre; tab-size: 4; }
+.diff span { display: block; width: max-content; min-width: 100%; padding: 0 12px; }
+.diff .add { background: color-mix(in srgb, var(--green-dot) 14%, transparent); } .diff .del { background: color-mix(in srgb, var(--danger) 12%, transparent); } .diff .hunk { color: var(--faint); }
 
 /* Agents */
 .ag { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 3px 12px; align-items: center; padding-block: 10px; } .ag .cmds { grid-column: 2 / -1; margin-top: 3px; } .ag h4 { font-size: 14px; font-weight: 650; }
@@ -2137,6 +2149,8 @@ _DASHBOARD_JS = r"""
   // View state. `folders` and `files` hold what the gateway told us; everything else is only about this page.
   var folders = { state: LIVE ? "loading" : "ready", items: [], error: "" };
   var files = Object.create(null), work = Object.create(null), diags = Object.create(null);
+  // `edits` holds the edits that wait for you. `want` is the edit that a link asked for, or `*` for the first one. `open` is what you opened or closed.
+  var edits = { state: LIVE ? "loading" : "ready", items: LIVE ? [] : list(obj(D.demo_lists).proposals).filter(isEdit), error: "", want: "", open: Object.create(null), work: Object.create(null), blocks: Object.create(null), done: null };
   var feed = { state: LIVE ? "loading" : "ready", threads: [], error: "" };
   var U = { tab: "config", spy: 1, modal: false, guide: "", adding: "", filter: "all", copied: "", errors: Object.create(null), busy: Object.create(null), prompt: false, tools: false, skip: false, agent: "t3", notice: "", bug: null, touched: false, tee: "", teeShut: false, probed: false, perm: "" };
 
@@ -2509,8 +2523,97 @@ _DASHBOARD_JS = r"""
   }
   function scanOn() { return cfg("reconciler_review_mode") !== "off"; }
   function scanModel() { return ready("chat") ? "Instant local risk rules and `" + modelName("chat") + "` check each edit." : "Instant local risk rules work now. The model scan joins when Local AI runs."; }
+  // Pending edits. The names, the diffs and the findings come from an AI or from your files, so each of them is plain, escaped text here.
+  function isEdit(p) { return Boolean(p) && typeof p === "object" && typeof p.proposal_id === "string" && /^prop_[A-Za-z0-9_-]{1,64}$/.test(p.proposal_id); }
+  function editBy(id) { return edits.items.filter(function (p) { return p.proposal_id === id; })[0]; }
+  function editFiles(p) { return list(p.files).filter(function (f) { return f && typeof f === "object"; }); }
+  function editDirs(p) { var ids = texts(p.project_ids); return ids.length ? ids : texts([p.project_id]); }
+  function editOpen(p, i) { return has(edits.open, p.proposal_id) ? edits.open[p.proposal_id] : edits.items.length === 1 || edits.want === p.proposal_id || (edits.want === "*" && i === 0); }
+  // A warning belongs to the version of the edit that was checked. The agent can stage a new version under the same name.
+  function editSig(p) { return JSON.stringify([p.created_at, p.files]); }
+  function waitingText(n) { return plural(n, "edit", "edits") + " waiting"; }
+  function changed(add, del) { return '<span class="ed-n">+' + num(add).toLocaleString("en-US") + " / \u2212" + num(del).toLocaleString("en-US") + "</span>"; }
+  var CONFLICTS = {
+    real_file_modified_since_sync: "Your own file changed after the AI got its copy.", real_file_modified_since_staging: "Your own file changed after the AI made this edit.",
+    real_file_deleted_since_sync: "Your own file was deleted after the AI got its copy.", real_file_deleted_since_staging: "Your own file was deleted after the AI made this edit.",
+    real_file_created_since_staging: "You now have a file with this name.", unresolved_placeholders: "A stand-in could not be changed back to the real value.", strict_excluded_file: "This is a Sensitive file, so the edit stays blocked."
+  };
+  function risk(p) {
+    if (!p.diff_risk || typeof p.diff_risk !== "object") return badge("off", "Not scanned");
+    var r = p.diff_risk, flags = list(r.flags), high = r.risk_level === "high" || flags.some(function (f) { return obj(f).severity === "high"; });
+    return high ? badge("ask", "High risk") : r.risk_level === "medium" || flags.length ? badge("part", "Medium risk") : badge("good", "Clean", "check");
+  }
+  // One list for the instant risk rules (`title`, `detail`) and for the local model (`summary`, `suggestion`).
+  function findingList(items) {
+    var rows = list(items).filter(function (f) { return f && typeof f === "object"; }).map(function (f) {
+      var level = lookup({ high: ["orange", "High"], blocker: ["orange", "Blocker"], medium: ["yellow", "Medium"], warning: ["yellow", "Warning"] }, f.severity, ["idle", "Note"]);
+      var at = f.path ? f.path + (num(f.line) ? ":" + num(f.line) : "") : "", more = f.detail || f.suggestion;
+      return "<li>" + lv(level[0], level[1]) + " <b>" + rich(shownText(f.title || f.summary || f.code)) + "</b>" + (at ? " \u00b7 " + escHtml(shownText(at)) : "") + (more ? "<div>" + rich(shownText(more)) + "</div>" : "") + (f.snippet ? "<code>" + escHtml(shownText(f.snippet)) + "</code>" : "") + "</li>";
+    });
+    return rows.length ? '<ul class="ed-l">' + rows.join("") + "</ul>" : "";
+  }
+  function plainList(items) { var rows = texts(items); return rows.length ? '<ul class="ed-l">' + rows.map(function (t) { return "<li>" + escHtml(shownText(plain(t))) + "</li>"; }).join("") + "</ul>" : ""; }
+  function fileList(title, items) { var rows = texts(items); return rows.length ? '<div class="d"><b>' + title + "</b> " + rows.map(function (f) { return "<code>" + escHtml(shownText(f)) + "</code>"; }).join(", ") + "</div>" : ""; }
+  // Marks that turn the reading direction can make a line look different from what it is, so they show as their code.
+  function shownText(s) { return String(s === undefined || s === null ? "" : s).replace(/[\u202a-\u202e\u2066-\u2069]/g, function (c) { return "<U+" + c.charCodeAt(0).toString(16).toUpperCase() + ">"; }); }
+  function diffBox(f) {
+    var text = typeof f.unified_diff === "string" ? f.unified_diff : "", hunk = false, seen = 0, all = num(f.added_lines) + num(f.removed_lines);
+    if (!text) return '<div class="d gap">There is no text diff for this file.</div>';
+    var lines = text.replace(/\n$/, "").split("\n").map(function (l) {
+      var cls = "", c = l.charAt(0);
+      if (/^@@/.test(l)) { hunk = true; cls = "hunk"; }
+      else if (!hunk && /^(---|\+\+\+)/.test(l)) cls = "hunk";
+      else if (c === "+" || c === "-") { seen += 1; cls = c === "+" ? "add" : "del"; }
+      return "<span" + (cls ? ' class="' + cls + '"' : "") + ">" + (escHtml(shownText(l)) || " ") + "</span>";
+    });
+    return '<pre class="diff" tabindex="0" role="region" aria-label="Changes in ' + escHtml(f.relpath) + '">' + lines.join("") + "</pre>" + (seen < all ? note("ask", "warn", "This diff is cut off. It shows " + seen.toLocaleString("en-US") + " of " + plural(all, "changed line", "changed lines") + ", but **Apply** uses the full edit.") : "");
+  }
+  function fileBlock(f) {
+    var why = typeof f.conflict_reason === "string" ? f.conflict_reason : "";
+    return '<div class="ed-f"><div class="ed-fh"><code>' + escHtml(shownText(f.relpath)) + "</code>" + badge("main", lookup({ added: "Added", modified: "Modified", deleted: "Deleted" }, f.action, "Changed")) + changed(f.added_lines, f.removed_lines) + (f.has_conflict === true ? badge("ask", "Conflict") : "") + "</div>" +
+      (f.has_conflict === true ? '<div class="d gap">' + escHtml(lookup(CONFLICTS, why, why || "This edit does not fit your own file.")) + "</div>" : "") + diffBox(f) + "</div>";
+  }
+  // What the local model said about an edit. Its short list and its findings can both be there.
+  function reviewText(r) {
+    r = obj(r);
+    return (r.summary ? '<div class="d">' + escHtml(shownText(plain(r.summary))) + "</div>" : "") + (r.error ? '<div class="d">' + escHtml(shownText(r.error)) + "</div>" : "") + findingList(r.findings) + plainList(r.spotlight_bullets);
+  }
+  function reviewBox(p) {
+    var r = obj(p.review_summary), said = reviewText(Object.assign({ spotlight_bullets: p.spotlight_bullets }, r));
+    if (p.ai_reviewed === true) return '<div class="gap"><div class="ttl"><h4>Local AI review</h4>' + (r.verdict === "clean" ? badge("good", "Clean", "check") : r.verdict === "warnings" ? badge("part", "Warnings") : badge("ask", "Blocked")) + "</div>" + said + "</div>";
+    return '<div class="d gap">' + rich(scanOn() ? "The local model has not reviewed this edit yet. **Apply** scans it first." : "The model scan is off. Only the instant risk rules checked this edit.") + "</div>" + said;
+  }
+  function blockBox(b) {
+    var d = b.data, r = obj(d.review_result), byScan = d.blocked_by_review === true, strict = texts(d.strict_blocked_files).length > 0;
+    var body = (byScan ? reviewText(r) + (r.not_ai_reviewed === true ? '<div class="d">The local model did not finish a review of this edit.</div>' : "") : "") +
+      fileList("Not applied, because of a conflict:", d.conflict_files) + fileList("Sensitive, so always blocked:", d.strict_blocked_files) + fileList("Already applied:", texts(d.applied_files).concat(texts(d.deleted_files))) + plainList(d.warnings);
+    return '<div class="ed-w" role="alert"><div class="ttl">' + badge("ask", byScan ? "The safety scan stopped this edit" : "This edit was not fully applied") + "</div>" + (body || '<div class="d">' + escHtml(shownText(b.text)) + "</div>") +
+      '<div class="d">' + (byScan ? "<b>Apply anyway</b> ignores this warning. It also replaces your own file when there is a conflict." : "<b>Apply anyway</b> replaces your own version of the files with a conflict.") + (strict ? " Sensitive files stay blocked, also then." : "") + "</div></div>";
+  }
+  function editCard(p, i) {
+    var id = p.proposal_id, files = editFiles(p), open = editOpen(p, i), job = edits.work[id], off = !LIVE || job ? " disabled" : "", block = edits.blocks[id];
+    function total(key) { return files.reduce(function (n, f) { return n + num(f[key]); }, 0); }
+    var head = '<div class="ed-h"><code>' + escHtml(id) + "</code>" + editDirs(p).map(function (d) { return badge("main", d); }).join("") + "<span>" + plural(files.length, "file", "files") + "</span>" + changed(total("added_lines"), total("removed_lines")) + (ago(p.created_at) ? "<span>" + escHtml(ago(p.created_at)) + "</span>" : "") + risk(p) +
+      '<button type="button" class="btn-quiet sm"' + act("edit", id) + ' aria-expanded="' + open + '" aria-label="' + (open ? "Hide" : "Inspect") + " diff of " + escHtml(id) + '">' + (open ? "Hide diff" : "Inspect diff") + "</button></div>";
+    if (!open) return '<div class="ed' + (edits.want === id ? " hit" : "") + '" data-key="ed-' + escHtml(id) + '">' + head + (job ? '<div class="ed-b"><div class="d gap" role="status">' + (job === "reject" ? "Discarding\u2026" : "Applying\u2026") + "</div></div>" : "") + "</div>";
+    var flags = findingList(obj(p.diff_risk).flags);
+    return '<div class="ed' + (edits.want === id ? " hit" : "") + '" data-key="ed-' + escHtml(id) + '">' + head + '<div class="ed-b">' + (flags ? '<div class="gap"><h4>Instant risk rules</h4>' + flags + "</div>" : "") + (block ? "" : reviewBox(p)) + files.map(fileBlock).join("") + (block ? blockBox(block) : "") + errorOf("edit:" + id) +
+      '<div class="cmds gap"><button type="button" class="btn-agent"' + act("apply", id) + off + ">" + (job === "apply" ? "Scanning &amp; applying\u2026" : "Apply") + "</button>" + (block ? '<button type="button" class="btn"' + act("force", id) + off + ">" + (job === "force" ? "Applying\u2026" : "Apply anyway") + "</button>" : "") +
+      '<button type="button" class="btn"' + act("discard", id) + off + ">" + (job === "reject" ? "Discarding\u2026" : "Discard") + "</button></div></div></div>";
+  }
+  function pendingEdits() {
+    var n = edits.items.length, copy = !LIVE && !D.demo_lists, lost = edits.state === "ready" && /^prop_/.test(edits.want) && !editBy(edits.want);
+    var status = n ? lv("yellow", n.toLocaleString("en-US") + " waiting") : edits.state === "loading" ? lv("yellow", "Loading") : edits.state === "error" ? lv("orange", "Not loaded") : lv("idle", copy ? "Not in this copy" : "None waiting");
+    return '<div class="row" id="proposals" role="group" aria-labelledby="prop-t"><div class="full"><div class="ttl">' + ic("note") + '<h3 id="prop-t" tabindex="-1">Pending edits</h3>' + status + '<button type="button" class="btn-quiet sm"' + act("reload-edits") + (!LIVE || U.busy.edits ? " disabled" : "") + ">" + (U.busy.edits ? "Refreshing\u2026" : "Refresh") + "</button></div>" +
+      '<div class="d">' + (copy ? "A shared copy does not show the edits that wait for you." : n ? "Read the changes, then apply or discard them. Your real files stay the same until then." : "When your AI prepares an edit, it waits here for you.") + "</div>" +
+      (edits.done ? '<div class="banner" role="status"><span>' + escHtml(edits.done.text) + "</span>" + (edits.done.more.length ? '<div class="full">' + plainList(edits.done.more) + "</div>" : "") + "</div>" : "") +
+      (edits.state === "error" ? '<div role="alert">' + note("ask", "warn", edits.error) + "</div>" : "") +
+      (lost && !copy ? note("", "note", "`" + edits.want + "` does not wait here anymore. It was applied, discarded, or it expired.") : "") +
+      edits.items.map(editCard).join("") + (!LIVE && n ? note("", "shield", "These are examples, so you cannot apply or discard them.") : "") + "</div></div>";
+  }
   function stage5() {
     return row({ ico: "loop", t: "Review & Apply", ctl: cfg("sandbox_allow_edits") === false ? badge("off", "Paused: no edits") : badge("good", "Always on", "lock"), d: "Your AI edits a safe copy first. You approve before real files change\u2014edits are never auto-applied." }) +
+      pendingEdits() +
       row({ ico: "check", cls: "stackable", t: "Safety scan before you apply", ctl: seg("Safety scan before you apply", "scan", scanOn() ? "on" : "off", [["off", "Off", "off"], ["on", "On (Recommended)"]]), full: '<div class="d">Before you approve edits, ' + THIS_MAC + ' automatically scans for hidden prompt injections\u2014such as secret grabs, unexpected uploads, or edits outside your request. Instant local risk rules always run, even if no local model is running.</div><div class="tool-p gap">' + pill("chat", "s5") + "</div>" + guide("chat", "s5") + (scanOn() ? "" : note("ask", "warn", "The model scan is off. Only the instant risk rules check your edits.")) });
   }
 
@@ -2614,7 +2717,7 @@ _DASHBOARD_JS = r"""
       return '<g class="wire' + (hot ? " now" : "") + '"><path class="ln" d="' + d + '" marker-end="' + m + '"' + (both ? ' marker-start="' + m + '"' : "") + "></path>" + (t ? T(t[0], t[1], "e", t[2], t[3]) : "") + (b ? '<circle class="nb" cx="' + b[0] + '" cy="' + b[1] + '" r="10"></circle>' + G(b[2], b[0] - 6.5, b[1] - 6.5, 13, "w") : "") + "</g>";
     }
     var on = folders.items.map(function (m) { return m.project_id; }), dirs = !on.length ? "no folders yet" : on.length > 2 ? on[0] + ", + " + (on.length - 1) + " more" : on.join(", ");
-    var ok = privReady(), tee = privMode() === "tee" && ok, lane = route(), words = terms("custom_strip_terms").length, edits = cfg("sandbox_allow_edits") !== false;
+    var ok = privReady(), tee = privMode() === "tee" && ok, lane = route(), words = terms("custom_strip_terms").length, canEdit = cfg("sandbox_allow_edits") !== false, held5 = edits.items.length;
     var web = lookup({ off: "off", confirm_first: "ask each time", auto_minimize: "auto" }, toolNow(TOOLS[0]), "off");
     var where = !ok ? "Wait " + ON_HOST : tee ? "Private Cloud AI" : "Local AI only", masked = !autoMask() ? "names plain" : finds() ? "names masked" : "labeled names masked";
     function hand(i, name) { var m = missing(TOOLS[i])[0]; return toolNow(TOOLS[i]) === "off" ? name + ": off" : !m ? ["green", name + ": live"] : ["orange", name + (m === "perm" ? ": needs OK" : ": needs setup")]; }
@@ -2634,10 +2737,11 @@ _DASHBOARD_JS = r"""
         R([20, 306, 380, 110], "jail", 12) + G("box", 54, 313, 16, "b") + T(75, 326, "j", "Full Sandbox, offline") + T(236, 326, "x", "\u2715 internet") + B([30, 338, 196, 66], "term", "Your AI agent", ["works on a masked copy", cfg("sandbox_allow_subagents") !== false ? "subagents allowed" : "no subagents"], 0) + N(4, [20, 306]) +
         B([20, 456, 96, 56], "user", "You", ["your prompt"], 0) + B([164, 456, 236, 84], "gate", "Final Outbound Guard", ["last check " + ON_HOST, "blocks any surviving secret", "always on"], 0) + out) +
       node(3, count + " of " + TOOLS.length + " on", B([238, 74, 162, 104], "plug", "Safe Tools", [], 3) + T(390, 96, "s", waiting ? count - waiting + " ready" : count + " on", "end") + TOOLS.map(function (t, i) { return G(t.ico, 250 + i * 24, 103, 18, toolNow(t) === "off" || missing(t).length ? "o" : "m"); }).join("") + T(250, 139, "s", "Web: " + web) + L(250, 154, hand(4, "Browser")) + L(250, 169, hand(5, "Desktop")) + B([236, 338, 154, 66], "plug", "Tool results", ["local or logged-out,", "then masked"], 0)) +
-      node(5, "Safety scan " + (scanOn() ? "on" : "off"), B([20, 208, 170, 70], "loop", "Review & Apply", edits ? ["you approve first", "safety scan: " + (scanOn() ? "On" : "Off")] : ["read-only mode", "no edits"], 5)) + front +
+      node(5, "Safety scan " + (scanOn() ? "on" : "off") + (held5 ? ". " + waitingText(held5) : ""), B([20, 208, 170, 70], "loop", "Review & Apply", [held5 ? "" : canEdit ? "you approve first" : "read-only mode", canEdit ? "safety scan: " + (scanOn() ? "On" : "Off") : held5 ? "read-only mode" : "no edits"], 5)) +
+      (held5 ? spot(5, act("proposals"), "Go to pending edits in stage 5. " + waitingText(held5), R([27, 237, 156, 17], "pend", 5) + L(32, 249, ["yellow", waitingText(held5)])) : "") + front +
       T(20, 539, "s", "Outside " + THIS_MAC) +
       wire("copy", "M208 178V335", [224, 232, "masked copy"], [208, 228, "shield"]) + wire("conn", "M350 178V335", [334, 264, "masked", "end"], [350, 260, "shield"]) +
-      (edits ? wire("ret", "M46 338V281", [55, 297, "edits"]) + wire("home", "M46 208V181", [55, 198, "real names back"]) : "") +
+      (canEdit ? wire("ret", "M46 338V281", [55, 297, "edits"]) + wire("home", "M46 208V181", [55, 198, "real names back"]) : "") +
       wire("ask", "M116 476H161", [138, 448, "prompt", "middle"], [137, 476, "shield"]) + wire("reply", "M164 503H119", null, [144, 503, "loop"]) +
       wire("work", "M300 453V407", [311, 440, "masked work"], null, 1) + wires + "</svg>";
   }
@@ -3009,7 +3113,7 @@ _DASHBOARD_JS = r"""
         if (res.status === 202) data.accepted = true;  // The work goes on in the background.
         if (res.ok) return data;
         var err = new Error(typeof data.error === "string" ? data.message || data.error : obj(data.error).message || "Privacy Shield returned error " + res.status + ".");
-        err.status = res.status; err.code = typeof data.error === "string" ? data.error : obj(data.error).code || "";
+        err.status = res.status; err.data = data; err.code = typeof data.error === "string" ? data.error : obj(data.error).code || "";
         if (err.code === "invalid_control_token") U.notice = "This page is out of date, so changes are not saved. Reload it to continue.";
         throw err;
       });
@@ -3089,6 +3193,43 @@ _DASHBOARD_JS = r"""
   function loadActivity() {
     if (!LIVE) return Promise.resolve();
     return request(BASE + "/activity?limit=100").then(function (r) { feed = { state: "ready", threads: list(r.threads).filter(function (t) { return t && typeof t === "object"; }), error: "" }; render(); }, function (e) { feed.state = "error"; feed.error = e.message; render(); });
+  }
+  var editLoads = 0, doneTimer = 0;
+  function loadEdits() {
+    if (!LIVE) return Promise.resolve();
+    var mine = ++editLoads;  // An older answer never brings back an edit that you just applied.
+    return request(BASE + "/proposals").then(function (r) {
+      if (mine !== editLoads) return;
+      edits.items = list(r.proposals).filter(isEdit); edits.state = "ready"; edits.error = "";
+      Object.keys(edits.blocks).forEach(function (id) { var p = editBy(id); if (!p || editSig(p) !== edits.blocks[id].sig) delete edits.blocks[id]; });
+      render();
+    }, function (e) { if (mine === editLoads) { edits.state = "error"; edits.error = e.message; render(); } });
+  }
+  // The result stays for a moment. When it has a warning, it stays until your next action.
+  function editDone(text, more) {
+    var said = edits.done = { text: text, more: more || [] };
+    clearTimeout(doneTimer); if (!said.more.length) doneTimer = setTimeout(function () { if (edits.done === said) { edits.done = null; render(); } }, 8000);
+  }
+  // Applies or discards one edit. A 409 answer is a warning: it stays in the card, and only then you can choose to apply anyway.
+  function sendEdit(id, kind, force) {
+    var p = editBy(id), dirs = p ? listing(editDirs(p)) : "";
+    if (!LIVE || !p || edits.work[id] || (force && !edits.blocks[id])) return Promise.resolve();
+    edits.work[id] = force ? "force" : kind; edits.done = null; delete U.errors["edit:" + id]; if (!force) delete edits.blocks[id]; render();
+    return request(BASE + "/proposals/" + encodeURIComponent(id) + "/" + kind, kind === "apply" ? { force: force } : {}).then(function (r) {
+      var wrote = texts(r.applied_files).length, gone = texts(r.deleted_files).length, scan = obj(r.review_result);
+      delete edits.work[id]; delete edits.blocks[id]; delete edits.open[id];
+      if (r.proposal_deleted !== false) edits.items = edits.items.filter(function (x) { return x.proposal_id !== id; });
+      if (edits.want === id) edits.want = "";
+      if (kind === "reject") editDone("Discarded " + id + ".");
+      else editDone([wrote || !gone ? "Applied " + plural(wrote, "file", "files") + " to " + dirs + "." : "", gone ? "Deleted " + plural(gone, "file", "files") + " in " + dirs + "." : ""].join(" ").trim(), texts(r.warnings).concat(scan.verdict === "warnings" ? texts([scan.summary]) : []));
+      render(); focusOn("#prop-t"); loadEdits(); if (kind === "apply") loadFolders();
+    }, function (e) {
+      delete edits.work[id];
+      if (e.status === 409 && kind === "apply") { edits.blocks[id] = { sig: editSig(p), text: e.message, data: obj(e.data) }; edits.open[id] = true; loadEdits(); loadFolders(); }
+      else if (e.status === 404 && e.code === "proposal_not_found") { editDone(id + " does not wait here anymore. It was applied, discarded, or it expired."); if (edits.want === id) edits.want = ""; loadEdits(); }
+      else { U.errors["edit:" + id] = e.message; edits.open[id] = true; }
+      render();
+    });
   }
   function loadHealth() {
     if (!LIVE) return Promise.resolve();
@@ -3189,7 +3330,7 @@ _DASHBOARD_JS = r"""
     if (!LIVE) return;
     // In line with the saves, so an older answer never replaces a newer setting.
     queue = queue.then(function () { return request(BASE + "/state?slim=1"); }).then(function (s) { absorb(s); render(); }, function () { render(); });
-    loadFolders(); loadActivity();
+    loadFolders(); loadActivity(); loadEdits();
   }
 
   // ---- Moving around ----
@@ -3214,6 +3355,17 @@ _DASHBOARD_JS = r"""
     if (U.modal) closeSetup();
     set({ tab: "config", spy: 4 }); pinned = true; unpinSoon();
     byId("ret-t").focus({ preventScroll: true }); byId("retention").scrollIntoView({ block: "start", behavior: how || smooth() });
+  }
+  // Pending edits are a part of stage 5: `#proposals`, or `#proposals/<id>` for one edit. Only an address with a valid name counts.
+  function editLink() { var m = /^#proposals(?:\/(prop_[A-Za-z0-9_-]{1,64}))?$/.exec(location.hash); return m ? m[1] || "*" : ""; }
+  function showEdits(want, how) {
+    var i = want === "*" ? 0 : edits.items.map(function (p) { return p.proposal_id; }).indexOf(want), p = edits.items[i];
+    if (U.modal) closeSetup();
+    edits.want = want; if (p) delete edits.open[p.proposal_id];
+    set({ tab: "config", spy: 5 }); pinned = true; unpinSoon();
+    byId("prop-t").focus({ preventScroll: true });
+    // A card further down gets the scroll itself, so the edit you asked for is in view.
+    (i > 0 && all("#proposals .ed")[i] || byId("proposals")).scrollIntoView({ block: "start", behavior: how || smooth() });
   }
   function showPlace(n) {
     set({ spy: n }); pinned = true; unpinSoon();
@@ -3241,6 +3393,12 @@ _DASHBOARD_JS = r"""
     tab: function (v) { set({ tab: v, guide: "", spy: 1 }); window.scrollTo(0, Math.min(window.scrollY, byId("workbench").offsetTop)); if (v === "activity") loadActivity(); },
     stage: function (v, k, node, e) { if (e) e.preventDefault(); showStage(Number(v)); },
     retention: function (v, k, node, e) { if (e) e.preventDefault(); showRetention(); },
+    proposals: function (v, k, node, e) { if (e) e.preventDefault(); showEdits("*"); },
+    edit: function (id) { edits.items.forEach(function (p, i) { if (p.proposal_id === id) edits.open[id] = !editOpen(p, i); }); render(); },
+    apply: function (id) { sendEdit(id, "apply", false); },
+    force: function (id) { sendEdit(id, "apply", true); },
+    discard: function (id) { sendEdit(id, "reject", false); },
+    "reload-edits": function () { if (LIVE) { edits.done = null; run("edits", "edits", loadEdits); } },
     jump: function (v, k, node, e) { e.preventDefault(); showPlace(Number(v)); },
     copy: function (v) { copyText(v, U.bug && v === U.bug.markdown ? "report" : ""); },
     guide: openGuide,
@@ -3410,7 +3568,13 @@ _DASHBOARD_JS = r"""
     if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) found = spots.length;
     if (found !== U.spy) set({ spy: found });
   }, { passive: true });
-  window.addEventListener("hashchange", function () { if (location.hash === "#setup") openSetup(); if (location.hash === "#retention") showRetention(); });
+  window.addEventListener("hashchange", function () { if (location.hash === "#setup") openSetup(); if (location.hash === "#retention") showRetention(); openEditLink(); });
+  // The page can be open already when your agent makes an edit, so a link to an edit also asks for the newest list.
+  function openEditLink() {
+    var want = editLink(); if (!want) return;
+    var known = want === "*" ? edits.items.length : editBy(want);
+    showEdits(want); loadEdits().then(function () { if (!known && U.spy === 5 && editLink() === want) showEdits(want); });
+  }
   var seenAt = Date.now();
   document.addEventListener("visibilitychange", function () { poll(); if (!document.hidden && Date.now() - seenAt > 15000) { seenAt = Date.now(); refresh(); } });
 
@@ -3425,14 +3589,17 @@ _DASHBOARD_JS = r"""
   if (back && ready("perm")) toast("Ready");
   if (location.hash === "#setup") openSetup();
   if (location.hash === "#retention") showRetention("auto");
+  if (editLink()) showEdits(editLink(), "auto");
+  function editsAgain() { if (editLink() && U.spy === 5 && !U.touched) showEdits(editLink(), "auto"); }
   loadFolders().then(function (known) {
     render();
     // This link goes to one part. The folders above it just changed the page height, so go there again unless you moved on.
     if (location.hash === "#retention") { if (U.spy === 4 && !U.touched) showRetention("auto"); return; }
+    if (editLink()) { editsAgain(); return; }
     // A new install has no folders yet. The setup then opens once, unless you closed it before or already started.
     if (LIVE && known && !folders.items.length && !U.touched && !kept("setup-dismissed")) openSetup();
   });
-  loadActivity(); loadHealth();
+  loadEdits().then(editsAgain); loadActivity(); loadHealth();
   if (LIVE) loadCaps().then(render, function () { /* The page keeps the capabilities it came with. */ });
 })();
 """

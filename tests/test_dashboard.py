@@ -343,7 +343,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "function toast(text) { said.push(text); } function render() {} function draw() {} function set(patch) { Object.assign(U, patch); } function focusOn() {} function openGuide() {}",
             "let answer = () => ({});",
             "var fetch = (path, opts) => { const s = { path, body: opts.body ? JSON.parse(opts.body) : null }, a = answer(path, s.body); s.ok = !a.refuse; sent.push(s);"
-            " return Promise.resolve({ ok: s.ok, status: a.status || (s.ok ? 200 : 400), json: () => Promise.resolve(a.refuse ? { error: { message: a.refuse, code: 'invalid' } } : a.body || state()) }); };",
+            " return Promise.resolve({ ok: s.ok, status: a.status || (s.ok ? 200 : 400), json: () => Promise.resolve(a.refuse && !a.body ? { error: { message: a.refuse, code: 'invalid' } } : a.body || state()) }); };",
             "const settled = () => new Promise(done => setTimeout(done, 5));",
             "(async () => {",
             *asserts,
@@ -362,7 +362,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn('id="setup-open"\' + act("setup") + \'>Quick-start</button>', header)
         self.assertIn("Set up with my AI agent", header)
         self.assertNotIn(">Set up</button>", self.demo)
-        for old in ("Full Sandbox on", "level-chip", "Edit with AI agent", "Pending edits", "Fold all", "Hide the map", "What changed", ">Models<", "goToModel"):
+        for old in ("Full Sandbox on", "level-chip", "Edit with AI agent", "Fold all", "Hide the map", "What changed", ">Models<", "goToModel"):
             self.assertNotIn(old, self.demo)
 
     def test_tabs_sit_below_the_header_line_in_one_sticky_left_column(self) -> None:
@@ -573,7 +573,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "assert.deepStrictEqual([...nav.replace(/<\\/?span[^>]*>/g, '').matchAll(/>(\\d [^<]+)<\\/a>/g)].map(m => m[1]), ['1 Masking', '2 Folders', '3 Safe Tools', '4 Agents &#38; Guard', '5 Review &#38; Apply']);",
             "assert.strictEqual(html.split('<section class=\"stage\"').length, 6);",
             "assert.strictEqual((configRail().match(/<g class=\"node[^>]*data-act=\"stage\"/g) || []).length, 5); assert.ok(!html.includes('<g class=\"node'));",
-            "assert.ok(!/data-v=\"models\"|Fold all|Pending edits|Code repo|Notes vault|Read-only link/.test(configRail() + html));",
+            "assert.ok(!/data-v=\"models\"|Fold all|Code repo|Notes vault|Read-only link/.test(configRail() + html));",
             # Stage 4 only reports, and its last part is a checklist for your AI accounts. These choices are not part of the page.
             "const four = stage4(); assert.ok(!/role=\"switch\"|class=\"seg/.test(four));",
             "assert.ok(!/Ask before the Sandbox|Allow subagents|Default Engine|Execution Lane/i.test(four));",
@@ -640,10 +640,13 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             ".node.now .nb", ".node.now .bx, .node.now .frame, .node.now .jail", '.switch[aria-checked="true"]', '[aria-checked="true"] > .radio',
             '.routes[role="radiogroup"] .route.on', '.mode[aria-checked="true"]', ".bar i",
         })
-        self.assertEqual(users("--danger"), {".btn-danger, .btn-danger:hover"})
+        self.assertEqual(users("--danger"), {".btn-danger, .btn-danger:hover", ".diff .del"})
+        # In a diff, red and green are only a soft tint behind a changed line.
+        for line in ("add", "del"):
+            self.assertRegex(_DASHBOARD_CSS, r"\.diff \." + line + r" \{ background: color-mix\(in srgb, var\(--[a-z-]+\) 1\d%, transparent\); \}")
         # Green and yellow words are only a live status or the result of a check. A quiet tag has no color.
         self.assertEqual(users("--green"), {".lv.green b"})
-        self.assertEqual(users("--green-dot"), {".lv.green .dot", ".dg-g"})
+        self.assertEqual(users("--green-dot"), {".lv.green .dot", ".dg-g", ".diff .add"})
         self.assertEqual(users("--yellow"), {".lv.yellow b", ".checks .maybe .i"})
         self.assertRegex(_DASHBOARD_CSS, r"\n\.badge \{[^}]*background: var\(--surface-2\); color: var\(--muted\);")
         self.assertRegex(_DASHBOARD_CSS, r"\.btn-primary \{ background: var\(--text\); color: var\(--surface\);")
@@ -1587,6 +1590,147 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         # A demo that starts from a real state shows only the made-up providers.
         self.assertEqual(_page_payload(render_dashboard_html([], control_state=state, is_demo=True))["control_state"]["cloud_retention"], SYNTHETIC_DEMO_CLOUD_RETENTION)
 
+    # ---- Pending edits in stage 5 ----
+
+    @staticmethod
+    def _edit(proposal_id: str = "prop_0a1b2c3d", **extra: object) -> dict:
+        diff = "--- a/knowledge/example.md\n+++ b/knowledge/example.md\n@@ -1,2 +1,3 @@\n # Example\n-Old <b>line</b>\n+New line\n+Second line\n"
+        file = {"project_id": "example-notes", "relpath": "knowledge/example.md", "action": "modified", "status": "ready", "file_mode_octal": "0644", "added_lines": 2, "removed_lines": 1, "has_conflict": False, "conflict_reason": None, "unified_diff": diff}
+        return {
+            "proposal_id": proposal_id, "project_id": "example-notes", "project_ids": ["example-notes"], "created_at": "2026-12-22T10:00:00Z", "file_count": 1, "files": [file],
+            "diff_risk": {"clean": True, "risk_level": "clean", "flag_count": 0, "flags": []}, "ai_reviewed": False, "not_ai_reviewed": True, "review_status": "not_ai_reviewed", "review_summary": None, "spotlight_bullets": [], **extra,
+        }
+
+    def _live_page(self) -> str:
+        return render_dashboard_html([], **self.LIVE, control_state={"settings": control_center.ControlCenterSettings().to_dict()})
+
+    # Opens a list of edits as the gateway sends it, and finds one card, its buttons and its diff.
+    EDITS = (
+        "const cards = () => stage5().split(/<div class=\"ed(?= hit\"|\")/).slice(1), opened = () => cards().map(c => c.includes('class=\"diff\"'));"
+        "const serve = (...items) => { answer = path => /proposals$/.test(path) ? { body: { configured: true, proposal_count: items.length, proposals: items } } : { body: { mirrors: [] } }; return loadEdits(); };"
+        "const posts = () => sent.filter(s => s.body).map(s => [s.path, s.body]);"
+    )
+
+    def test_demo_shows_its_pending_edits_and_no_button_works(self) -> None:
+        self._actions(
+            self.demo,
+            self.EDITS,
+            "const html = stage5(); assert.ok(html.includes('id=\"proposals\"') && html.includes('<h3 id=\"prop-t\" tabindex=\"-1\">Pending edits</h3><span class=\"lv yellow\">') && html.includes('<b>3 waiting</b>'));",
+            "assert.deepStrictEqual([...html.matchAll(/<code>(prop_demo\\d+)<\\/code>/g)].map(m => m[1]), ['prop_demo0001', 'prop_demo0002', 'prop_demo0003']); assert.deepStrictEqual(opened(), [false, false, false]);",
+            "for (const id of ['prop_demo0001', 'prop_demo0002', 'prop_demo0003']) ACTS.edit(id); assert.deepStrictEqual(opened(), [true, true, true]);",
+            "const [one, two, three] = cards(); assert.ok(one.includes('+Delivery: Tuesday morning') && one.includes('+2 / \u22121') && one.includes('>Clean</span>') && one.includes('Local review clean.'));",
+            "assert.ok(two.includes('<b>High risk</b>') && two.includes('src/totals.py:10') && two.includes('<b>Conflict</b>') && two.includes('Your own file changed after the AI got its copy.') && two.includes('Verify rounding matches'));",
+            "assert.ok(three.includes('has not reviewed this edit yet'));",
+            "for (const c of [one, two, three]) assert.strictEqual((c.match(/data-act=\"(apply|discard)\"[^>]* disabled>/g) || []).length, 2);",
+            "assert.ok(stage5().includes('These are examples') && /data-act=\"reload-edits\" disabled>/.test(stage5()));",
+            "for (const a of ['apply', 'force', 'discard']) ACTS[a]('prop_demo0001'); ACTS['reload-edits'](); await loadEdits(); await settled(); assert.deepStrictEqual([sent, edits.items.length], [[], 3]);",
+        )
+        # A shared copy never claims that nothing waits.
+        self._views(render_dashboard_html([]), "assert.ok(stage5().includes('Not in this copy') && !stage5().includes('None waiting') && !mapSvg().includes('waiting'));")
+
+    def test_diff_viewer_marks_lines_and_escapes_everything(self) -> None:
+        for rule in (r"\.diff \{ max-height: 420px;[^}]*overflow: auto;[^}]*font-family: var\(--mono\);[^}]*white-space: pre;", r"\.diff \.add \{", r"\.diff \.del \{", r"\.diff \.hunk \{ color: var\(--faint\); \}"):
+            self.assertRegex(_DASHBOARD_CSS, rule)
+        self._views(
+            self._live_page(),
+            f"const edit = {json.dumps(self._edit())}, file = edit.files[0], lines = f => [...diffBox(f).matchAll(/<span(?: class=\"(\\w+)\")?>(.*?)<\\/span>/g)].slice(0, 20).map(m => [m[1] || '', m[2]]);",
+            "assert.deepStrictEqual(lines(file).map(l => l[0]), ['hunk', 'hunk', 'hunk', '', 'del', 'add', 'add']); assert.strictEqual(lines(file)[4][1], '-Old &#60;b&#62;line&#60;/b&#62;'); assert.ok(!diffBox(file).includes('cut off'));",
+            # Inside a hunk, a line that starts with `--` or `++` is a real change and not a file header.
+            "assert.deepStrictEqual(lines({ unified_diff: '--- a\\n+++ b\\n@@ -1 +1 @@\\n--- x\\n+++ y' }).map(l => l[0]), ['hunk', 'hunk', 'hunk', 'del', 'add']);",
+            # The gateway shortens a long diff. The page then says so, because Apply uses the full edit.
+            "assert.ok(diffBox(Object.assign({}, file, { added_lines: 90 })).includes('It shows 3 of 91 changed lines'));",
+            "assert.ok(diffBox({ unified_diff: '' }).includes('no text diff'));",
+            # Marks that turn the reading direction are visible.
+            "assert.ok(diffBox({ unified_diff: '+a\\u202eb' }).includes('+a&#60;U+202E&#62;b'));",
+            "for (const [action, word] of [['added', 'Added'], ['modified', 'Modified'], ['deleted', 'Deleted'], ['toString', 'Changed']]) assert.ok(fileBlock(Object.assign({}, file, { action })).includes('>' + word + '</span>'), action);",
+            "const level = r => risk({ diff_risk: r }).replace(/<[^>]*>/g, ''); assert.deepStrictEqual([level({ risk_level: 'high' }), level({ flags: [{ severity: 'high' }] }), level({ risk_level: 'medium' }), level({ risk_level: 'clean' }), level(null)], ['High risk', 'High risk', 'Medium risk', 'Clean', 'Not scanned']);",
+        )
+
+    def test_pending_edits_load_apply_and_discard_through_the_gateway(self) -> None:
+        self._actions(
+            self._live_page(),
+            self.EDITS,
+            f"const A = {json.dumps(self._edit())}, B = {json.dumps(self._edit('prop_1a1b2c3d'))};",
+            "assert.ok(stage5().includes('<b>Loading</b>')); await serve(); assert.ok(stage5().includes('<b>None waiting</b>') && !mapSvg().includes('data-act=\"proposals\"'));",
+            "assert.deepStrictEqual([sent[0].path, sent[0].body], ['/v1/control/proposals', null]);",
+            # One edit is open at once. With two, you choose. A name that is not valid never gets a card.
+            "await serve(A); assert.deepStrictEqual(opened(), [true]); assert.ok(stage5().includes('<b>1 waiting</b>'));",
+            "await serve(A, B, { proposal_id: '../x', files: [] }, null); assert.deepStrictEqual(opened(), [false, false]); ACTS.edit('prop_0a1b2c3d'); assert.deepStrictEqual(opened(), [true, false]);",
+            "assert.ok(cards()[0].includes('<button type=\"button\" class=\"btn-agent\" data-act=\"apply\" data-v=\"prop_0a1b2c3d\">Apply</button>') && !cards()[0].includes('Apply anyway'));",
+            "assert.ok(/data-act=\"proposals\"[^>]*2 edits waiting.*<circle class=\"dg-y\"[^>]*><\\/circle><text[^>]*>2 edits waiting</.test(mapSvg()));",
+            # Apply: busy, one request, a result, and a fresh list of edits and folders.
+            "sent.length = 0; answer = path => /apply$/.test(path) ? { body: { ok: true, proposal_deleted: true, applied_files: ['knowledge/example.md'], deleted_files: [], review_result: null, warnings: [] } } : /proposals$/.test(path) ? { body: { proposals: [B] } } : { body: { mirrors: [] } };",
+            "ACTS.apply('prop_0a1b2c3d'); ACTS.apply('prop_0a1b2c3d'); ACTS.discard('prop_0a1b2c3d'); assert.ok(cards()[0].includes('Scanning &amp; applying\u2026') && cards()[0].split(' disabled>').length === 3); await settled();",
+            "assert.deepStrictEqual(posts(), [['/v1/control/proposals/prop_0a1b2c3d/apply', { force: false }]]); assert.deepStrictEqual(sent.slice(1).map(s => s.path).sort(), ['/v1/control/mirrors', '/v1/control/proposals']);",
+            "assert.ok(stage5().includes('Applied 1 file to example-notes.') && cards().length === 1 && !stage5().includes('prop_0a1b2c3d'));",
+            # Discard.
+            "sent.length = 0; answer = path => /reject$/.test(path) ? { body: { ok: true, deleted: true } } : { body: { proposals: [] } }; ACTS.discard('prop_1a1b2c3d'); assert.ok(cards()[0].includes('Discarding\u2026')); await settled();",
+            "assert.deepStrictEqual(posts(), [['/v1/control/proposals/prop_1a1b2c3d/reject', {}]]); assert.ok(stage5().includes('Discarded prop_1a1b2c3d.') && !cards().length && stage5().includes('<b>None waiting</b>'));",
+            # A warning of the scan that did not stop the edit is still shown.
+            "await serve(A); answer = path => /apply$/.test(path) ? { body: { ok: true, applied_files: ['a'], review_result: { verdict: 'warnings', summary: 'Check the total.' } } } : { body: { proposals: [] } }; ACTS.apply('prop_0a1b2c3d'); await settled(); assert.ok(stage5().includes('Check the total.'));",
+            # An error keeps the list and the rest of the page.
+            "await serve(A); answer = () => ({ refuse: 'List is not readable', status: 500 }); await loadEdits(); assert.ok(stage5().includes('List is not readable') && cards().length === 1); ACTS.apply('prop_0a1b2c3d'); await settled(); assert.ok(cards()[0].includes('List is not readable') && !cards()[0].includes('Apply anyway')); every();",
+            "clearTimeout(doneTimer);",
+        )
+
+    def test_an_older_list_never_brings_back_an_edit(self) -> None:
+        self._actions(
+            self._live_page(),
+            self.EDITS,
+            f"const A = {json.dumps(self._edit())};",
+            "const waits = []; request = path => new Promise(done => waits.push([path, done]));",
+            "loadEdits(); loadEdits(); waits[1][1]({ proposals: [] }); waits[0][1]({ proposals: [A] }); await settled(); assert.strictEqual(edits.items.length, 0);",
+        )
+
+    def test_a_blocked_edit_shows_why_and_only_then_offers_apply_anyway(self) -> None:
+        self._actions(
+            self._live_page(),
+            self.EDITS,
+            f"const A = {json.dumps(self._edit())}, block = data => {{ answer = path => /apply$/.test(path) ? {{ refuse: 'x', status: 409, body: data }} : /proposals$/.test(path) ? {{ body: {{ proposals: [A] }} }} : {{ body: {{ mirrors: [] }} }}; }};",
+            # Without a warning there is nothing to overrule.
+            "await serve(A); sent.length = 0; ACTS.force('prop_0a1b2c3d'); await settled(); assert.deepStrictEqual(sent, []);",
+            "block({ ok: false, blocked_by_review: true, review_result: { verdict: 'blockers', summary: 'Sends <data> out.', findings: [{ severity: 'blocker', path: 'src/a.py', line: 4, summary: 'New upload', suggestion: 'Remove it' }], spotlight_bullets: ['src/a.py:4 looks odd'], not_ai_reviewed: false, error: null }, warnings: ['Review reported blockers'], error: { message: 'blocked', code: 'review_blocked' } });",
+            "ACTS.apply('prop_0a1b2c3d'); await settled(); let card = cards()[0];",
+            "for (const t of ['role=\"alert\"', 'The safety scan stopped this edit', 'Sends &#60;data&#62; out.', 'New upload', 'Remove it', 'src/a.py:4', 'looks odd', 'Review reported blockers', 'data-act=\"force\" data-v=\"prop_0a1b2c3d\">Apply anyway</button>']) assert.ok(card.includes(t), t);",
+            # Conflicts, Sensitive files, and what was applied already.
+            "block({ ok: false, applied_files: ['done.md'], conflict_files: ['mine.md'], strict_blocked_files: ['health/plan.md'], warnings: ['Skipped file'], review_result: null, error: { message: 'left', code: 'proposal_conflicts_remaining' } }); ACTS.force('prop_0a1b2c3d'); assert.ok(cards()[0].includes('Applying\u2026')); await settled(); card = cards()[0];",
+            "assert.deepStrictEqual(posts().map(p => p[1]), [{ force: false }, { force: true }]);",
+            "for (const t of ['not fully applied', '<code>done.md</code>', '<code>mine.md</code>', '<code>health/plan.md</code>', 'Sensitive files stay blocked', 'Skipped file', 'Apply anyway']) assert.ok(card.includes(t), t);",
+            # An error without details shows its own text.
+            "block({ error: { message: 'Folder is not onboarded', code: 'proposal_apply_conflict' } }); ACTS.apply('prop_0a1b2c3d'); await settled(); assert.ok(cards()[0].includes('Folder is not onboarded'));",
+            # A new version of the edit was never checked, so the old warning and its button go away.
+            "A.created_at = '2026-12-22T11:00:00Z'; await loadEdits(); assert.ok(!cards()[0].includes('Apply anyway'));",
+            # Someone else applied it.
+            "answer = path => /apply$/.test(path) ? { refuse: 'x', status: 404, body: { error: { message: 'gone', code: 'proposal_not_found' } } } : { body: { proposals: [] } }; ACTS.apply('prop_0a1b2c3d'); await settled(); assert.ok(stage5().includes('prop_0a1b2c3d does not wait here anymore') && !cards().length); clearTimeout(doneTimer);",
+        )
+
+    def test_edit_links_open_stage_five_and_only_accept_a_valid_name(self) -> None:
+        self._actions(
+            self._live_page(),
+            self.EDITS,
+            f"const A = {json.dumps(self._edit())}, B = {json.dumps(self._edit('prop_1a1b2c3d'))};",
+            "const did = [], node = name => ({ focus: () => did.push('focus ' + name), scrollIntoView: o => did.push(name + ' ' + o.block) }), nodes = { 'prop-t': node('title'), proposals: node('part') };",
+            "document.getElementById = id => nodes[id]; document.querySelectorAll = sel => sel === '#proposals .ed' ? [node('card 0'), node('card 1')] : []; globalThis.window = { matchMedia: () => ({ matches: true }) }; globalThis.location = { hash: '' };",
+            "for (const [hash, want] of [['#proposals', '*'], ['#proposals/prop_0a1b2c3d', 'prop_0a1b2c3d'], ['#proposals/', ''], ['#proposals/x', ''], ['#proposals/prop_', ''], ['#proposals/prop_' + 'a'.repeat(65), ''], ['#proposals/prop_a\"><img>', ''], ['#proposals/prop_a/b', ''], ['#proposalsx', ''], ['#setup', '']]) { location.hash = hash; assert.strictEqual(editLink(), want, hash); }",
+            "await serve(A, B); U.tab = 'activity'; showEdits('*'); assert.ok(U.tab === 'config' && U.spy === 5); assert.deepStrictEqual(did.splice(0), ['focus title', 'part start']); assert.deepStrictEqual(opened(), [true, false]);",
+            "showEdits('prop_1a1b2c3d'); assert.deepStrictEqual(did.splice(0), ['focus title', 'card 1 start']); assert.deepStrictEqual(opened(), [false, true]); assert.ok(cards()[1].startsWith(' hit\"') && !cards()[0].startsWith(' hit'));",
+            # You can close it, and the same link opens it again. The map goes to the first edit.
+            "ACTS.edit('prop_1a1b2c3d'); assert.deepStrictEqual(opened(), [false, false]); showEdits('prop_1a1b2c3d'); assert.deepStrictEqual(opened(), [false, true]); ACTS.proposals(null, '', null, { preventDefault: () => did.push('prevent') }); assert.ok(did.includes('prevent')); assert.deepStrictEqual(opened(), [true, false]);",
+            "showEdits('prop_9a1b2c3d'); assert.ok(stage5().includes('<code>prop_9a1b2c3d</code> does not wait here anymore'));",
+            # A link closes the setup dialog first.
+            "let closed = 0; closeSetup = () => { closed += 1; U.modal = false; }; U.modal = true; showEdits('*'); assert.strictEqual(closed, 1); clearTimeout(pinTimer);",
+        )
+        listeners = _js_block("// ---- Listeners", "// ---- Start ----")
+        self.assertRegex(listeners, r'addEventListener\("hashchange", function \(\) \{[^\n]*openEditLink\(\);')
+        start = _DASHBOARD_JS[_DASHBOARD_JS.index("  // ---- Start ----"):]
+        self.assertIn('if (editLink()) showEdits(editLink(), "auto");', start)
+        self.assertIn("loadEdits().then(editsAgain);", start)
+        self.assertIn("loadEdits();", _js_block("function refresh() {", "\n  }\n"))
+        # The address is only compared or matched, never used as markup or as a selector.
+        for line in _DASHBOARD_JS.splitlines():
+            if "location.hash" in line:
+                self.assertRegex(line, r'location\.hash === "#[a-z]+"|\.exec\(location\.hash\)')
+
     # ---- Gateway, safety and data ----
 
     def test_one_request_function_sends_the_token_every_time(self) -> None:
@@ -1618,13 +1762,15 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
     def test_a_preview_never_calls_the_gateway(self) -> None:
         self.assertIn("var LIVE = Boolean(TOKEN && D.control_api_base);", _DASHBOARD_JS)
         # Each call is behind LIVE: in the same statement, or because the function stops first.
-        for name in ("loadFolders", "loadActivity", "loadHealth", "refresh", "checkDesktop"):
+        for name in ("loadFolders", "loadActivity", "loadEdits", "loadHealth", "refresh", "checkDesktop"):
             body = _js_block(f"function {name}() {{", "\n  }\n")
             self.assertLess(body.index("if (!LIVE)"), body.index("request("), name)
         files = _js_block("function loadFiles(", "\n  }\n")
         self.assertLess(files.index("render(); return;\n    }"), files.index("request("))
+        send = _js_block("function sendEdit(", "\n  }\n")
+        self.assertLess(send.index("if (!LIVE || "), send.index("request("))
         rest = _DASHBOARD_JS
-        for name in ("function request(path, body) {", "function loadFolders() {", "function loadActivity() {", "function loadHealth() {", "function refresh() {", "function checkDesktop() {", "function loadFiles("):
+        for name in ("function loadEdits() {", "function sendEdit(", "function request(path, body) {", "function loadFolders() {", "function loadActivity() {", "function loadHealth() {", "function refresh() {", "function checkDesktop() {", "function loadFiles("):
             rest = rest.replace(_js_block(name, "\n  }\n"), "")
         for line in rest.splitlines():
             if "request(" in line and not line.strip().startswith("//"):
@@ -1673,6 +1819,9 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self._views(
             render_dashboard_html([], control_state=state, **self.LIVE),
             f"const bad = {json.dumps(bad)};",
+            "const flag = { severity: bad, code: bad, title: bad, detail: bad, snippet: bad, path: bad, line: bad }, said = { status: bad, verdict: bad, summary: bad, error: bad, findings: [{ severity: 'blocker', path: bad, summary: bad, suggestion: bad, line: 3 }, null, bad], spotlight_bullets: [bad, null] };",
+            "edits.items = [{ proposal_id: 'prop_0badbeef', project_ids: [bad], created_at: bad, files: [{ relpath: bad, action: bad, added_lines: bad, has_conflict: true, conflict_reason: bad, unified_diff: '--- a/' + bad + '\\n+++ b/' + bad + '\\n@@ ' + bad + '\\n+' + bad + '\\n-' + bad + '\\n ' + bad }, null, bad], diff_risk: { risk_level: bad, flags: [flag, null, bad] }, ai_reviewed: true, review_summary: said, spotlight_bullets: [bad] }];",
+            "edits.state = 'error'; edits.error = bad; edits.want = 'prop_' + bad; edits.done = { text: bad, more: [bad] }; edits.blocks.prop_0badbeef = { sig: bad, text: bad, data: { blocked_by_review: true, review_result: said, conflict_files: [bad], strict_blocked_files: [bad], applied_files: [bad], deleted_files: [bad], warnings: [bad] } }; U.errors['edit:prop_0badbeef'] = bad;",
             "folders = { state: 'error', error: bad, items: [{ project_id: bad, tracked_files: bad, strict_excluded_count: 1, strict_excluded_files: [bad], strict_reasons: { [bad]: bad }, last_sync_at: bad }] };",
             "for (const [n, state] of ['syncing', 'error', bad].entries()) folders.items.push({ project_id: bad + n, sync_progress: { schema_version: bad, state, phase: bad, processed_files: bad, total_files: n ? bad : 7, percent: bad, started_at: bad, updated_at: bad, elapsed_s: bad, error_code: bad } });",
             "files[bad] = { show: 'all', q: bad, state: 'ready', files: [{ path: bad + '2', is_sensitive: true, reason: bad }] };",
@@ -1683,7 +1832,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             " U.guide = g; U.adding = a; U.tools = true; const html = every(); n += 1;",
             " assert.ok(!/<img/i.test(html), g + ': ' + (/.{80}<img.{20}/is.exec(html) || [''])[0]);",
             " for (const tag of html.match(/<[a-z][^>]*>/gi)) assert.ok(!/\\son\\w+=/i.test(tag.replace(/\"[^\"]*\"/g, '')), tag); }",
-            "assert.strictEqual(n, 24);",
+            "assert.strictEqual(n, 24); assert.ok(stage5().includes('class=\"diff\"') && stage5().includes('Apply anyway'));",
+            "delete edits.blocks.prop_0badbeef; edits.state = 'ready'; assert.ok(!/<img/i.test(stage5()) && stage5().includes('Local AI review'));",
         )
 
     def test_every_view_renders_without_optional_data(self) -> None:
