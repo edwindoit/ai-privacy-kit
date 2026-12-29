@@ -52,6 +52,7 @@ from .airlock import (
     AirlockSecurityError,
     AirlockSession,
     EntitySpan,
+    OptionalDependencyError,
     SessionVault,
     StreamRehydrator,
     VAULT_SCHEMA_VERSION,
@@ -65,6 +66,7 @@ from .airlock import (
 from .contracts import (
     ContractValidationError,
     CoreGatewayError,
+    EgressBlockedError,
     Preset,
     RoutingDecision,
     SensitivityLevel,
@@ -77,23 +79,35 @@ from .control_center import (
     apply_settings_custom_strip,
     is_local_only_lockdown,
 )
+from .diff_risk import scan_diff_risks
 from .egress import (
     AI_PRIVACY_KIT_PUBLIC_URL_ENV,
     normalize_public_dashboard_url,
     resolve_dashboard_base_url,
 )
-from .keystore import MirrorKeyStore, resolve_default_keystore
+from .keystore import KeyFileKeyStore, KeyStoreError, MirrorKeyStore, resolve_default_keystore
 from .masked_mirror import (
+    MirrorConflictError,
     MirrorProjectEntry,
+    MirrorProjectRegistry,
     MirrorSecurityError,
+    ProjectMirrorConfig,
     ProjectPseudonymStore,
     StagedProposal,
+    StagedProposalStore,
     _ensure_dir_nofollow as _mirror_ensure_dir_nofollow,
     _mirror_sync_lock,
     _safe_rmtree_nofollow,
+    _validate_proposal_id,
+    apply_staged_proposal,
     create_cow_mirror_clone,
 )
 from .privacy_mcp import PRIVACY_MCP_TOOL_NAMES, is_tee_vision_allowed
+from .reconciler_review import (
+    LocalReconcilerReviewer,
+    ReconcilerFileInput,
+    is_review_result_blocked,
+)
 from .sandbox_cli import (
     CODEX_DISABLED_FEATURES,
     DEFAULT_DASHBOARD_HOST,
@@ -3434,8 +3448,19 @@ def _record_bridge_telemetry(
     for k, v in permanently_removed_counts.items():
         merged_counts[k] = merged_counts.get(k, 0) + int(v)
 
-    tier = Tier.TIER_3A_AIRLOCK if outcome == "ok" else Tier.TIER_1_LOCAL
-    if cli == "tee":
+    tier = (
+        Tier.TIER_1_LOCAL
+        if (cli == "host_proposal" or outcome != "ok")
+        else Tier.TIER_3A_AIRLOCK
+    )
+    if cli == "host_proposal":
+        reason_text = (
+            "Host handled staged proposal chat command locally (0 cloud bytes)."
+            if outcome == "ok"
+            else f"Host staged proposal chat command stopped ({error_code or outcome})."
+        )
+        leaves_summary = "Zero bytes left this machine; staged proposal command handled locally."
+    elif cli == "tee":
         reason_text = (
             "Routed request through Private Cloud AI (TEE) enclave."
             if outcome == "ok"
@@ -3518,7 +3543,13 @@ def _record_bridge_telemetry(
         )
 
     if shield_event_log is not None:
-        if cli == "tee":
+        if cli == "host_proposal":
+            ev_summary = (
+                "Handled staged proposal command locally (0 cloud bytes)"
+                if outcome == "ok"
+                else f"Staged proposal command stopped ({error_code or outcome}); 0 cloud bytes"
+            )
+        elif cli == "tee":
             ev_summary = (
                 "Routed request through Private Cloud AI (TEE) enclave"
                 if outcome == "ok"
@@ -3542,6 +3573,747 @@ def _record_bridge_telemetry(
             event_id=trace_id,
             images_processed_local=images_processed_local,
         )
+
+
+# ---------------------------------------------------------------------------
+# Host-Intercepted Chat Proposal Commands (`apply`, `apply force`, `discard`)
+# ---------------------------------------------------------------------------
+
+_CHAT_PROPOSAL_ID_RE = re.compile(r"\Aprop_[A-Za-z0-9_-]{1,64}\Z")
+_THREAD_PROPOSAL_MARKER_RE = re.compile(
+    r"Review & Apply(?:: staged \d+ file\(s\) as | (?:blocked|stopped|conflict) for )`(prop_[A-Za-z0-9_-]{1,64})`"
+)
+
+
+@dataclass(frozen=True)
+class ChatProposalCommand:
+    """Parsed host-intercepted chat command for staged mirror proposals."""
+
+    action: Literal["apply", "discard"]
+    proposal_id: str | None = None
+    force: bool = False
+
+
+def _extract_turn_role_and_text(
+    turn: Any,
+    *,
+    reject_non_text_blocks: bool = False,
+) -> tuple[str, str] | None:
+    """Extract `(role_lower, text)` from an OpenAI message dict or `(role, text)` tuple."""
+    if isinstance(turn, Mapping):
+        raw_role = turn.get("role")
+        if not isinstance(raw_role, str):
+            return None
+        role = raw_role.strip().lower()
+        content = turn.get("content")
+        if isinstance(content, str):
+            return role, content
+        if isinstance(content, Sequence) and not isinstance(content, (bytes, bytearray)):
+            parts: list[str] = []
+            for blk in content:
+                if not isinstance(blk, Mapping):
+                    if reject_non_text_blocks:
+                        return None
+                    continue
+                btype = str(blk.get("type") or "").strip().lower()
+                if btype in ("image_url", "input_image", "image"):
+                    if reject_non_text_blocks:
+                        return None
+                    continue
+                if btype in ("text", "input_text", "output_text"):
+                    txt = blk.get("text")
+                    if not isinstance(txt, str):
+                        if reject_non_text_blocks:
+                            return None
+                        continue
+                    parts.append(txt)
+                elif reject_non_text_blocks:
+                    return None
+            return role, "\n".join(parts)
+        return None
+    if isinstance(turn, tuple) and len(turn) == 2 and isinstance(turn[0], str) and isinstance(turn[1], str):
+        return turn[0].strip().lower(), turn[1]
+    return None
+
+
+def parse_chat_proposal_command(raw_turns: Any) -> ChatProposalCommand | None:
+    """Strictly parse a host-intercepted `apply`/`apply force`/`discard` command from the latest turn.
+
+    Inspects ONLY `raw_turns[-1]` (must be `role == "user"` with zero inline images attached).
+    Never matches multi-sentence prose or arbitrary requests.
+    """
+    if (
+        not isinstance(raw_turns, Sequence)
+        or isinstance(raw_turns, (str, bytes, bytearray))
+        or not raw_turns
+    ):
+        return None
+    extracted = _extract_turn_role_and_text(raw_turns[-1], reject_non_text_blocks=True)
+    if extracted is None:
+        return None
+    role, text = extracted
+    if role != "user":
+        return None
+
+    stripped = text.strip()
+    if not stripped or "\n" in stripped or "\r" in stripped:
+        return None
+    if stripped[-1] in (".", "!"):
+        stripped = stripped[:-1]
+    stripped = stripped.strip()
+    if not stripped:
+        return None
+
+    tokens = [tok for tok in re.split(r"[ \t]+", stripped) if tok]
+    if not tokens or len(tokens) > 3:
+        return None
+
+    cmd = tokens[0].lower()
+    if cmd == "apply":
+        if len(tokens) == 1:
+            return ChatProposalCommand(action="apply", proposal_id=None, force=False)
+        if len(tokens) == 2:
+            t1 = tokens[1]
+            if t1.lower() in ("force", "--force"):
+                return ChatProposalCommand(action="apply", proposal_id=None, force=True)
+            if _CHAT_PROPOSAL_ID_RE.fullmatch(t1):
+                return ChatProposalCommand(action="apply", proposal_id=t1, force=False)
+            return None
+        # len(tokens) == 3
+        t1, t2 = tokens[1], tokens[2]
+        if t1.lower() in ("force", "--force") and _CHAT_PROPOSAL_ID_RE.fullmatch(t2):
+            return ChatProposalCommand(action="apply", proposal_id=t2, force=True)
+        if _CHAT_PROPOSAL_ID_RE.fullmatch(t1) and t2.lower() in ("force", "--force"):
+            return ChatProposalCommand(action="apply", proposal_id=t1, force=True)
+        return None
+
+    if cmd in ("discard", "reject"):
+        if len(tokens) == 1:
+            return ChatProposalCommand(action="discard", proposal_id=None, force=False)
+        if len(tokens) == 2 and _CHAT_PROPOSAL_ID_RE.fullmatch(tokens[1]):
+            return ChatProposalCommand(action="discard", proposal_id=tokens[1], force=False)
+        return None
+
+    return None
+
+
+def find_thread_staged_proposal_id(raw_turns: Any) -> str | None:
+    """Resolve the most recent host-emitted staged proposal ID strictly from prior assistant turns."""
+    if (
+        not isinstance(raw_turns, Sequence)
+        or isinstance(raw_turns, (str, bytes, bytearray))
+        or len(raw_turns) < 2
+    ):
+        return None
+    for turn in reversed(raw_turns[:-1]):
+        extracted = _extract_turn_role_and_text(turn, reject_non_text_blocks=False)
+        if extracted is None:
+            continue
+        role, text = extracted
+        if role != "assistant" or not text:
+            continue
+        matches = _THREAD_PROPOSAL_MARKER_RE.findall(text)
+        if matches:
+            cand = matches[-1]
+            if _CHAT_PROPOSAL_ID_RE.fullmatch(cand):
+                return cand
+    return None
+
+
+def _is_mirror_store_encrypted(state_dir: Path, project_id: str) -> bool:
+    """Return True when the mirror's pseudonym store is encrypted (zero Keychain calls)."""
+    try:
+        manifest = ProjectPseudonymStore.load_manifest(state_dir, project_id)
+        return bool(manifest.get("encrypted", False))
+    except Exception:
+        enc_path = state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
+        try:
+            st = os.lstat(enc_path)
+            return (not stat.S_ISLNK(st.st_mode)) and stat.S_ISREG(st.st_mode)
+        except OSError:
+            return False
+
+
+def _read_excerpt_nofollow(root: Path, relpath: str, *, max_bytes: int = 4096) -> str:
+    """Read up to `max_bytes` of a UTF-8 regular file via `O_NOFOLLOW` for local review context."""
+    target = root / relpath
+    try:
+        reject_symlinks(target, error_cls=SandboxBridgeSecurityError, label="review excerpt")
+        parent_fd, leaf = open_parent_dir_nofollow(
+            target,
+            create_missing=False,
+            error_cls=SandboxBridgeSecurityError,
+            label="review excerpt",
+        )
+    except Exception:
+        return ""
+    try:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        try:
+            fd = os.open(leaf, flags, dir_fd=parent_fd)
+        except OSError:
+            return ""
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return ""
+            raw = os.read(fd, max_bytes)
+            if b"\x00" in raw:
+                return ""
+            return raw.decode("utf-8", errors="replace")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _apply_proposal_standalone(
+    proposal_id: str,
+    *,
+    force: bool,
+    enforce_deterministic_risk_gate: bool,
+    mirrors_root: Path,
+    proposals_dir: Path,
+    ctrl: ControlCenterSettings,
+    keystore: MirrorKeyStore | None = None,
+    keystore_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Standalone proposal-apply flow used when `SandboxBridgeHandler` runs without `proxy.py`."""
+    try:
+        pid_clean = _validate_proposal_id(proposal_id)
+    except (MirrorSecurityError, ContractValidationError) as exc:
+        return {
+            "ok": False,
+            "proposal_id": proposal_id,
+            "error": {"code": "invalid_proposal_id", "message": sanitize_audit_text(str(exc), max_length=240)},
+        }
+
+    store = StagedProposalStore(proposals_dir)
+    try:
+        proposal = store.load(pid_clean)
+    except (MirrorSecurityError, MirrorConflictError, ContractValidationError, OSError) as exc:
+        return {
+            "ok": False,
+            "proposal_id": pid_clean,
+            "error": {"code": "invalid_proposal", "message": sanitize_audit_text(str(exc), max_length=240)},
+        }
+    if proposal is None:
+        return {
+            "ok": False,
+            "not_found": True,
+            "proposal_id": pid_clean,
+            "error": {"code": "proposal_not_found", "message": "Staged proposal not found."},
+        }
+
+    try:
+        reg = MirrorProjectRegistry.load_or_create(mirrors_root)
+    except (MirrorSecurityError, MirrorConflictError, ContractValidationError, OSError) as exc:
+        return {
+            "ok": False,
+            "proposal_id": pid_clean,
+            "error": {"code": "mirror_registry_error", "message": sanitize_audit_text(str(exc), max_length=240)},
+        }
+
+    needed_pids = list(dict.fromkeys([*proposal.project_ids, *(sf.project_id for sf in proposal.files)]))
+    airlock_cfg = ctrl.to_airlock_config(strict_outbound_leak_check=True)
+    project_configs: dict[str, ProjectMirrorConfig] = {}
+    for proj_id in needed_pids:
+        entry = reg.get(proj_id)
+        if entry is None:
+            return {
+                "ok": False,
+                "proposal_id": pid_clean,
+                "project_ids": list(needed_pids),
+                "error": {
+                    "code": "mirror_not_found",
+                    "message": f"Mirror project {proj_id!r} referenced by proposal is not onboarded.",
+                },
+            }
+        project_configs[proj_id] = ProjectMirrorConfig(
+            project_id=entry.project_id,
+            source_root=Path(entry.source_root),
+            mirror_root=Path(entry.mirror_root),
+            state_dir=Path(entry.state_dir),
+            profile=entry.profile,
+            mode=entry.mode,
+            airlock_mode="typed_token",
+            exclude_strict=ctrl.mirror_exclude_strict,
+            strict_allowlist=ctrl.mirror_strict_allowlist,
+            strict_additions=ctrl.mirror_strict_additions,
+            custom_strip_terms=ctrl.custom_strip_terms,
+            disabled_mask_labels=airlock_cfg.disabled_mask_labels,
+            permanent_strip_labels=airlock_cfg.permanent_strip_labels,
+            inherit_workspace_rules=entry.inherit_workspace_rules,
+        )
+
+    diff_risk_report = scan_diff_risks(proposal.files)
+    review_result: dict[str, Any] | None = None
+    review_mode = ctrl.reconciler_review_mode
+    if review_mode != "off" and ctrl.local_chat_url:
+        review_inputs = [
+            ReconcilerFileInput(
+                relpath=sf.real_relpath,
+                action=sf.action,
+                status=sf.status,
+                conflict_reason=sf.conflict_reason or "",
+                real_content_excerpt=(
+                    _read_excerpt_nofollow(project_configs[sf.project_id].source_root, sf.real_relpath)
+                    if sf.project_id in project_configs
+                    else ""
+                ),
+                proposed_content_excerpt=(sf.restored_content or "")[:4096],
+                diff_excerpt=(sf.diff_preview or "")[:4096],
+                file_mode=int(sf.file_mode),
+            )
+            for sf in proposal.files
+        ]
+        if review_inputs:
+            try:
+                reviewer = LocalReconcilerReviewer(
+                    base_url=ctrl.local_chat_url,
+                    model=ctrl.local_chat_model or "local-reader",
+                    connect_probe_s=1.0,
+                    timeout_s=20.0,
+                )
+                rev_res = reviewer.review(
+                    review_inputs,
+                    mode=review_mode,
+                    diff_risk=diff_risk_report,
+                )
+                review_result = rev_res.to_dict()
+                review_result["bytes_sent_to_cloud"] = 0
+                review_result["not_ai_reviewed"] = not bool(rev_res.ai_reviewed)
+                review_result["diff_risk"] = diff_risk_report.to_dict()
+            except EgressBlockedError as exc:
+                review_result = {
+                    "schema_version": "reconciler_review.v1",
+                    "status": "error",
+                    "verdict": "skipped",
+                    "model": ctrl.local_chat_model or "",
+                    "endpoint_label": "local_chat_url",
+                    "findings": [],
+                    "spotlight_bullets": [],
+                    "ai_reviewed": False,
+                    "not_ai_reviewed": True,
+                    "conflict_resolutions": [],
+                    "summary": "Local review endpoint blocked by local-only egress policy.",
+                    "elapsed_ms": 0.0,
+                    "bytes_sent_to_cloud": 0,
+                    "triggers": [],
+                    "error": sanitize_audit_text(str(exc), max_length=240),
+                    "diff_risk": diff_risk_report.to_dict(),
+                }
+            except (ContractValidationError, ValueError):
+                review_result = None
+
+    if not force:
+        if review_result is not None and is_review_result_blocked(review_result):
+            rev_verdict = str(review_result.get("verdict") or "").strip().lower()
+            block_msg = (
+                "Local reconciler review reported blockers; pass force=true to override."
+                if rev_verdict in ("block", "blockers")
+                else "Local reconciler review failed or returned an unverified result; pass force=true to override."
+            )
+            return {
+                "ok": False,
+                "proposal_id": pid_clean,
+                "project_ids": list(needed_pids),
+                "blocked_by_review": True,
+                "proposal_deleted": False,
+                "applied_files": [],
+                "deleted_files": [],
+                "conflict_files": [],
+                "skipped_files": [],
+                "strict_blocked_files": [],
+                "review_result": review_result,
+                "warnings": [block_msg],
+                "error": {
+                    "type": "reconciler_review_blocked",
+                    "code": "review_blocked",
+                    "message": block_msg,
+                },
+            }
+
+        if enforce_deterministic_risk_gate and (
+            diff_risk_report.risk_level == "high"
+            or any(f.severity == "high" for f in diff_risk_report.flags)
+        ):
+            high_flags = [f for f in diff_risk_report.flags if f.severity == "high"]
+            risk_bullets = list(diff_risk_report.spotlight_bullets(max_items=5))
+            det_summary = (
+                f"Deterministic Layer-1 safety scan flagged {len(high_flags)} high-risk diff issue(s)."
+            )
+            if review_result is None:
+                review_result = {
+                    "schema_version": "reconciler_review.v1",
+                    "status": "ok",
+                    "verdict": "blockers",
+                    "ai_reviewed": False,
+                    "not_ai_reviewed": True,
+                    "approved": False,
+                    "blocked": True,
+                    "model": "",
+                    "endpoint_label": "deterministic_layer1",
+                    "findings": [
+                        {
+                            "severity": "blocker",
+                            "path": f.path,
+                            "line": f.line,
+                            "summary": f.title,
+                            "suggestion": f.detail,
+                        }
+                        for f in high_flags
+                    ],
+                    "conflict_resolutions": [],
+                    "spotlight_bullets": risk_bullets,
+                    "summary": det_summary,
+                    "elapsed_ms": 0.0,
+                    "bytes_sent_to_cloud": 0,
+                    "triggers": ["deterministic_high_risk"],
+                    "error": None,
+                    "diff_risk": diff_risk_report.to_dict(),
+                }
+            else:
+                merged = dict(review_result)
+                merged["diff_risk"] = diff_risk_report.to_dict()
+                existing_bullets = list(merged.get("spotlight_bullets") or [])
+                for b in risk_bullets:
+                    if b not in existing_bullets:
+                        existing_bullets.append(b)
+                merged["spotlight_bullets"] = existing_bullets[:5]
+                merged["blocked"] = True
+                merged["verdict"] = "blockers"
+                existing_summary = str(merged.get("summary") or "").strip()
+                merged["summary"] = (
+                    f"{det_summary} {existing_summary}".strip() if existing_summary else det_summary
+                )
+                review_result = merged
+            block_msg = f"{det_summary} Review the full diff or reply `apply force` to override."
+            return {
+                "ok": False,
+                "proposal_id": pid_clean,
+                "project_ids": list(needed_pids),
+                "blocked_by_review": True,
+                "proposal_deleted": False,
+                "applied_files": [],
+                "deleted_files": [],
+                "conflict_files": [],
+                "skipped_files": [],
+                "strict_blocked_files": [],
+                "review_result": review_result,
+                "warnings": [block_msg],
+                "error": {
+                    "type": "reconciler_review_blocked",
+                    "code": "deterministic_risk_blocked",
+                    "message": block_msg,
+                },
+            }
+
+    apply_keystore: MirrorKeyStore | None = None
+    any_encrypted = any(
+        _is_mirror_store_encrypted(cfg.state_dir, cfg.project_id)
+        for cfg in project_configs.values()
+    )
+    if project_configs and (any_encrypted or keystore is not None):
+        first_state_dir = next(iter(project_configs.values())).state_dir
+        try:
+            apply_keystore = (
+                keystore
+                if keystore is not None
+                else resolve_default_keystore(
+                    key_file_dir=keystore_dir,
+                    state_dir=first_state_dir,
+                )
+            )
+            if isinstance(apply_keystore, KeyFileKeyStore):
+                for cfg in project_configs.values():
+                    apply_keystore.validate_separated_from(cfg.state_dir)
+        except KeyStoreError as exc:
+            return {
+                "ok": False,
+                "proposal_id": pid_clean,
+                "project_ids": list(needed_pids),
+                "error": {"code": "keystore_error", "message": sanitize_audit_text(str(exc), max_length=240)},
+            }
+
+    try:
+        apply_results = apply_staged_proposal(
+            proposal,
+            project_configs,
+            selected_paths=None,
+            force_conflicts=force,
+            keystore=apply_keystore,
+        )
+    except OptionalDependencyError:
+        return {
+            "ok": False,
+            "proposal_id": pid_clean,
+            "project_ids": list(needed_pids),
+            "error": {
+                "code": "encryption_unavailable",
+                "message": "Optional 'cryptography' package is required to apply a proposal on an encrypted mirror.",
+            },
+        }
+    except (KeyStoreError, MirrorSecurityError, MirrorConflictError, ContractValidationError, ValueError, OSError) as exc:
+        return {
+            "ok": False,
+            "proposal_id": pid_clean,
+            "project_ids": list(needed_pids),
+            "error": {
+                "code": "proposal_apply_failed",
+                "message": sanitize_audit_text(str(exc), max_length=240),
+            },
+        }
+
+    applied_files: list[str] = []
+    deleted_files: list[str] = []
+    conflict_files: list[str] = []
+    skipped_files: list[str] = []
+    strict_blocked_files: list[str] = []
+    warnings: list[str] = []
+    registry_dirty = False
+
+    for proj_id, res in apply_results.items():
+        applied_files.extend(res.applied_files)
+        deleted_files.extend(res.deleted_files)
+        conflict_files.extend(res.conflict_files)
+        skipped_files.extend(res.skipped_files)
+        strict_blocked_files.extend(res.strict_blocked_files)
+        warnings.extend(sanitize_audit_text(str(w), max_length=240) for w in res.warnings if str(w).strip())
+        if res.resync_result is not None:
+            reg.upsert(project_configs[proj_id], res.resync_result)
+            registry_dirty = True
+
+    if registry_dirty:
+        try:
+            reg.save()
+        except (MirrorSecurityError, MirrorConflictError, ContractValidationError, OSError) as exc:
+            warnings.append(sanitize_audit_text(f"Mirror registry save warning: {exc}", max_length=240))
+
+    has_conflicts = bool(conflict_files or strict_blocked_files)
+    proposal_deleted = False
+    if not has_conflicts and not skipped_files:
+        proposal_deleted = store.delete(pid_clean)
+
+    return {
+        "ok": not has_conflicts,
+        "proposal_id": pid_clean,
+        "project_ids": list(needed_pids),
+        "proposal_deleted": proposal_deleted,
+        "applied_files": applied_files,
+        "deleted_files": deleted_files,
+        "conflict_files": conflict_files,
+        "skipped_files": skipped_files,
+        "strict_blocked_files": strict_blocked_files,
+        "review_result": review_result,
+        "warnings": warnings,
+    }
+
+
+def _reject_proposal_standalone(
+    proposal_id: str,
+    *,
+    proposals_dir: Path,
+) -> dict[str, Any]:
+    """Standalone proposal-discard flow used when `SandboxBridgeHandler` runs without `proxy.py`."""
+    try:
+        pid_clean = _validate_proposal_id(proposal_id)
+    except (MirrorSecurityError, ContractValidationError) as exc:
+        return {
+            "ok": False,
+            "proposal_id": proposal_id,
+            "error": {"code": "invalid_proposal_id", "message": sanitize_audit_text(str(exc), max_length=240)},
+        }
+    try:
+        store = StagedProposalStore(proposals_dir)
+        deleted = store.delete(pid_clean)
+    except (MirrorSecurityError, MirrorConflictError, ContractValidationError, OSError) as exc:
+        return {
+            "ok": False,
+            "proposal_id": pid_clean,
+            "error": {"code": "proposal_reject_failed", "message": sanitize_audit_text(str(exc), max_length=240)},
+        }
+    return {
+        "ok": True,
+        "proposal_id": pid_clean,
+        "deleted": bool(deleted),
+    }
+
+
+def _format_chat_proposal_reply(
+    *,
+    cmd: ChatProposalCommand,
+    proposal_id: str | None,
+    result: Mapping[str, Any] | None,
+    dashboard_base_url: str,
+) -> tuple[str, str, str | None]:
+    """Format a plain-English host response for chat `apply` / `apply force` / `discard`.
+
+    Returns `(reply_text, outcome, error_code)`.
+    """
+    if proposal_id is None:
+        verb = "discard" if cmd.action == "discard" else "apply"
+        return (
+            f"No staged edit was found in this thread. Reply `{verb} <proposal_id>` "
+            f"or open {dashboard_base_url}/#proposals.",
+            "ok",
+            "no_thread_proposal",
+        )
+
+    res = result or {}
+    diff_url = f"{dashboard_base_url}/#proposals/{proposal_id}"
+
+    if cmd.action == "discard":
+        if res.get("ok") and res.get("deleted"):
+            return f"Discarded staged edit `{proposal_id}`.", "ok", None
+        if res.get("not_found") or (res.get("ok") and not res.get("deleted")):
+            return (
+                f"Staged edit `{proposal_id}` was not found (it may already be applied, discarded, or expired).",
+                "ok",
+                "proposal_not_found",
+            )
+        err_obj = res.get("error") if isinstance(res.get("error"), Mapping) else {}
+        err_msg = sanitize_audit_text(
+            str(err_obj.get("message") or "Could not discard staged edit."),
+            max_length=240,
+        )
+        return (
+            f"Review & Apply stopped for `{proposal_id}`: {err_msg}",
+            "error",
+            str(err_obj.get("code") or "proposal_reject_failed"),
+        )
+
+    # action == "apply"
+    if res.get("not_found"):
+        return (
+            f"Staged edit `{proposal_id}` was not found (it may already be applied, discarded, or expired).",
+            "ok",
+            "proposal_not_found",
+        )
+
+    if res.get("blocked_by_review"):
+        rev = res.get("review_result") if isinstance(res.get("review_result"), Mapping) else {}
+        err_obj = res.get("error") if isinstance(res.get("error"), Mapping) else {}
+        summary = sanitize_audit_text(
+            str(rev.get("summary") or err_obj.get("message") or "Safety scan flagged issues."),
+            max_length=240,
+        )
+        bullets: list[str] = []
+        seen_bullets: set[str] = set()
+
+        def _add_bullet(raw_text: str) -> None:
+            clean = sanitize_audit_text(raw_text, max_length=200)
+            if not clean:
+                return
+            key = clean.lower()
+            if key not in seen_bullets and len(bullets) < 8:
+                seen_bullets.add(key)
+                bullets.append(clean)
+
+        for raw_b in rev.get("spotlight_bullets") or ():
+            if isinstance(raw_b, str):
+                _add_bullet(raw_b)
+        for finding in rev.get("findings") or ():
+            if not isinstance(finding, Mapping):
+                continue
+            fpath = str(finding.get("path") or "").strip()
+            fline = finding.get("line")
+            fsum = str(finding.get("summary") or "").strip()
+            if not fsum:
+                continue
+            anchor = (
+                f"{fpath}:{fline}"
+                if (fpath and isinstance(fline, int) and not isinstance(fline, bool) and fline >= 1)
+                else fpath
+            )
+            _add_bullet(f"{anchor}: {fsum}" if anchor else fsum)
+        diff_risk = rev.get("diff_risk") if isinstance(rev.get("diff_risk"), Mapping) else {}
+        for flag in diff_risk.get("flags") or ():
+            if not isinstance(flag, Mapping):
+                continue
+            fpath = str(flag.get("path") or "").strip()
+            fline = flag.get("line")
+            ftitle = str(flag.get("title") or flag.get("detail") or "").strip()
+            if not ftitle:
+                continue
+            anchor = (
+                f"{fpath}:{fline}"
+                if (fpath and isinstance(fline, int) and not isinstance(fline, bool) and fline >= 1)
+                else fpath
+            )
+            _add_bullet(f"{anchor}: {ftitle}" if anchor else ftitle)
+
+        lines = [f"Review & Apply blocked for `{proposal_id}`: {summary}"]
+        for b in bullets:
+            lines.append(f"- {b}")
+        lines.append(
+            f"Review the full diff at {diff_url}, or reply `apply force` to apply anyway (or `discard` to drop)."
+        )
+        return "\n".join(lines), "blocked_policy", str(err_obj.get("code") or "review_blocked")
+
+    conflict_files = [str(p) for p in (res.get("conflict_files") or ()) if str(p).strip()]
+    strict_blocked = [str(p) for p in (res.get("strict_blocked_files") or ()) if str(p).strip()]
+    applied_files = [str(p) for p in (res.get("applied_files") or ()) if str(p).strip()]
+    deleted_files = [str(p) for p in (res.get("deleted_files") or ()) if str(p).strip()]
+    warnings = [sanitize_audit_text(str(w), max_length=240) for w in (res.get("warnings") or ()) if str(w).strip()]
+
+    if conflict_files or strict_blocked:
+        reasons: list[str] = []
+        if conflict_files:
+            reasons.append(f"{len(conflict_files)} conflicted file(s)")
+        if strict_blocked:
+            reasons.append(f"{len(strict_blocked)} Sensitive (STRICT)-protected file(s)")
+        lines = [f"Review & Apply stopped for `{proposal_id}`: " + " and ".join(reasons) + "."]
+        if applied_files or deleted_files:
+            partial_n = len(applied_files) + len(deleted_files)
+            lines.append(f"Applied {partial_n} other file(s) before stopping.")
+        if conflict_files:
+            lines.append("Conflicted files:")
+            for rel in conflict_files:
+                lines.append(f"- {rel}")
+        if strict_blocked:
+            lines.append("Blocked Sensitive (STRICT) files (stay blocked even with `apply force`):")
+            for rel in strict_blocked:
+                lines.append(f"- {rel}")
+        if conflict_files:
+            lines.append(
+                f"Review the full diff at {diff_url}, reply `apply force` to override non-strict conflicts, or reply `discard` to drop."
+            )
+        else:
+            lines.append(
+                f"Sensitive (STRICT) files stay blocked even with `apply force`. Review at {diff_url} or reply `discard` to drop."
+            )
+        return "\n".join(lines), "blocked_policy", "proposal_conflicts_remaining"
+
+    if res.get("ok"):
+        project_ids = [str(p).strip() for p in (res.get("project_ids") or ()) if str(p).strip()]
+        projects_label = ", ".join(project_ids) if project_ids else "workspace"
+        total_count = len(applied_files) + len(deleted_files)
+        lines = [f"Applied {total_count} file(s) from `{proposal_id}` to {projects_label}:"]
+        for rel in applied_files:
+            lines.append(f"- {rel}")
+        for rel in deleted_files:
+            lines.append(f"- {rel} (deleted)")
+        if warnings:
+            lines.append("Warnings:")
+            for w in warnings:
+                lines.append(f"- {w}")
+        return "\n".join(lines), "ok", None
+
+    err_obj = res.get("error") if isinstance(res.get("error"), Mapping) else {}
+    err_msg = sanitize_audit_text(
+        str(err_obj.get("message") or "Unable to apply staged edit."),
+        max_length=240,
+    )
+    return (
+        f"Review & Apply stopped for `{proposal_id}`: {err_msg}",
+        "error",
+        str(err_obj.get("code") or "proposal_apply_failed"),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3584,6 +4356,8 @@ class SandboxBridgeHandler:
         dashboard_port: int = DEFAULT_DASHBOARD_PORT,
         dashboard_base_url: str | None = None,
         tee_chat_fn: Callable[..., dict[str, Any]] | None = None,
+        proposal_apply_fn: Callable[..., Mapping[str, Any]] | None = None,
+        proposal_reject_fn: Callable[[str], Mapping[str, Any]] | None = None,
     ) -> None:
         self.mirrors_root = (
             Path(mirrors_root).expanduser()
@@ -3628,6 +4402,8 @@ class SandboxBridgeHandler:
             if env_public_url is not None and env_public_url != "":
                 normalize_public_dashboard_url(env_public_url)
         self.tee_chat_fn = tee_chat_fn
+        self.proposal_apply_fn = proposal_apply_fn
+        self.proposal_reject_fn = proposal_reject_fn
 
     def __call__(
         self,
@@ -3647,6 +4423,8 @@ class SandboxBridgeHandler:
         mirror_keystore_dir: Path | None = None,
         on_sse_start: Callable[[Mapping[str, str]], None] | None = None,
         on_sse_chunk: Callable[[Mapping[str, Any] | str], None] | None = None,
+        proposal_apply_fn: Callable[..., Mapping[str, Any]] | None = None,
+        proposal_reject_fn: Callable[[str], Mapping[str, Any]] | None = None,
     ) -> SandboxBridgeResult:
         return self.handle_chat_completion(
             payload,
@@ -3664,6 +4442,8 @@ class SandboxBridgeHandler:
             mirror_keystore_dir=mirror_keystore_dir,
             on_sse_start=on_sse_start,
             on_sse_chunk=on_sse_chunk,
+            proposal_apply_fn=proposal_apply_fn,
+            proposal_reject_fn=proposal_reject_fn,
         )
 
     def handle_chat_completion(
@@ -3684,6 +4464,8 @@ class SandboxBridgeHandler:
         mirror_keystore_dir: Path | None = None,
         on_sse_start: Callable[[Mapping[str, str]], None] | None = None,
         on_sse_chunk: Callable[[Mapping[str, Any] | str], None] | None = None,
+        proposal_apply_fn: Callable[..., Mapping[str, Any]] | None = None,
+        proposal_reject_fn: Callable[[str], Mapping[str, Any]] | None = None,
     ) -> SandboxBridgeResult:
         started = time.monotonic()
         eff_req_id = request_id or f"req_{uuid.uuid4().hex[:16]}"
@@ -3840,6 +4622,35 @@ class SandboxBridgeHandler:
                 http_status=400,
                 error_type="invalid_request_error",
                 error_code="zdr_unconfigured",
+            )
+
+        # 3b. Host-intercepted chat `apply` / `apply force` / `discard` (0 cloud bytes, cross-platform, before Seatbelt!)
+        chat_cmd = parse_chat_proposal_command(payload.get("messages"))
+        if chat_cmd is not None:
+            return self._handle_chat_proposal_command(
+                cmd=chat_cmd,
+                raw_messages=payload.get("messages"),
+                stream=stream,
+                ctrl=ctrl,
+                response_model=raw_model or spec.model_id,
+                eff_req_id=eff_req_id,
+                eff_trace_id=eff_trace_id,
+                eff_mirrors_root=eff_mirrors_root,
+                eff_proposals_dir=eff_proposals_dir,
+                eff_keystore=eff_keystore,
+                eff_keystore_dir=eff_keystore_dir,
+                resolved_dashboard_base_url=resolved_dashboard_base_url,
+                audit_ledger=audit_ledger,
+                shield_event_log=shield_event_log,
+                on_sse_start=on_sse_start,
+                on_sse_chunk=on_sse_chunk,
+                started=started,
+                proposal_apply_fn=(
+                    proposal_apply_fn if proposal_apply_fn is not None else self.proposal_apply_fn
+                ),
+                proposal_reject_fn=(
+                    proposal_reject_fn if proposal_reject_fn is not None else self.proposal_reject_fn
+                ),
             )
 
         # 4. macOS Seatbelt gate (never downgrade to unsandboxed execution)
@@ -4202,8 +5013,9 @@ class SandboxBridgeHandler:
                     if staged is not None:
                         footer = (
                             f"\n\nReview & Apply: staged {len(staged.files)} file(s) as "
-                            f"`{staged.proposal_id}` (`privacy-kit proposals review {staged.proposal_id}` "
-                            f"or {resolved_dashboard_base_url}/#proposals/{staged.proposal_id})."
+                            f"`{staged.proposal_id}` — reply `apply` to save, `discard` to drop, "
+                            f"or review at {resolved_dashboard_base_url}/#proposals/{staged.proposal_id} "
+                            f"(`privacy-kit proposals review {staged.proposal_id}`)."
                         )
                         if not stream:
                             final_text += footer
@@ -4387,6 +5199,165 @@ class SandboxBridgeHandler:
             )
         finally:
             _cleanup_session_dir(session_dir, base_real=base_real)
+
+    def _handle_chat_proposal_command(
+        self,
+        *,
+        cmd: ChatProposalCommand,
+        raw_messages: Any,
+        stream: bool,
+        ctrl: ControlCenterSettings,
+        response_model: str,
+        eff_req_id: str,
+        eff_trace_id: str,
+        eff_mirrors_root: Path,
+        eff_proposals_dir: Path,
+        eff_keystore: MirrorKeyStore | None,
+        eff_keystore_dir: Path | None,
+        resolved_dashboard_base_url: str,
+        audit_ledger: AuditLedger | None,
+        shield_event_log: LocalShieldEventLog | None,
+        on_sse_start: Callable[[Mapping[str, str]], None] | None,
+        on_sse_chunk: Callable[[Mapping[str, Any] | str], None] | None,
+        started: float,
+        proposal_apply_fn: Callable[..., Mapping[str, Any]] | None,
+        proposal_reject_fn: Callable[[str], Mapping[str, Any]] | None,
+    ) -> SandboxBridgeResult:
+        """Execute a host-intercepted `apply` / `apply force` / `discard` command with 0 cloud bytes."""
+        resolved_pid = cmd.proposal_id or find_thread_staged_proposal_id(raw_messages)
+        action_result: Mapping[str, Any] | None = None
+
+        if resolved_pid is not None:
+            if cmd.action == "apply":
+                if proposal_apply_fn is not None:
+                    action_result = proposal_apply_fn(
+                        resolved_pid,
+                        force=cmd.force,
+                        enforce_deterministic_risk_gate=True,
+                    )
+                else:
+                    action_result = _apply_proposal_standalone(
+                        resolved_pid,
+                        force=cmd.force,
+                        enforce_deterministic_risk_gate=True,
+                        mirrors_root=eff_mirrors_root,
+                        proposals_dir=eff_proposals_dir,
+                        ctrl=ctrl,
+                        keystore=eff_keystore,
+                        keystore_dir=eff_keystore_dir,
+                    )
+            else:
+                if proposal_reject_fn is not None:
+                    action_result = proposal_reject_fn(resolved_pid)
+                else:
+                    action_result = _reject_proposal_standalone(
+                        resolved_pid,
+                        proposals_dir=eff_proposals_dir,
+                    )
+
+        reply_text, outcome, error_code = _format_chat_proposal_reply(
+            cmd=cmd,
+            proposal_id=resolved_pid,
+            result=action_result,
+            dashboard_base_url=resolved_dashboard_base_url,
+        )
+
+        completion_id = f"chatcmpl-{uuid.uuid4().hex[:20]}"
+        created_ts = int(time.time())
+        privacy_headers = {
+            "X-Privacy-Tier": Tier.TIER_1_LOCAL.value,
+            "X-Privacy-Preset": Preset.LOCAL.value,
+            "X-Privacy-Trace-Id": eff_trace_id,
+            "X-Privacy-Sandbox-Cli": "host_proposal",
+        }
+
+        if stream:
+            try:
+                if on_sse_start is not None:
+                    on_sse_start(privacy_headers)
+                if on_sse_chunk is not None:
+                    on_sse_chunk(
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": response_model,
+                            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                        }
+                    )
+                    on_sse_chunk(
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": response_model,
+                            "choices": [{"index": 0, "delta": {"content": reply_text}, "finish_reason": None}],
+                        }
+                    )
+                    on_sse_chunk(
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": response_model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        }
+                    )
+                    on_sse_chunk("[DONE]")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        verdict = "pass" if outcome == "ok" else ("blocked" if outcome == "blocked_policy" else "error")
+        _record_bridge_telemetry(
+            audit_ledger=audit_ledger,
+            shield_event_log=shield_event_log,
+            request_id=eff_req_id,
+            trace_id=eff_trace_id,
+            model_id=response_model,
+            cli="host_proposal",
+            outcome=outcome,
+            verdict=verdict,
+            bytes_outbound=0,
+            latency_ms=(time.monotonic() - started) * 1000.0,
+            entities_masked_counts={},
+            permanently_removed_counts={},
+            hidden_items=(),
+            images_processed_local=0,
+            leak_guard_passed=True,
+            error_code=error_code,
+            proposal_id=resolved_pid,
+        )
+
+        if stream:
+            return SandboxBridgeResult(
+                streamed=True,
+                response_body=None,
+                privacy_headers=privacy_headers,
+            )
+
+        resp_body = {
+            "id": completion_id,
+            "object": "chat.completion",
+            "created": created_ts,
+            "model": response_model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": reply_text},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+            },
+        }
+        return SandboxBridgeResult(
+            streamed=False,
+            response_body=resp_body,
+            privacy_headers=privacy_headers,
+        )
 
     def _invoke_tee_chat(
         self,
@@ -4760,6 +5731,7 @@ __all__ = [
     "AI_PRIVACY_KIT_ANTIGRAVITY_BIN_ENV",
     "AI_PRIVACY_KIT_MCP_COMMAND_ENV",
     "AI_PRIVACY_KIT_PUBLIC_URL_ENV",
+    "ChatProposalCommand",
     "SANDBOX_BRIDGE_MODELS",
     "SANDBOX_BRIDGE_SCHEMA_VERSION",
     "SANDBOX_REASONING_EFFORTS",
@@ -4773,9 +5745,11 @@ __all__ = [
     "build_default_sandbox_chat_handler",
     "discover_antigravity_binary",
     "extract_reasoning_effort",
+    "find_thread_staged_proposal_id",
     "is_sandbox_bridge_model",
     "list_sandbox_bridge_models",
     "normalize_public_dashboard_url",
+    "parse_chat_proposal_command",
     "resolve_bridge_mcp_command",
     "resolve_dashboard_base_url",
     "resolve_sandbox_bridge_model",

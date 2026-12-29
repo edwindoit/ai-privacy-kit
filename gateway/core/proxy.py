@@ -10351,7 +10351,14 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         }
         return rev_dict
 
-    def _handle_post_proposal_apply(self, raw_proposal_id: str, payload: Mapping[str, Any]) -> None:
+    def _execute_proposal_apply(
+        self,
+        raw_proposal_id: str,
+        *,
+        force: bool = False,
+        selected_paths: list[str] | None = None,
+        enforce_deterministic_risk_gate: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
         try:
             proposal_id = _validate_proposal_id(raw_proposal_id)
         except (MirrorSecurityError, ContractValidationError) as exc:
@@ -10373,25 +10380,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "mirrors_not_configured",
                 "Mirror management is not configured on this server.",
             )
-
-        force = payload.get("force", False)
-        if not isinstance(force, bool):
-            raise _HttpRequestError(
-                400, "invalid_request_error", "invalid_force_flag", "Field 'force' must be a boolean."
-            )
-        raw_selected = payload.get("selected_paths")
-        selected_paths: list[str] | None = None
-        if raw_selected is not None:
-            if not isinstance(raw_selected, list) or any(
-                not isinstance(p, str) or not p.strip() for p in raw_selected
-            ):
-                raise _HttpRequestError(
-                    400,
-                    "invalid_request_error",
-                    "invalid_selected_paths",
-                    "Field 'selected_paths' must be a list of non-empty relative paths.",
-                )
-            selected_paths = [p.strip() for p in raw_selected]
 
         ctrl_settings = self._state.control_store.get()
 
@@ -10443,28 +10431,125 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             if rev_verdict in ("block", "blockers")
                             else "Local reconciler review failed or returned an unverified result; pass force=true to override."
                         )
-                        self._send_json(
-                            409,
-                            {
-                                "ok": False,
-                                "proposal_id": proposal_id,
-                                "blocked_by_review": True,
-                                "proposal_deleted": False,
-                                "applied_files": [],
-                                "deleted_files": [],
-                                "conflict_files": [],
-                                "skipped_files": [],
-                                "strict_blocked_files": [],
-                                "review_result": review_result,
-                                "warnings": [block_msg],
-                                "error": {
-                                    "type": "reconciler_review_blocked",
-                                    "code": "review_blocked",
-                                    "message": block_msg,
-                                },
+                        return 409, {
+                            "ok": False,
+                            "proposal_id": proposal_id,
+                            "project_ids": list(needed_pids),
+                            "blocked_by_review": True,
+                            "proposal_deleted": False,
+                            "applied_files": [],
+                            "deleted_files": [],
+                            "conflict_files": [],
+                            "skipped_files": [],
+                            "strict_blocked_files": [],
+                            "review_result": review_result,
+                            "warnings": [block_msg],
+                            "error": {
+                                "type": "reconciler_review_blocked",
+                                "code": "review_blocked",
+                                "message": block_msg,
                             },
+                        }
+
+                if not force and enforce_deterministic_risk_gate:
+                    if selected_paths is not None:
+                        sel_set = {
+                            norm
+                            for p in selected_paths
+                            if isinstance(p, str) and (norm := _normalize_filter_relpath(p))
+                        }
+                        files_to_scan = tuple(
+                            sf
+                            for sf in proposal.files
+                            if (
+                                sf.real_relpath in sel_set
+                                or sf.mirror_relpath in sel_set
+                                or f"{sf.project_id}/{sf.real_relpath}" in sel_set
+                                or f"{sf.project_id}/{sf.mirror_relpath}" in sel_set
+                            )
                         )
-                        return
+                    else:
+                        files_to_scan = proposal.files
+                    diff_risk_report = scan_diff_risks(files_to_scan)
+                    has_high_risk = (
+                        diff_risk_report.risk_level == "high"
+                        or any(f.severity == "high" for f in diff_risk_report.flags)
+                    )
+                    if has_high_risk:
+                        high_flags = [f for f in diff_risk_report.flags if f.severity == "high"]
+                        risk_bullets = list(diff_risk_report.spotlight_bullets(max_items=5))
+                        det_summary = (
+                            f"Deterministic Layer-1 safety scan flagged {len(high_flags)} high-risk diff issue(s)."
+                        )
+                        if review_result is None:
+                            review_result = {
+                                "schema_version": "reconciler_review.v1",
+                                "status": "ok",
+                                "verdict": "blockers",
+                                "ai_reviewed": False,
+                                "not_ai_reviewed": True,
+                                "approved": False,
+                                "blocked": True,
+                                "model": "",
+                                "endpoint_label": "deterministic_layer1",
+                                "findings": [
+                                    {
+                                        "severity": "blocker",
+                                        "path": f.path,
+                                        "line": f.line,
+                                        "summary": f.title,
+                                        "suggestion": f.detail,
+                                    }
+                                    for f in high_flags
+                                ],
+                                "conflict_resolutions": [],
+                                "spotlight_bullets": risk_bullets,
+                                "summary": det_summary,
+                                "elapsed_ms": 0.0,
+                                "bytes_sent_to_cloud": 0,
+                                "triggers": ["deterministic_high_risk"],
+                                "error": None,
+                                "diff_risk": diff_risk_report.to_dict(),
+                            }
+                        else:
+                            merged = dict(review_result)
+                            merged["diff_risk"] = diff_risk_report.to_dict()
+                            existing_bullets = list(merged.get("spotlight_bullets") or [])
+                            for b in risk_bullets:
+                                if b not in existing_bullets:
+                                    existing_bullets.append(b)
+                            merged["spotlight_bullets"] = existing_bullets[:5]
+                            merged["blocked"] = True
+                            merged["verdict"] = "blockers"
+                            existing_summary = str(merged.get("summary") or "").strip()
+                            merged["summary"] = (
+                                f"{det_summary} {existing_summary}".strip()
+                                if existing_summary
+                                else det_summary
+                            )
+                            review_result = merged
+                        block_msg = (
+                            f"{det_summary} Review the full diff or reply `apply force` to override."
+                        )
+                        return 409, {
+                            "ok": False,
+                            "proposal_id": proposal_id,
+                            "project_ids": list(needed_pids),
+                            "blocked_by_review": True,
+                            "proposal_deleted": False,
+                            "applied_files": [],
+                            "deleted_files": [],
+                            "conflict_files": [],
+                            "skipped_files": [],
+                            "strict_blocked_files": [],
+                            "review_result": review_result,
+                            "warnings": [block_msg],
+                            "error": {
+                                "type": "reconciler_review_blocked",
+                                "code": "deterministic_risk_blocked",
+                                "message": block_msg,
+                            },
+                        }
 
                 has_vault_project = any(cfg.profile == "vault" for cfg in project_configs.values())
                 vault_learned_names = (
@@ -10568,6 +10653,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             resp_payload: dict[str, Any] = {
                 "ok": not has_conflicts,
                 "proposal_id": proposal_id,
+                "project_ids": list(needed_pids),
                 "proposal_deleted": proposal_deleted,
                 "applied_files": applied_files,
                 "deleted_files": deleted_files,
@@ -10583,9 +10669,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "code": "proposal_conflicts_remaining",
                     "message": "Proposal has unresolved conflicts or STRICT-blocked files; staged proposal retained.",
                 }
-            self._send_json(status_code, resp_payload)
+            return status_code, resp_payload
 
-    def _handle_post_proposal_reject(self, raw_proposal_id: str) -> None:
+    def _execute_proposal_reject(self, raw_proposal_id: str) -> tuple[int, dict[str, Any]]:
         try:
             proposal_id = _validate_proposal_id(raw_proposal_id)
         except (MirrorSecurityError, ContractValidationError) as exc:
@@ -10612,14 +10698,43 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             ) from exc
 
         self._invalidate_mirrors_cache()
-        self._send_json(
-            200,
-            {
-                "ok": True,
-                "proposal_id": proposal_id,
-                "deleted": bool(deleted),
-            },
+        return 200, {
+            "ok": True,
+            "proposal_id": proposal_id,
+            "deleted": bool(deleted),
+        }
+
+    def _handle_post_proposal_apply(self, raw_proposal_id: str, payload: Mapping[str, Any]) -> None:
+        force = payload.get("force", False)
+        if not isinstance(force, bool):
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_force_flag", "Field 'force' must be a boolean."
+            )
+        raw_selected = payload.get("selected_paths")
+        selected_paths: list[str] | None = None
+        if raw_selected is not None:
+            if not isinstance(raw_selected, list) or any(
+                not isinstance(p, str) or not p.strip() for p in raw_selected
+            ):
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "invalid_selected_paths",
+                    "Field 'selected_paths' must be a list of non-empty relative paths.",
+                )
+            selected_paths = [p.strip() for p in raw_selected]
+
+        status_code, resp_payload = self._execute_proposal_apply(
+            raw_proposal_id,
+            force=force,
+            selected_paths=selected_paths,
+            enforce_deterministic_risk_gate=False,
         )
+        self._send_json(status_code, resp_payload)
+
+    def _handle_post_proposal_reject(self, raw_proposal_id: str) -> None:
+        status_code, resp_payload = self._execute_proposal_reject(raw_proposal_id)
+        self._send_json(status_code, resp_payload)
 
     def _resolve_diagnostics_runner(self, name: str) -> Callable[..., Any] | None:
         if name == "selftest" and self._state.selftest_runner is not None:
@@ -12169,6 +12284,59 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
             raise _HttpRequestError(http_status, error_type, error_code, clean_msg) from cause
 
+        def _proposal_apply_cb(
+            raw_proposal_id: str,
+            *,
+            force: bool = False,
+            enforce_deterministic_risk_gate: bool = True,
+        ) -> dict[str, Any]:
+            try:
+                _status_code, resp_data = self._execute_proposal_apply(
+                    raw_proposal_id,
+                    force=force,
+                    selected_paths=None,
+                    enforce_deterministic_risk_gate=enforce_deterministic_risk_gate,
+                )
+                return resp_data
+            except _HttpRequestError as exc:
+                if exc.status_code == 404 and exc.error_code == "proposal_not_found":
+                    return {
+                        "ok": False,
+                        "not_found": True,
+                        "proposal_id": raw_proposal_id,
+                        "error": {
+                            "type": exc.error_type,
+                            "code": exc.error_code,
+                            "message": exc.message,
+                        },
+                    }
+                return {
+                    "ok": False,
+                    "http_status": exc.status_code,
+                    "proposal_id": raw_proposal_id,
+                    "error": {
+                        "type": exc.error_type,
+                        "code": exc.error_code,
+                        "message": exc.message,
+                    },
+                }
+
+        def _proposal_reject_cb(raw_proposal_id: str) -> dict[str, Any]:
+            try:
+                _status_code, resp_data = self._execute_proposal_reject(raw_proposal_id)
+                return resp_data
+            except _HttpRequestError as exc:
+                return {
+                    "ok": False,
+                    "http_status": exc.status_code,
+                    "proposal_id": raw_proposal_id,
+                    "error": {
+                        "type": exc.error_type,
+                        "code": exc.error_code,
+                        "message": exc.message,
+                    },
+                }
+
         try:
             result = handler(
                 payload,
@@ -12186,6 +12354,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 mirror_keystore_dir=self._state.mirror_keystore_dir,
                 on_sse_start=_on_sse_start,
                 on_sse_chunk=_on_sse_chunk,
+                proposal_apply_fn=_proposal_apply_cb,
+                proposal_reject_fn=_proposal_reject_cb,
             )
         except SandboxBridgeError as exc:
             _fail_or_sse(exc.http_status, exc.error_type, exc.error_code, str(exc), exc)
