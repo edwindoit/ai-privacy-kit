@@ -206,48 +206,18 @@ _SEALED_LEGACY_DIRECT_HEADER_RE = re.compile(
     re.MULTILINE,
 )
 
-# Line-anchored HTML comment markers and host-generated wrapper header patterns used to strip
-# wrapper boilerplate from enclave history and deduplicate model-echoed headers.
-_SEALED_START_MARKER_LINE_RE = re.compile(
-    r"^[ \t]*" + re.escape(SEALED_TEE_START_MARKER) + r"[ \t]*(?:\r?\n|$)",
-    re.MULTILINE,
-)
-_SEALED_END_MARKER_LINE_RE = re.compile(
-    r"^[ \t]*" + re.escape(SEALED_TEE_END_MARKER) + r"[ \t]*(?:\r?\n|$)",
-    re.MULTILINE,
-)
-_SEALED_HEADING_LINE_CORE = (
-    r"(?:"
+# Single-line, strictly O(N) patterns used to strip host-generated sealed wrapper boilerplate
+# from assistant enclave history and deduplicate model-echoed headers.
+_SEALED_HEADING_SINGLE_LINE_RE = re.compile(
+    r"^(?:"
     r"#{1,6}[ \t]+(?:🔒[ \t]*)?Private Cloud AI[ \t]+\(Sealed[^)\r\n]*\)"
     r"|"
     r"\*\*(?:🔒[ \t]*)?Private Cloud AI[ \t]+\([^)\r\n]+\)\*\*(?:[ \t]*·[ \t]*\*[^*\r\n]+\*)?"
-    r")"
+    r")$"
 )
-_SEALED_FOLLOWING_META_OPT = (
-    r"(?:"
-    r"[ \t]*\*(?!\*)[^\r\n]+(?<!\*)\*[ \t]*(?:\r?\n|$)"
-    r"|"
-    r"[ \t]*\r?\n[ \t]*\*(?!\*)[^\r\n]*(?:\bRead[ \t]+\d+[ \t]+(?:sensitive|local)[ \t]+file\(s\)|·)[^\r\n]*(?<!\*)\*[ \t]*(?:\r?\n|$)"
-    r")?"
-)
-_SEALED_WRAPPER_HEADER_BLOCK_RE = re.compile(
-    r"(?:^[ \t]*---[ \t]*\r?\n(?:[ \t]*\r?\n)*)?"
-    r"^[ \t]*" + _SEALED_HEADING_LINE_CORE + r"[ \t]*(?:\r?\n|$)"
-    + _SEALED_FOLLOWING_META_OPT,
-    re.MULTILINE,
-)
-_SEALED_ECHOED_FILES_META_LINE_RE = re.compile(
-    r"^[ \t]*\*(?!\*)[^\r\n]*\bRead[ \t]+\d+[ \t]+(?:sensitive|local)[ \t]+file\(s\)[^\r\n]*(?<!\*)\*[ \t]*(?:\r?\n|$)",
-    re.MULTILINE,
-)
-_LEADING_ECHOED_SEALED_HEADER_RE = re.compile(
-    r"\A(?:"
-    r"(?:[ \t]*---[ \t]*\r?\n(?:[ \t]*\r?\n)*)?"
-    r"[ \t]*" + _SEALED_HEADING_LINE_CORE + r"[ \t]*(?:\r?\n|$)"
-    + _SEALED_FOLLOWING_META_OPT
-    + r"|"
-    r"[ \t]*\*(?!\*)[^\r\n]*\bRead[ \t]+\d+[ \t]+(?:sensitive|local)[ \t]+file\(s\)[^\r\n]*(?<!\*)\*[ \t]*(?:\r?\n|$)"
-    r")"
+_SEALED_READ_FILES_META_RE = re.compile(
+    r"\bRead[ \t]+\d+[ \t]+(?:sensitive|local)[ \t]+file\(s\)",
+    re.IGNORECASE,
 )
 
 _STOPWORDS: frozenset[str] = frozenset({
@@ -386,15 +356,149 @@ def _sanitize_sealed_metadata(text: str) -> str:
     return _escape_sealed_delimiters(cleaned)
 
 
+def _is_sealed_heading_line(line: str) -> bool:
+    """Return True iff `line` is a host-generated sealed Private Cloud AI heading (strictly O(N))."""
+    stripped = line.strip()
+    if not stripped:
+        return False
+    return _SEALED_HEADING_SINGLE_LINE_RE.match(stripped) is not None
+
+
+def _is_sealed_meta_line(line: str, *, after_heading: bool = False) -> bool:
+    """Return True iff `line` is a host-generated sealed metadata line (strictly O(N)).
+
+    Never matches normal italic prose such as `*Note: fasting blood draw.*` or
+    `*Note · measured after 12h fast*`.
+    """
+    stripped = line.strip()
+    if (
+        len(stripped) < 3
+        or not stripped.startswith("*")
+        or not stripped.endswith("*")
+        or stripped.startswith("**")
+        or stripped.endswith("**")
+    ):
+        return False
+    inner = stripped[1:-1].strip()
+    if not inner:
+        return False
+    if _SEALED_READ_FILES_META_RE.search(inner) is not None:
+        return True
+    if not after_heading:
+        return False
+    if "·" in inner:
+        left, right = inner.split("·", 1)
+        left_low = left.strip().lower()
+        right_low = right.strip().lower()
+        return (
+            left_low.endswith(" tee")
+            or left_low == "tee"
+            or left_low.startswith("local ai")
+            or left_low in ("private cloud ai", "privacy shield")
+            or right_low.startswith((
+                "no matching",
+                "sensitive file",
+                "unavailable",
+                "blocked",
+            ))
+        )
+    inner_low = inner.lower()
+    return (
+        inner_low.endswith(" tee")
+        or inner_low.startswith("local ai ")
+        or inner_low in ("local ai", "private cloud ai", "privacy shield")
+    )
+
+
 def _strip_leading_echoed_sealed_headers(text: str) -> str:
-    """Strip any leading echoed sealed Private Cloud AI headings and file-count metadata lines."""
-    cur = text.lstrip()
-    while cur:
-        m = _LEADING_ECHOED_SEALED_HEADER_RE.match(cur)
-        if m is None or m.end() == 0:
+    """Strip any leading echoed sealed Private Cloud AI headings and host metadata lines in O(N)."""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    n = len(lines)
+    i = 0
+    while i < n:
+        stripped = lines[i].strip()
+        if not stripped:
+            i += 1
+            continue
+        if stripped == "---":
+            j = i + 1
+            while j < n and not lines[j].strip():
+                j += 1
+            if j < n and _is_sealed_heading_line(lines[j]):
+                i = j + 1
+                if i < n and _is_sealed_meta_line(lines[i], after_heading=True):
+                    i += 1
+                elif i + 1 < n and not lines[i].strip() and _is_sealed_meta_line(lines[i + 1], after_heading=True):
+                    i += 2
+                continue
             break
-        cur = cur[m.end() :].lstrip()
-    return cur
+        if _is_sealed_heading_line(lines[i]):
+            i += 1
+            if i < n and _is_sealed_meta_line(lines[i], after_heading=True):
+                i += 1
+            elif i + 1 < n and not lines[i].strip() and _is_sealed_meta_line(lines[i + 1], after_heading=True):
+                i += 2
+            continue
+        if _is_sealed_meta_line(lines[i], after_heading=False):
+            i += 1
+            continue
+        break
+    return "\n".join(lines[i:]).lstrip()
+
+
+def _strip_assistant_sealed_wrapper_boilerplate(content: str) -> str:
+    """Remove HTML comment tags and host-generated sealed wrapper boilerplate in O(N) time."""
+    if not content:
+        return ""
+    # First remove marker-only lines (and any inline occurrences of the canonical comment tags).
+    filtered_lines: list[str] = []
+    for raw_line in content.splitlines():
+        if raw_line.strip() in (SEALED_TEE_START_MARKER, SEALED_TEE_END_MARKER):
+            continue
+        if SEALED_TEE_START_MARKER in raw_line or SEALED_TEE_END_MARKER in raw_line:
+            raw_line = raw_line.replace(SEALED_TEE_START_MARKER, "").replace(SEALED_TEE_END_MARKER, "")
+        filtered_lines.append(raw_line)
+
+    kept: list[str] = []
+    n = len(filtered_lines)
+    i = 0
+    while i < n:
+        stripped = filtered_lines[i].strip()
+        if stripped == "---":
+            j = i + 1
+            while j < n and not filtered_lines[j].strip():
+                j += 1
+            if j < n and _is_sealed_heading_line(filtered_lines[j]):
+                i = j + 1
+                if i < n and _is_sealed_meta_line(filtered_lines[i], after_heading=True):
+                    i += 1
+                elif (
+                    i + 1 < n
+                    and not filtered_lines[i].strip()
+                    and _is_sealed_meta_line(filtered_lines[i + 1], after_heading=True)
+                ):
+                    i += 2
+                continue
+        if _is_sealed_heading_line(filtered_lines[i]):
+            i += 1
+            if i < n and _is_sealed_meta_line(filtered_lines[i], after_heading=True):
+                i += 1
+            elif (
+                i + 1 < n
+                and not filtered_lines[i].strip()
+                and _is_sealed_meta_line(filtered_lines[i + 1], after_heading=True)
+            ):
+                i += 2
+            continue
+        if _is_sealed_meta_line(filtered_lines[i], after_heading=False):
+            i += 1
+            continue
+        kept.append(filtered_lines[i])
+        i += 1
+
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
 
 
 def format_sealed_tee_section(
@@ -493,19 +597,16 @@ def strip_sealed_tee_sections_from_turns(
 def clean_sealed_markers_for_enclave(
     turns: Sequence[tuple[str, str]],
 ) -> list[tuple[str, str]]:
-    """Remove HTML comment tags and host-generated sealed wrapper boilerplate for enclave continuity."""
+    """Remove HTML comment tags and host-generated sealed wrapper boilerplate from assistant turns."""
     out: list[tuple[str, str]] = []
     for role, content in turns:
         if not isinstance(content, str):
             out.append((role, ""))
             continue
-        cleaned = _SEALED_START_MARKER_LINE_RE.sub("", content)
-        cleaned = _SEALED_END_MARKER_LINE_RE.sub("", cleaned)
-        cleaned = cleaned.replace(SEALED_TEE_START_MARKER, "").replace(SEALED_TEE_END_MARKER, "")
-        cleaned = _SEALED_WRAPPER_HEADER_BLOCK_RE.sub("", cleaned)
-        cleaned = _SEALED_ECHOED_FILES_META_LINE_RE.sub("", cleaned)
-        cleaned = re.sub(r"(?:\r?\n){3,}", "\n\n", cleaned).strip()
-        out.append((role, cleaned))
+        if str(role or "").strip().lower() == "assistant":
+            out.append((role, _strip_assistant_sealed_wrapper_boilerplate(content)))
+        else:
+            out.append((role, content))
     return out
 
 

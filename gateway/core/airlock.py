@@ -3777,8 +3777,12 @@ _HTML_ORACLE_ATTRS: frozenset[str] = frozenset({
 _AUTHORITY_SCHEME_TAIL_RE = re.compile(
     r"(?:^|[^A-Za-z0-9_+.-])([A-Za-z][A-Za-z0-9+.-]{0,31}://)$"
 )
+_WHATWG_SPECIAL_SCHEME_TAIL_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9_+.-])((?:https?|ftp|wss?|file):[/\\])$",
+    re.IGNORECASE,
+)
 _NON_AUTHORITY_SCHEME_TAIL_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9_])((?:mailto|data|javascript|tel|sms|vbscript):)$",
+    r"(?:^|[^A-Za-z0-9_])((?:mailto|data|javascript|tel|sms|vbscript|blob):)$",
     re.IGNORECASE,
 )
 _HTML_WS_CHARS: frozenset[str] = frozenset(" \t\r\n\f")
@@ -3817,9 +3821,16 @@ class _RehydrationSinkTracker:
         "url_escaped",
         "md_paren_depth",
         "md_angle_open",
+        "md_angle_just_opened",
+        "md_is_image",
         "md_seen_non_ws",
         "md_newline_run",
         "md_escaped",
+        "md_bracket_depth",
+        "md_bracket_img_mask",
+        "md_last_closed_is_image",
+        "md_bracket_escaped",
+        "md_blank_nl_run",
         "md_ref_newlines",
         "tail",
         "at_line_start",
@@ -3849,9 +3860,16 @@ class _RehydrationSinkTracker:
         self.url_escaped: bool = False
         self.md_paren_depth: int = 0
         self.md_angle_open: bool = False
+        self.md_angle_just_opened: bool = False
+        self.md_is_image: bool = False
         self.md_seen_non_ws: bool = False
         self.md_newline_run: int = 0
         self.md_escaped: bool = False
+        self.md_bracket_depth: int = 0
+        self.md_bracket_img_mask: int = 0
+        self.md_last_closed_is_image: bool = True
+        self.md_bracket_escaped: bool = False
+        self.md_blank_nl_run: int = 0
         self.md_ref_newlines: int = 0
         self.tail: str = ""
         self.at_line_start: bool = True
@@ -4190,6 +4208,45 @@ class _RehydrationSinkTracker:
         self.url_angle_depth = 1 if self.url_open_delim == "<" else 0
         self.url_escaped = False
 
+    def peek_active_sink(self) -> str | None:
+        """Pure read-only check of whether the current position is inside any active oracle sink."""
+        if self._in_html_oracle_attr():
+            return f"html_{self.html_oracle_attr or 'attr'}"
+        if self.sink == "none":
+            return None
+        if self.sink in ("url", "url_proto_rel_pending"):
+            return "url"
+        if self.sink == "md_target":
+            return "markdown_link"
+        if self.sink in ("md_ref_pre_target", "md_ref_target", "md_ref_angle_target"):
+            return "markdown_ref_link"
+        return None
+
+    def allows_local_file_uri_rewrite(self) -> bool:
+        """Return True ONLY when rewriting a local `file:///` or `file://localhost/` URI is safe.
+
+        Permitted strictly:
+        1. Outside all sinks (`peek_active_sink() is None`), OR
+        2. At the exact start of a non-image Markdown inline link target (`md_target` with
+           `not md_is_image` and either `not md_seen_non_ws` or directly after opening `<`), OR
+        3. At the exact start of a Markdown reference definition target (`md_ref_pre_target`, or
+           `md_ref_angle_target` directly after opening `<`).
+        NEVER permitted inside HTML fetch attributes, URLs, protocol-relative URLs, or images.
+        """
+        if self._in_html_oracle_attr():
+            return False
+        if self.sink == "none":
+            return True
+        if self.sink == "md_target":
+            return (not self.md_is_image) and (
+                (not self.md_seen_non_ws) or self.md_angle_just_opened
+            )
+        if self.sink == "md_ref_pre_target":
+            return True
+        if self.sink == "md_ref_angle_target":
+            return self.md_angle_just_opened
+        return False
+
     def active_sink_for_token(self) -> str | None:
         """Return canonical sink label if a mask token at the current position must stay literal."""
         if self._in_html_oracle_attr():
@@ -4205,12 +4262,14 @@ class _RehydrationSinkTracker:
             return "url"
         if self.sink == "md_target":
             self.md_seen_non_ws = True
+            self.md_angle_just_opened = False
             self.md_newline_run = 0
             return "markdown_link"
         if self.sink == "md_ref_pre_target":
             self.sink = "md_ref_target"
             return "markdown_ref_link"
         if self.sink in ("md_ref_target", "md_ref_angle_target"):
+            self.md_angle_just_opened = False
             return "markdown_ref_link"
         return None
 
@@ -4221,10 +4280,18 @@ class _RehydrationSinkTracker:
         self.line_prefix_state = "indent"
         self.ol_digit_count = 0
         self.md_escaped = False
+        self.md_bracket_escaped = False
+        self.md_blank_nl_run = 0
         self.url_escaped = False
         if self.sink == "md_target":
             self.md_seen_non_ws = True
+            self.md_angle_just_opened = False
             self.md_newline_run = 0
+        elif self.sink == "md_ref_pre_target":
+            self.sink = "md_ref_target"
+            self.md_angle_just_opened = False
+        elif self.sink == "md_ref_angle_target":
+            self.md_angle_just_opened = False
         if self.md_ref_state == "in_label":
             self.md_ref_label_len = min(
                 _MD_REF_LABEL_MAX_LEN,
@@ -4261,10 +4328,53 @@ class _RehydrationSinkTracker:
         self.url_escaped = False
         self.md_paren_depth = 0
         self.md_angle_open = False
+        self.md_angle_just_opened = False
+        self.md_is_image = False
         self.md_seen_non_ws = False
         self.md_newline_run = 0
         self.md_escaped = False
         self.md_ref_newlines = 0
+
+    def _advance_md_brackets(self, ch: str, prev: str) -> None:
+        """Track open `[` vs `![` brackets in O(1) memory to distinguish links from images."""
+        if prev == "]" and ch != "(":
+            self.md_last_closed_is_image = True
+        if ch == "\n":
+            self.md_blank_nl_run += 1
+            self.md_bracket_escaped = False
+            if self.md_blank_nl_run >= 2:
+                self.md_bracket_depth = 0
+                self.md_bracket_img_mask = 0
+                self.md_last_closed_is_image = True
+            return
+        if ch not in " \t\r":
+            self.md_blank_nl_run = 0
+        if self.md_bracket_escaped:
+            self.md_bracket_escaped = False
+            return
+        if ch == "\\":
+            self.md_bracket_escaped = True
+            return
+        if ch == "[":
+            is_img = prev == "!"
+            if self.md_bracket_depth < 60:
+                bit = 1 << self.md_bracket_depth
+                if is_img:
+                    self.md_bracket_img_mask |= bit
+                else:
+                    self.md_bracket_img_mask &= ~bit
+            self.md_bracket_depth += 1
+        elif ch == "]":
+            if self.md_bracket_depth > 0:
+                self.md_bracket_depth -= 1
+                if self.md_bracket_depth < 60:
+                    self.md_last_closed_is_image = bool(
+                        self.md_bracket_img_mask & (1 << self.md_bracket_depth)
+                    )
+                else:
+                    self.md_last_closed_is_image = True
+            else:
+                self.md_last_closed_is_image = True
 
     def feed_char(self, ch: str) -> None:
         """Advance sink-context state machine for one non-token character."""
@@ -4298,23 +4408,28 @@ class _RehydrationSinkTracker:
         if self.sink == "md_target":
             if ch == "\n":
                 self.md_angle_open = False
+                self.md_angle_just_opened = False
                 self.md_escaped = False
                 self.md_newline_run += 1
                 if self.md_newline_run >= 2:
                     self._exit_sink()
             elif ch == "\r":
                 self.md_escaped = False
+                self.md_angle_just_opened = False
             else:
                 if ch not in " \t":
                     self.md_newline_run = 0
                 if self.md_escaped:
                     self.md_escaped = False
+                    self.md_angle_just_opened = False
                     if ch not in " \t":
                         self.md_seen_non_ws = True
                 elif ch == "\\":
                     self.md_escaped = True
                     self.md_seen_non_ws = True
+                    self.md_angle_just_opened = False
                 elif self.md_angle_open:
+                    self.md_angle_just_opened = False
                     if ch == ">":
                         self.md_angle_open = False
                 elif not self.md_seen_non_ws:
@@ -4323,6 +4438,7 @@ class _RehydrationSinkTracker:
                     elif ch == "<":
                         self.md_angle_open = True
                         self.md_seen_non_ws = True
+                        self.md_angle_just_opened = True
                     elif ch == ")":
                         self.md_paren_depth -= 1
                         if self.md_paren_depth <= 0:
@@ -4333,6 +4449,7 @@ class _RehydrationSinkTracker:
                     else:
                         self.md_seen_non_ws = True
                 else:
+                    self.md_angle_just_opened = False
                     if ch == "(":
                         self.md_paren_depth += 1
                     elif ch == ")":
@@ -4353,6 +4470,7 @@ class _RehydrationSinkTracker:
             elif ch == "<":
                 self.sink = "md_ref_angle_target"
                 self.md_escaped = False
+                self.md_angle_just_opened = True
             else:
                 self.sink = "md_ref_target"
             self.tail = new_tail
@@ -4360,6 +4478,7 @@ class _RehydrationSinkTracker:
             return
 
         if self.sink == "md_ref_angle_target":
+            self.md_angle_just_opened = False
             if ch == "\n":
                 self._exit_sink()
             elif self.md_escaped:
@@ -4423,15 +4542,25 @@ class _RehydrationSinkTracker:
                 self.sink = "md_target"
                 self.md_paren_depth = 1
                 self.md_angle_open = False
+                self.md_angle_just_opened = False
+                self.md_is_image = self.md_last_closed_is_image
+                self.md_last_closed_is_image = True
                 self.md_seen_non_ws = False
                 self.md_newline_run = 0
                 self.md_escaped = False
+                self.md_bracket_escaped = False
                 self.tail = new_tail
                 self.prev_ch = ch
                 return
 
-            # 2. Generalized URI schemes (`[a-z][a-z0-9+.-]*://`), non-authority schemes, and protocol-relative `//`.
+            self._advance_md_brackets(ch, prev)
+
+            # 2. Generalized URI schemes (`[a-z][a-z0-9+.-]*://`), WHATWG single-slash/backslash
+            #    special schemes (`https?:[/\\]`, `ftp:[/\\]`, `wss?:[/\\]`, `file:[/\\]`),
+            #    non-authority schemes, and protocol-relative `//`.
             m_scheme = _AUTHORITY_SCHEME_TAIL_RE.search(new_tail)
+            if m_scheme is None:
+                m_scheme = _WHATWG_SPECIAL_SCHEME_TAIL_RE.search(new_tail)
             if m_scheme is None:
                 m_scheme = _NON_AUTHORITY_SCHEME_TAIL_RE.search(new_tail)
             if m_scheme is not None:

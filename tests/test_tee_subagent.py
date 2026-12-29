@@ -510,6 +510,70 @@ class SealedHistoryStrippingTests(unittest.TestCase):
             self.assertNotIn(SEALED_TEE_START_MARKER, assistant_msgs[0])
             self.assertNotIn(SEALED_TEE_END_MARKER, assistant_msgs[0])
 
+    def test_sealed_header_stripping_linear_redos_prose_preservation_and_user_turn_scoping(self) -> None:
+        import time
+
+        # 1. Strictly linear O(N) performance on 64 KiB adversarial unclosed `*···...` and repeated `Read 1 sensitive file(s) `
+        adv_dots = (
+            f"{SEALED_TEE_HEADING}\n\n*"
+            + ("·" * 65536)
+            + "x\nActual enclave prose."
+        )
+        adv_read = (
+            "*"
+            + ("Read 1 sensitive file(s) " * 2600)
+            + "x\nActual enclave prose."
+        )
+        t0 = time.monotonic()
+        c_dots = clean_sealed_markers_for_enclave([("assistant", adv_dots)])[0][1]
+        c_read = clean_sealed_markers_for_enclave([("assistant", adv_read)])[0][1]
+        f_dots = format_sealed_tee_section(engine_label="Tinfoil `gemma4-31b` TEE", answer_text=adv_dots)
+        f_read = format_sealed_tee_section(engine_label="Tinfoil `gemma4-31b` TEE", answer_text=adv_read)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 50.0, f"Adversarial 64 KiB stripping took {elapsed_ms:.1f}ms (expected <50ms)")
+        self.assertIn("Actual enclave prose.", c_dots)
+        self.assertIn("Actual enclave prose.", c_read)
+        self.assertIn("Actual enclave prose.", f_dots)
+        self.assertIn("Actual enclave prose.", f_read)
+
+        # 2. Normal italic prose directly following a sealed heading (even containing `·`) MUST be preserved!
+        prose_direct = (
+            f"{SEALED_TEE_HEADING}\n"
+            "*Note: fasting blood draw.*\n\n"
+            "Hemoglobin is 14.2 g/dL."
+        )
+        prose_middots = (
+            f"{SEALED_TEE_HEADING}\n\n"
+            "*Note · measured after 12h fast*\n\n"
+            "Ferritin is 95 ug/L."
+        )
+        cleaned_prose = clean_sealed_markers_for_enclave([
+            ("assistant", prose_direct),
+            ("assistant", prose_middots),
+        ])
+        self.assertEqual(cleaned_prose[0][1], "*Note: fasting blood draw.*\n\nHemoglobin is 14.2 g/dL.")
+        self.assertEqual(cleaned_prose[1][1], "*Note · measured after 12h fast*\n\nFerritin is 95 ug/L.")
+
+        wrapped_prose = format_sealed_tee_section(
+            engine_label="Tinfoil `gemma4-31b` TEE",
+            answer_text=prose_middots,
+            file_paths=["health/blood-work.md"],
+        )
+        self.assertEqual(wrapped_prose.count(SEALED_TEE_HEADING), 1)
+        self.assertIn("*Note · measured after 12h fast*", wrapped_prose)
+
+        # 3. User-turn scoping: quoted sealed headings / file-count lines in `user` turns are NEVER altered!
+        user_quote = (
+            f"Why did you write:\n{SEALED_TEE_HEADING}\n"
+            "*Tinfoil gemma4-31b TEE · Read 2 sensitive file(s): `health/a.md`*"
+        )
+        scoped = clean_sealed_markers_for_enclave([
+            ("user", user_quote),
+            ("assistant", f"{SEALED_TEE_HEADING}\n*Tinfoil gemma4-31b TEE · Read 1 sensitive file(s): `health/a.md`*\n\nAnswer."),
+        ])
+        self.assertEqual(scoped[0][1], user_quote)
+        self.assertEqual(scoped[1][1], "Answer.")
+
 
 class AskPrivateFilesMcpToolTests(unittest.TestCase):
     def test_blind_receipt_dropbox_0600_cap_and_lockdown(self) -> None:

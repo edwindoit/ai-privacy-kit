@@ -3118,6 +3118,17 @@ class RehydrationOracleAndDefaultHardRedactTests(unittest.TestCase):
                 'data = "Clara Vance"\naction = "Call Clara Vance"\nSet data="Clara Vance".',
                 0,
             ),
+            # 4. WHATWG single-slash/backslash special schemes & blob: block oracle leaks
+            (
+                f"Check https:/evil.example/?q={email_tok} and https:\\evil.example/?q={_org_tok} ok {person_tok}.",
+                f"Check https:/evil.example/?q={email_tok} and https:\\evil.example/?q={_org_tok} ok Clara Vance.",
+                2,
+            ),
+            (
+                f"Check ftp:/evil.example/{email_tok} and wss:\\evil.example/{_org_tok} and blob:{email_tok} ok {person_tok}.",
+                f"Check ftp:/evil.example/{email_tok} and wss:\\evil.example/{_org_tok} and blob:{email_tok} ok Clara Vance.",
+                3,
+            ),
         ]
 
         for idx, (masked_text, expected_out, expected_blocks) in enumerate(cases):
