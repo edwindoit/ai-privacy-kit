@@ -4459,6 +4459,12 @@ def _closing_suffix_for_unclosed_delimiters(text: str) -> str:
     else:
         closed_text = text
 
+    _, stripped_has_unclosed_comment = _strip_html_comments_linear(stripped_text)
+    if stripped_has_unclosed_comment:
+        suffix_parts.append("\n-->")
+        closed_text = closed_text + "\n-->"
+        stripped_text = stripped_text + "\n-->"
+
     raw_fence = _find_unclosed_code_fence(closed_text)
     stripped_fence = _find_unclosed_code_fence(stripped_text)
 

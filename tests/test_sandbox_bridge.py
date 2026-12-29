@@ -4122,6 +4122,12 @@ class HostInterceptedChatProposalTests(unittest.TestCase):
             ("short_overlap_unclosed_comment", "Updated notes.\n<!-->"),
             ("backtick_then_unclosed_comment", "```html\n<!-- open"),
             ("unclosed_comment_then_backtick", "<!-- open\n```python\ncode"),
+            ("comment_resurrection_split_3_1", "<!-<!--x-->-"),
+            ("comment_resurrection_split_2_2", "<!<!--x-->--"),
+            ("comment_resurrection_split_1_3", "<<!--x-->!--"),
+            ("comment_resurrection_with_trailing_open", "<!-<!--x-->-<!--"),
+            ("comment_resurrection_with_fence", "<!-<!--\n```\n-->-"),
+            ("comment_resurrection_short_overlap", "<!-<!---->-->"),
             ("many_unclosed_comments_20k", "<!--" * 20000),
         ]
 
