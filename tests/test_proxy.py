@@ -17648,7 +17648,7 @@ class HostInterceptedChatProposalProxyE2ETests(unittest.TestCase):
                     self.assertEqual(hdrs1.get("x-privacy-sandbox-cli"), "host_proposal")
                     doc1 = json.loads(raw1.decode("utf-8"))
                     msg1 = doc1["choices"][0]["message"]["content"]
-                    self.assertIn("Applied 1 file(s) from `prop_aa000001` to enc-chat-proj:", msg1)
+                    self.assertIn("Applied `prop_aa000001` (1 file).", msg1)
                     self.assertIn("- notes.md", msg1)
                     self.assertEqual(popen_calls, [])
                     self.assertIsNone(prop_store.load("prop_aa000001"))
@@ -17695,7 +17695,7 @@ class HostInterceptedChatProposalProxyE2ETests(unittest.TestCase):
                     frames2 = _parse_sse_frames(raw2)
                     self.assertEqual(len(frames2), 4)
                     self.assertEqual(frames2[0]["choices"][0]["delta"], {"role": "assistant"})
-                    self.assertIn("Applied 1 file(s) from `prop_aa000002` to enc-chat-proj:", frames2[1]["choices"][0]["delta"]["content"])
+                    self.assertIn("Applied `prop_aa000002` (1 file).", frames2[1]["choices"][0]["delta"]["content"])
                     self.assertEqual(frames2[2]["choices"][0]["finish_reason"], "stop")
                     self.assertEqual(frames2[3], "[DONE]")
                     self.assertIn("Stream update confirmed.", real_note.read_text(encoding="utf-8"))
@@ -17759,7 +17759,7 @@ class HostInterceptedChatProposalProxyE2ETests(unittest.TestCase):
                     )
                     self.assertEqual(st3f, 200, raw3f.decode("utf-8"))
                     forced_l1_msg = json.loads(raw3f.decode("utf-8"))["choices"][0]["message"]["content"]
-                    self.assertIn("Applied 1 file(s) from `prop_aa000003` to enc-chat-proj:", forced_l1_msg)
+                    self.assertIn("Applied `prop_aa000003` (1 file).", forced_l1_msg)
                     self.assertTrue((src / "hook.sh").is_file())
                     self.assertIsNone(prop_store.load("prop_aa000003"))
                     self.assertTrue(enc_file.is_file())
@@ -17823,7 +17823,7 @@ class HostInterceptedChatProposalProxyE2ETests(unittest.TestCase):
                     )
                     self.assertEqual(st4f, 200, raw4f.decode("utf-8"))
                     forced_l2_msg = json.loads(raw4f.decode("utf-8"))["choices"][0]["message"]["content"]
-                    self.assertIn("Applied 1 file(s) from `prop_aa000004` to enc-chat-proj:", forced_l2_msg)
+                    self.assertIn("Applied `prop_aa000004` (1 file).", forced_l2_msg)
                     self.assertIn("Layer-2 reviewed line.", real_note.read_text(encoding="utf-8"))
                     self.assertIsNone(prop_store.load("prop_aa000004"))
                     self.assertTrue(enc_file.is_file())
@@ -17914,11 +17914,124 @@ class HostInterceptedChatProposalProxyE2ETests(unittest.TestCase):
                     self.assertFalse((src / "strict_secret.md").exists())
                     self.assertIsNotNone(prop_store.load("prop_aa000006"))
 
-                    # 7. Zero cloud subprocesses launched across all turns; audit records 0 outbound bytes
+                    # 7. Zero cloud subprocesses launched across all turns; audit records 0 outbound bytes & local preset
                     self.assertEqual(popen_calls, [])
                     for rec in ledger.recent(limit=20):
                         self.assertEqual(rec["bytes_outbound"], 0)
                         self.assertEqual(rec["selected_tier"], "tier1_local")
+                        self.assertEqual(rec["preset"], "local")
+
+    def test_chat_proposal_not_found_and_invalid_id_over_http(self) -> None:
+        from gateway.core.sandbox_bridge import SandboxBridgeHandler
+
+        with tempfile.TemporaryDirectory(prefix="chat-prop-err-e2e-") as td:
+            root = Path(td).resolve()
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            mirrors_root.mkdir()
+            proposals_dir.mkdir()
+            ledger = AuditLedger(root / "err_audit.jsonl")
+
+            def _never_spawn(*_args: Any, **_kwargs: Any) -> Any:
+                raise AssertionError("Cloud CLI subprocess must NEVER spawn for chat proposal commands")
+
+            bridge = SandboxBridgeHandler(
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+                audit_log_path=root / "err_audit.jsonl",
+                platform_name="linux",
+                sandbox_exec_path="/nonexistent/sandbox-exec",
+                home_dir=root / "home",
+                env={},
+                which_fn=lambda _n: None,
+                popen_fn=_never_spawn,
+                dashboard_base_url="https://demo-host.tailnet.example:8445",
+            )
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "err_audit.jsonl",
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+            )
+
+            with PrivacyProxyServer(
+                cfg,
+                ledger=ledger,
+                control_store=ControlCenterStore(defaults=ControlCenterSettings(reconciler_review_mode="off")),
+                sandbox_chat_handler=bridge,
+            ) as srv:
+                chat_hdrs = {"Content-Type": "application/json"}
+
+                # 1. apply prop_00000000 -> 404 proposal_not_found handled cleanly (HTTP 200, no AttributeError)
+                st_a404, hdrs_a404, raw_a404 = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers=chat_hdrs,
+                    body=json.dumps(
+                        {
+                            "model": "sandbox-airlock-opus",
+                            "messages": [{"role": "user", "content": "apply prop_00000000"}],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_a404, 200, raw_a404.decode("utf-8"))
+                self.assertEqual(hdrs_a404.get("x-privacy-tier"), "tier1_local")
+                self.assertEqual(hdrs_a404.get("x-privacy-preset"), "local")
+                self.assertEqual(hdrs_a404.get("x-privacy-sandbox-cli"), "host_proposal")
+                msg_a404 = json.loads(raw_a404.decode("utf-8"))["choices"][0]["message"]["content"]
+                self.assertIn("Staged edit `prop_00000000` was not found", msg_a404)
+
+                # 2. discard prop_00000000 -> clean not-found reply (HTTP 200, no crash)
+                st_d404, hdrs_d404, raw_d404 = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers=chat_hdrs,
+                    body=json.dumps(
+                        {
+                            "model": "sandbox-airlock-opus",
+                            "messages": [{"role": "user", "content": "discard prop_00000000"}],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_d404, 200, raw_d404.decode("utf-8"))
+                self.assertEqual(hdrs_d404.get("x-privacy-sandbox-cli"), "host_proposal")
+                msg_d404 = json.loads(raw_d404.decode("utf-8"))["choices"][0]["message"]["content"]
+                self.assertIn("Staged edit `prop_00000000` was not found", msg_d404)
+
+                # 3. Invalid non-hex proposal ID (`prop_zzzzzzzz`) hits 400 invalid_proposal_id for both apply and discard
+                for cmd_text in ("apply prop_zzzzzzzz", "discard prop_zzzzzzzz"):
+                    with self.subTest(cmd=cmd_text):
+                        st_inv, hdrs_inv, raw_inv = _http_raw_request(
+                            "127.0.0.1",
+                            srv.port,
+                            "POST",
+                            "/v1/chat/completions",
+                            headers=chat_hdrs,
+                            body=json.dumps(
+                                {
+                                    "model": "sandbox-airlock-opus",
+                                    "messages": [{"role": "user", "content": cmd_text}],
+                                }
+                            ).encode("utf-8"),
+                        )
+                        self.assertEqual(st_inv, 200, raw_inv.decode("utf-8"))
+                        self.assertEqual(hdrs_inv.get("x-privacy-tier"), "tier1_local")
+                        self.assertEqual(hdrs_inv.get("x-privacy-preset"), "local")
+                        self.assertEqual(hdrs_inv.get("x-privacy-sandbox-cli"), "host_proposal")
+                        msg_inv = json.loads(raw_inv.decode("utf-8"))["choices"][0]["message"]["content"]
+                        self.assertIn("Review & Apply stopped for `prop_zzzzzzzz`: invalid proposal ID.", msg_inv)
+
+                recent = ledger.recent(limit=10)
+                self.assertEqual(len(recent), 4)
+                for rec in recent:
+                    self.assertEqual(rec["bytes_outbound"], 0)
+                    self.assertEqual(rec["selected_tier"], "tier1_local")
+                    self.assertEqual(rec["preset"], "local")
 
 
 if __name__ == "__main__":

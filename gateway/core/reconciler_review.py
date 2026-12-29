@@ -643,6 +643,80 @@ def is_review_result_blocked(result: Any) -> bool:
     return False
 
 
+def merge_deterministic_diff_risk_into_review(
+    review_result: Mapping[str, Any] | None,
+    diff_risk_report: DiffRiskReport,
+    *,
+    max_bullets: int = DEFAULT_MAX_MARKDOWN_BULLETS,
+) -> tuple[dict[str, Any], str]:
+    """Merge a high-risk Layer-1 `DiffRiskReport` into an optional Layer-2 review dict.
+
+    Returns `(merged_review_dict, summary_sentence)` with `approved=False`,
+    `blocked=True`, `verdict="blockers"`, and deterministic `risk_bullets`
+    prioritized ahead of any existing bullets before slicing to `max_bullets`.
+    """
+    high_flags = [f for f in diff_risk_report.flags if f.severity == "high"]
+    risk_bullets = list(diff_risk_report.spotlight_bullets(max_items=max_bullets))
+    det_summary = (
+        f"Deterministic Layer-1 safety scan flagged {len(high_flags)} high-risk diff issue(s)."
+    )
+    if review_result is None:
+        merged: dict[str, Any] = {
+            "schema_version": RECONCILER_REVIEW_SCHEMA_VERSION,
+            "status": "ok",
+            "verdict": "blockers",
+            "ai_reviewed": False,
+            "not_ai_reviewed": True,
+            "approved": False,
+            "blocked": True,
+            "model": "",
+            "endpoint_label": "deterministic_layer1",
+            "findings": [
+                {
+                    "severity": "blocker",
+                    "path": f.path,
+                    "line": f.line,
+                    "summary": f.title,
+                    "suggestion": f.detail,
+                }
+                for f in high_flags
+            ],
+            "conflict_resolutions": [],
+            "spotlight_bullets": risk_bullets[:max_bullets],
+            "summary": det_summary,
+            "elapsed_ms": 0.0,
+            "bytes_sent_to_cloud": 0,
+            "triggers": ["deterministic_high_risk"],
+            "error": None,
+            "diff_risk": diff_risk_report.to_dict(),
+        }
+        return merged, det_summary
+
+    merged = dict(review_result)
+    merged["diff_risk"] = diff_risk_report.to_dict()
+    combined_bullets: list[str] = []
+    seen_bullets: set[str] = set()
+    for bullet in (*risk_bullets, *(merged.get("spotlight_bullets") or ())):
+        if not isinstance(bullet, str):
+            continue
+        cleaned = bullet.strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen_bullets:
+            seen_bullets.add(key)
+            combined_bullets.append(cleaned)
+    merged["spotlight_bullets"] = combined_bullets[:max_bullets]
+    merged["approved"] = False
+    merged["blocked"] = True
+    merged["verdict"] = "blockers"
+    existing_summary = str(merged.get("summary") or "").strip()
+    merged["summary"] = (
+        f"{det_summary} {existing_summary}".strip() if existing_summary else det_summary
+    )
+    return merged, det_summary
+
+
 def find_stray_redaction_markers(text: str) -> tuple[str, ...]:
     """Return any stray `<<ENTITY_...>>` or `[..._REDACTED]` markers found in `text`."""
     if not isinstance(text, str) or not text:
@@ -1947,6 +2021,7 @@ __all__ = [
     "format_local_review_markdown",
     "has_stray_redaction_markers",
     "is_review_result_blocked",
+    "merge_deterministic_diff_risk_into_review",
     "parse_local_review_response",
     "should_run_local_review",
 ]

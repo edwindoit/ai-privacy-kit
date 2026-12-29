@@ -7901,6 +7901,55 @@ class CodeProfileGitignoreTests(unittest.TestCase):
             )
             self.assertEqual(tracked, {".gitignore", "src/app.py"})
 
+    def test_is_store_encrypted_detects_plaintext_encrypted_and_fallback_files(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="is-store-enc-") as td:
+            root = Path(td).resolve()
+
+            # 1. Plaintext store -> False
+            plain_dir = root / "plain_state"
+            plain_dir.mkdir()
+            plain_store = ProjectPseudonymStore(plain_dir, "plain-proj")
+            plain_store.save()
+            self.assertFalse(ProjectPseudonymStore.is_store_encrypted(plain_dir, "plain-proj"))
+
+            # 2. Manifest marking encrypted=True -> True
+            from gateway.core.masked_mirror import MIRROR_MANIFEST_SCHEMA_VERSION
+
+            enc_dir = root / "enc_state"
+            enc_dir.mkdir()
+            (enc_dir / ProjectPseudonymStore.MANIFEST_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "schema_version": MIRROR_MANIFEST_SCHEMA_VERSION,
+                        "project_id": "enc-proj",
+                        "encrypted": True,
+                        "tracked_files_count": 0,
+                        "strict_excluded_count": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(ProjectPseudonymStore.is_store_encrypted(enc_dir, "enc-proj"))
+
+            # 3. Fallback when manifest is missing but regular pseudonym_map.enc exists -> True
+            orphan_enc_dir = root / "orphan_enc"
+            orphan_enc_dir.mkdir()
+            (orphan_enc_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME).write_bytes(b"ciphertext")
+            self.assertTrue(ProjectPseudonymStore.is_store_encrypted(orphan_enc_dir, "orphan-proj"))
+
+            # 4. Symlinked pseudonym_map.enc without manifest -> False (fail-closed symlink check)
+            sym_dir = root / "sym_enc"
+            sym_dir.mkdir()
+            target = root / "dummy.enc"
+            target.write_bytes(b"ciphertext")
+            (sym_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME).symlink_to(target)
+            self.assertFalse(ProjectPseudonymStore.is_store_encrypted(sym_dir, "sym-proj"))
+
+            # 5. Empty dir -> False
+            empty_dir = root / "empty_state"
+            empty_dir.mkdir()
+            self.assertFalse(ProjectPseudonymStore.is_store_encrypted(empty_dir, "empty-proj"))
+
 
 if __name__ == "__main__":
     unittest.main()

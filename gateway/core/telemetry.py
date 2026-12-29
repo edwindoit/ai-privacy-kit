@@ -48,7 +48,11 @@ MAX_SUMMARY_CHARS = 320
 MAX_ERROR_CODE_CHARS = 64
 MAX_WARNING_CHARS = 240
 MAX_AUDIT_LINE_BYTES = 65_536
+LOCAL_PATH_REDACTED_MARKER = "[LOCAL_PATH_REDACTED]"
 
+_ABS_PATH_SCRUB_RE = re.compile(
+    r"(?:[A-Za-z]:\\[^\s'\"<>|]+|~\/[^\s'\"<>|]+|(?<![A-Za-z0-9_:/])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*)"
+)
 _SAFE_ERROR_CODE_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
 _WHITESPACE_CTRL_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
 
@@ -186,6 +190,70 @@ def sanitize_audit_text(text: str, *, max_length: int = MAX_SUMMARY_CHARS) -> st
     if max_length > 0 and len(cleaned) > max_length:
         cleaned = cleaned[: max(1, max_length - 3)].rstrip() + "..."
     return cleaned
+
+
+def _truncate_preserving_path_marker(text: str, *, max_length: int) -> str:
+    """Truncate text to `max_length` without slicing `LOCAL_PATH_REDACTED_MARKER` in half."""
+    if max_length <= 0 or len(text) <= max_length:
+        return text
+    marker = LOCAL_PATH_REDACTED_MARKER
+    cut = max(1, max_length - 3)
+    for match in re.finditer(re.escape(marker), text):
+        if match.start() < cut < match.end():
+            if match.start() == 0:
+                return marker if len(marker) <= max_length else ""
+            cut = match.start()
+            break
+    prefix = text[:cut].rstrip()
+    if not prefix:
+        return marker if len(marker) <= max_length else ""
+    return prefix + "..."
+
+
+def scrub_host_paths(
+    raw: Any,
+    *roots: Path | str | None,
+    max_length: int = MAX_WARNING_CHARS,
+) -> str:
+    """Scrub host filesystem roots (including spaced paths), `Path.home()`, absolute paths, and secrets."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    exact_roots: list[str] = []
+    try:
+        home_raw = Path.home()
+        exact_roots.append(str(home_raw))
+        exact_roots.append(os.path.realpath(str(home_raw)))
+    except Exception:
+        pass
+    for root in roots:
+        if root is None:
+            continue
+        r_str = str(root).strip()
+        if not r_str:
+            continue
+        exact_roots.append(r_str)
+        try:
+            exact_roots.append(os.path.realpath(r_str))
+        except Exception:
+            pass
+    unique_roots = sorted(
+        {r.rstrip("/\\") for r in exact_roots if len(r.rstrip("/\\")) > 1},
+        key=len,
+        reverse=True,
+    )
+    scrubbed = text
+    re_flags = re.IGNORECASE if sys.platform == "darwin" else 0
+    for r_str in unique_roots:
+        scrubbed = re.sub(re.escape(r_str), LOCAL_PATH_REDACTED_MARKER, scrubbed, flags=re_flags)
+    scrubbed = _ABS_PATH_SCRUB_RE.sub(LOCAL_PATH_REDACTED_MARKER, scrubbed)
+    scrubbed = re.sub(
+        r"(?:\[LOCAL_PATH_REDACTED\])+(?:/\[LOCAL_PATH_REDACTED\])*",
+        LOCAL_PATH_REDACTED_MARKER,
+        scrubbed,
+    )
+    cleaned = sanitize_audit_text(scrubbed, max_length=0)
+    return _truncate_preserving_path_marker(cleaned, max_length=max_length)
 
 
 def sanitize_error_code(error_code: str | None) -> str | None:
@@ -2157,6 +2225,7 @@ __all__ = [
     "DEFAULT_RECENT_LIMIT",
     "DEFAULT_SHIELD_RING_MAX_EVENTS",
     "HiddenItemAction",
+    "LOCAL_PATH_REDACTED_MARKER",
     "LOCAL_SHIELD_SCHEMA_VERSION",
     "LocalHiddenItem",
     "LocalShieldEvent",
@@ -2187,6 +2256,7 @@ __all__ = [
     "sanitize_error_code",
     "sanitize_tool_decisions",
     "sanitize_tool_sink_decisions",
+    "scrub_host_paths",
     "serialize_audit_entry",
     "utc_now_iso",
     "validate_executable_path_nofollow",

@@ -98,6 +98,9 @@ TEE_SUBAGENT_SCHEMA_VERSION = "tee_subagent.v1"
 SEALED_TEE_START_MARKER = "<!-- PRIVACY_SHIELD_SEALED_TEE_START -->"
 SEALED_TEE_END_MARKER = "<!-- PRIVACY_SHIELD_SEALED_TEE_END -->"
 SEALED_TEE_HEADING = "### 🔒 Private Cloud AI (Sealed — never sent to regular cloud AI)"
+SEALED_HOST_REVIEW_HEADING = (
+    "### 🔒 Private Host Review Details (Sealed — never sent to regular cloud AI)"
+)
 SEALED_TEE_OMITTED_PLACEHOLDER = "[Private Cloud AI sealed section omitted from regular cloud context]"
 
 AI_PRIVACY_KIT_SEALED_TEE_REQUEST_FILE_ENV = "AI_PRIVACY_KIT_SEALED_TEE_REQUEST_FILE"
@@ -188,8 +191,12 @@ _SEALED_UNCLOSED_START_RE = re.compile(
 
 # Defense-in-depth fallback if a chat client stripped HTML comments before persisting history.
 _SEALED_VISIBLE_HEADING_RE = re.compile(
-    r"(?:[ \t]*\r?\n)?(?:---[ \t]*(?:\r?\n)+)?[ \t]*#{1,6}[ \t]+(?:🔒[ \t]+)?Private Cloud AI"
-    r"[ \t]+\(Sealed[ \t]+(?:—|\u2013|--|-)[ \t]+never sent to regular cloud AI\)"
+    r"(?:[ \t]*\r?\n)?(?:---[ \t]*(?:\r?\n)+)?[ \t]*#{1,6}[ \t]+(?:🔒[ \t]+)?"
+    r"(?:"
+    r"Private Cloud AI[ \t]+\(Sealed[ \t]+(?:—|\u2013|--|-)[ \t]+never sent to regular cloud AI\)"
+    r"|"
+    r"Private Host Review Details(?:[ \t]+\(Sealed[ \t]+(?:—|\u2013|--|-)[ \t]+never sent to regular cloud AI\))?"
+    r")"
     r"[\s\S]*?(?:"
     + re.escape(SEALED_TEE_END_MARKER)
     + r"|\Z)",
@@ -211,6 +218,8 @@ _SEALED_LEGACY_DIRECT_HEADER_RE = re.compile(
 _SEALED_HEADING_SINGLE_LINE_RE = re.compile(
     r"^(?:"
     r"#{1,6}[ \t]+(?:🔒[ \t]*)?Private Cloud AI[ \t]+\(Sealed[^)\r\n]*\)"
+    r"|"
+    r"#{1,6}[ \t]+(?:🔒[ \t]*)?Private Host Review Details(?:[ \t]+\(Sealed[^)\r\n]*\))?"
     r"|"
     r"\*\*(?:🔒[ \t]*)?Private Cloud AI[ \t]+\([^)\r\n]+\)\*\*(?:[ \t]*·[ \t]*\*[^*\r\n]+\*)?"
     r")$"
@@ -544,6 +553,24 @@ def format_sealed_tee_section(
         f"{prefix}{SEALED_TEE_START_MARKER}\n"
         f"{SEALED_TEE_HEADING}\n"
         f"{meta_line}\n"
+        f"{SEALED_TEE_END_MARKER}"
+    )
+
+
+def format_sealed_host_review_section(
+    details_text: str,
+    *,
+    include_divider: bool = False,
+) -> str:
+    """Wrap local host review/file details in canonical sealed markers for Turn 2+ stripping."""
+    clean_details = _escape_sealed_delimiters((details_text or "").strip())
+    if not clean_details:
+        return ""
+    prefix = "---\n\n" if include_divider else ""
+    return (
+        f"{prefix}{SEALED_TEE_START_MARKER}\n"
+        f"{SEALED_HOST_REVIEW_HEADING}\n\n"
+        f"{clean_details}\n"
         f"{SEALED_TEE_END_MARKER}"
     )
 
@@ -2113,6 +2140,7 @@ __all__ = [
     "MAX_TEE_SINGLE_FILE_BYTES",
     "MAX_TEE_TOTAL_BYTES",
     "MatchedLocalFile",
+    "SEALED_HOST_REVIEW_HEADING",
     "SEALED_TEE_END_MARKER",
     "SEALED_TEE_HEADING",
     "SEALED_TEE_OMITTED_PLACEHOLDER",
@@ -2126,6 +2154,7 @@ __all__ = [
     "build_enclave_messages",
     "clean_sealed_markers_for_enclave",
     "dispatch_sealed_private_chat",
+    "format_sealed_host_review_section",
     "format_sealed_tee_section",
     "is_hard_locked_secret_candidate",
     "read_local_files_for_tee",

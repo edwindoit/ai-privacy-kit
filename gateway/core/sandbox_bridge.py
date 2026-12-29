@@ -107,6 +107,7 @@ from .reconciler_review import (
     LocalReconcilerReviewer,
     ReconcilerFileInput,
     is_review_result_blocked,
+    merge_deterministic_diff_risk_into_review,
 )
 from .sandbox_cli import (
     CODEX_DISABLED_FEATURES,
@@ -146,6 +147,7 @@ from .telemetry import (
     reject_symlinks,
     sanitize_audit_text,
     sanitize_error_code,
+    scrub_host_paths,
     validate_executable_path_nofollow,
 )
 from .tee_subagent import (
@@ -157,11 +159,13 @@ from .tee_subagent import (
     build_enclave_messages,
     clean_sealed_markers_for_enclave,
     dispatch_sealed_private_chat,
+    format_sealed_host_review_section,
     format_sealed_tee_section,
     read_local_files_for_tee,
     read_sealed_tee_requests,
     resolve_sealed_private_backend,
     select_matching_strict_files,
+    strip_sealed_tee_sections,
     strip_sealed_tee_sections_from_turns,
 )
 from .tool_restore import ToolProtocolError, parse_image_data_uri
@@ -3235,6 +3239,7 @@ def _run_streaming_cli_subprocess(
     stdin_thread.start()
 
     state = _CliStreamState()
+    marker_defanger = _StreamingProposalMarkerDefanger()
     emitted_parts: list[str] = []
     deadline = time.monotonic() + float(max_wall_seconds)
 
@@ -3243,10 +3248,12 @@ def _run_streaming_cli_subprocess(
             return
         rehydrated = rehydrator.feed(raw_delta)
         if rehydrated:
-            if collect_full_text:
-                emitted_parts.append(rehydrated)
-            if on_text_delta is not None:
-                on_text_delta(rehydrated)
+            safe_text = marker_defanger.feed(rehydrated)
+            if safe_text:
+                if collect_full_text:
+                    emitted_parts.append(safe_text)
+                if on_text_delta is not None:
+                    on_text_delta(safe_text)
 
     def _process_line(raw_line: bytes) -> None:
         line = raw_line.strip()
@@ -3388,11 +3395,12 @@ def _run_streaming_cli_subprocess(
             )
 
         final_tail = rehydrator.finish()
-        if final_tail:
+        safe_tail = (marker_defanger.feed(final_tail) if final_tail else "") + marker_defanger.finish()
+        if safe_tail:
             if collect_full_text:
-                emitted_parts.append(final_tail)
+                emitted_parts.append(safe_tail)
             if on_text_delta is not None:
-                on_text_delta(final_tail)
+                on_text_delta(safe_tail)
 
         return ("".join(emitted_parts) if collect_full_text else ""), state.prompt_tokens, state.completion_tokens
     except BaseException:
@@ -3484,7 +3492,7 @@ def _record_bridge_telemetry(
         )
     decision = RoutingDecision(
         tier=tier,
-        preset=Preset.SAFE_FRONTIER,
+        preset=Preset.LOCAL if cli == "host_proposal" else Preset.SAFE_FRONTIER,
         reason=reason_text,
         leaves_machine_summary=leaves_summary,
         fallback_policy="none",
@@ -3581,8 +3589,191 @@ def _record_bridge_telemetry(
 
 _CHAT_PROPOSAL_ID_RE = re.compile(r"\Aprop_[A-Za-z0-9_-]{1,64}\Z")
 _THREAD_PROPOSAL_MARKER_RE = re.compile(
-    r"Review & Apply(?:: staged \d+ file\(s\) as | (?:blocked|stopped|conflict) for )`(prop_[A-Za-z0-9_-]{1,64})`"
+    r"(?m)^Review & Apply(?:: staged \d+ file\(s\) as | (?:blocked|stopped|conflict) for )`(prop_[A-Za-z0-9_-]{1,64})`"
 )
+_UNTRUSTED_REVIEW_APPLY_LINE_RE = re.compile(
+    r"(?im)^([ \t]*)Review[ \t]*&[ \t]*Apply(?=[ \t]*(?::|\(|(?:blocked|stopped|conflict)\b))"
+)
+_UNTRUSTED_REVIEW_APPLY_INLINE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])Review[ \t]*&[ \t]*Apply"
+    r"(?=[ \t]*(?::[ \t]*staged\b|\([ \t]*(?:blocked|stopped|conflict)\b|[ \t]+(?:blocked|stopped|conflict)[ \t]+for\b))"
+)
+_DEFANG_REPLACEMENT = "[model-emitted] Review and Apply"
+_MAX_DEFANG_HOLDBACK_CHARS = 128
+
+
+def _defang_untrusted_proposal_markers(text: str, *, at_line_start: bool = True) -> str:
+    """Neutralize untrusted model-emitted `Review & Apply` markers so they cannot spoof host footers."""
+    if not text:
+        return ""
+    out = text
+    if at_line_start:
+        out = _UNTRUSTED_REVIEW_APPLY_LINE_RE.sub(rf"\1{_DEFANG_REPLACEMENT}", out)
+    elif "\n" in out:
+        head, tail = out.split("\n", 1)
+        tail = _UNTRUSTED_REVIEW_APPLY_LINE_RE.sub(rf"\1{_DEFANG_REPLACEMENT}", tail)
+        out = head + "\n" + tail
+    return _UNTRUSTED_REVIEW_APPLY_INLINE_RE.sub(_DEFANG_REPLACEMENT, out)
+
+
+def _potential_marker_prefix_start(tail: str, *, at_line_start: bool) -> int:
+    """Return the earliest index in a single incomplete line that could still complete a marker."""
+    if not tail:
+        return 0
+    n = len(tail)
+    if at_line_start and tail.strip(" \t") == "":
+        return 0 if n <= _MAX_DEFANG_HOLDBACK_CHARS else max(0, n - _MAX_DEFANG_HOLDBACK_CHARS)
+
+    tail_low = tail.lower()
+    keywords = ("blocked", "stopped", "conflict")
+
+    for idx in range(n):
+        if tail_low[idx] != "r":
+            continue
+        if idx > 0 and (tail_low[idx - 1].isalnum() or tail_low[idx - 1] == "_"):
+            continue
+        is_line_leading = at_line_start and tail[:idx].strip(" \t") == ""
+        hold_from = 0 if is_line_leading else idx
+        if n - hold_from > _MAX_DEFANG_HOLDBACK_CHARS:
+            continue
+
+        sub = tail_low[idx:]
+        if len(sub) < 6:
+            if "review".startswith(sub):
+                return hold_from
+            continue
+        if not sub.startswith("review"):
+            continue
+
+        p = 6
+        while p < len(sub) and sub[p] in (" ", "\t"):
+            p += 1
+        if p == len(sub):
+            return hold_from
+        if sub[p] != "&":
+            continue
+        p += 1
+        while p < len(sub) and sub[p] in (" ", "\t"):
+            p += 1
+        if p == len(sub):
+            return hold_from
+
+        rem = sub[p:]
+        if len(rem) < 5:
+            if "apply".startswith(rem):
+                return hold_from
+            continue
+        if not rem.startswith("apply"):
+            continue
+        p += 5
+        ws_after_apply = p
+        while p < len(sub) and sub[p] in (" ", "\t"):
+            p += 1
+        if p == len(sub):
+            return hold_from
+
+        rest = sub[p:]
+        if is_line_leading:
+            if any(kw.startswith(rest) for kw in keywords):
+                return hold_from
+            continue
+
+        if rest.startswith(":"):
+            after_colon = rest[1:].lstrip(" \t")
+            if "staged".startswith(after_colon):
+                return hold_from
+        elif rest.startswith("("):
+            after_paren = rest[1:].lstrip(" \t")
+            if any(kw.startswith(after_paren) for kw in keywords):
+                return hold_from
+        elif p > ws_after_apply:
+            if any(kw.startswith(rest) for kw in keywords):
+                return hold_from
+            for kw in keywords:
+                if rest.startswith(kw):
+                    r2 = rest[len(kw) :]
+                    if r2 and r2[0] in (" ", "\t"):
+                        if "for".startswith(r2.lstrip(" \t")):
+                            return hold_from
+    return n
+
+
+class _StreamingProposalMarkerDefanger:
+    """Streaming-safe O(N) defanger for untrusted model-emitted `Review & Apply` markers."""
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+        self._at_line_start: bool = True
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buf += chunk
+        emitted: list[str] = []
+
+        last_nl = self._buf.rfind("\n")
+        if last_nl != -1:
+            complete = self._buf[: last_nl + 1]
+            self._buf = self._buf[last_nl + 1 :]
+            emitted.append(_defang_untrusted_proposal_markers(complete, at_line_start=self._at_line_start))
+            self._at_line_start = True
+
+        if self._buf:
+            self._buf = _defang_untrusted_proposal_markers(self._buf, at_line_start=self._at_line_start)
+            cut = _potential_marker_prefix_start(self._buf, at_line_start=self._at_line_start)
+            if cut > 0:
+                emitted.append(self._buf[:cut])
+                self._buf = self._buf[cut:]
+                self._at_line_start = False
+
+        return "".join(emitted)
+
+    def finish(self) -> str:
+        if not self._buf:
+            return ""
+        out = _defang_untrusted_proposal_markers(self._buf, at_line_start=self._at_line_start)
+        self._buf = ""
+        self._at_line_start = True
+        return out
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Remove Markdown fenced code blocks (backticks and tildes) in strictly linear O(N) time."""
+    if not text:
+        return ""
+    kept: list[str] = []
+    in_fence_char: str | None = None
+    in_fence_len = 0
+
+    for line in text.splitlines():
+        stripped = line.lstrip(" \t")
+        if in_fence_char is None:
+            if stripped and stripped[0] in ("`", "~"):
+                ch = stripped[0]
+                count = 0
+                while count < len(stripped) and stripped[count] == ch:
+                    count += 1
+                if count >= 3:
+                    rest = stripped[count:]
+                    # Backtick info strings cannot contain backticks (excludes inline ```code```).
+                    if ch == "`" and "`" in rest:
+                        kept.append(line)
+                    else:
+                        in_fence_char = ch
+                        in_fence_len = count
+                    continue
+            kept.append(line)
+        else:
+            if stripped and stripped[0] == in_fence_char:
+                count = 0
+                while count < len(stripped) and stripped[count] == in_fence_char:
+                    count += 1
+                if count >= in_fence_len and stripped[count:].strip(" \t") == "":
+                    in_fence_char = None
+                    in_fence_len = 0
+            # Skip opening, body, and closing lines of fenced blocks.
+
+    return "\n".join(kept)
 
 
 @dataclass(frozen=True)
@@ -3712,26 +3903,14 @@ def find_thread_staged_proposal_id(raw_turns: Any) -> str | None:
         role, text = extracted
         if role != "assistant" or not text:
             continue
-        matches = _THREAD_PROPOSAL_MARKER_RE.findall(text)
+        unsealed, _ = strip_sealed_tee_sections(text)
+        unquoted = _strip_fenced_code_blocks(unsealed)
+        matches = _THREAD_PROPOSAL_MARKER_RE.findall(unquoted)
         if matches:
             cand = matches[-1]
             if _CHAT_PROPOSAL_ID_RE.fullmatch(cand):
                 return cand
     return None
-
-
-def _is_mirror_store_encrypted(state_dir: Path, project_id: str) -> bool:
-    """Return True when the mirror's pseudonym store is encrypted (zero Keychain calls)."""
-    try:
-        manifest = ProjectPseudonymStore.load_manifest(state_dir, project_id)
-        return bool(manifest.get("encrypted", False))
-    except Exception:
-        enc_path = state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
-        try:
-            st = os.lstat(enc_path)
-            return (not stat.S_ISLNK(st.st_mode)) and stat.S_ISREG(st.st_mode)
-        except OSError:
-            return False
 
 
 def _read_excerpt_nofollow(root: Path, relpath: str, *, max_bytes: int = 4096) -> str:
@@ -3789,7 +3968,10 @@ def _apply_proposal_standalone(
         return {
             "ok": False,
             "proposal_id": proposal_id,
-            "error": {"code": "invalid_proposal_id", "message": sanitize_audit_text(str(exc), max_length=240)},
+            "error": {
+                "code": "invalid_proposal_id",
+                "message": scrub_host_paths(exc, mirrors_root, proposals_dir, max_length=240),
+            },
         }
 
     store = StagedProposalStore(proposals_dir)
@@ -3799,7 +3981,10 @@ def _apply_proposal_standalone(
         return {
             "ok": False,
             "proposal_id": pid_clean,
-            "error": {"code": "invalid_proposal", "message": sanitize_audit_text(str(exc), max_length=240)},
+            "error": {
+                "code": "invalid_proposal",
+                "message": scrub_host_paths(exc, mirrors_root, proposals_dir, max_length=240),
+            },
         }
     if proposal is None:
         return {
@@ -3815,7 +4000,10 @@ def _apply_proposal_standalone(
         return {
             "ok": False,
             "proposal_id": pid_clean,
-            "error": {"code": "mirror_registry_error", "message": sanitize_audit_text(str(exc), max_length=240)},
+            "error": {
+                "code": "mirror_registry_error",
+                "message": scrub_host_paths(exc, mirrors_root, proposals_dir, max_length=240),
+            },
         }
 
     needed_pids = list(dict.fromkeys([*proposal.project_ids, *(sf.project_id for sf in proposal.files)]))
@@ -3904,11 +4092,19 @@ def _apply_proposal_standalone(
                     "elapsed_ms": 0.0,
                     "bytes_sent_to_cloud": 0,
                     "triggers": [],
-                    "error": sanitize_audit_text(str(exc), max_length=240),
+                    "error": scrub_host_paths(
+                        exc,
+                        mirrors_root,
+                        proposals_dir,
+                        *(cfg.source_root for cfg in project_configs.values()),
+                        max_length=240,
+                    ),
                     "diff_risk": diff_risk_report.to_dict(),
                 }
             except (ContractValidationError, ValueError):
                 review_result = None
+
+    source_roots = tuple(cfg.source_root for cfg in project_configs.values())
 
     if not force:
         if review_result is not None and is_review_result_blocked(review_result):
@@ -3942,56 +4138,10 @@ def _apply_proposal_standalone(
             diff_risk_report.risk_level == "high"
             or any(f.severity == "high" for f in diff_risk_report.flags)
         ):
-            high_flags = [f for f in diff_risk_report.flags if f.severity == "high"]
-            risk_bullets = list(diff_risk_report.spotlight_bullets(max_items=5))
-            det_summary = (
-                f"Deterministic Layer-1 safety scan flagged {len(high_flags)} high-risk diff issue(s)."
+            review_result, det_summary = merge_deterministic_diff_risk_into_review(
+                review_result,
+                diff_risk_report,
             )
-            if review_result is None:
-                review_result = {
-                    "schema_version": "reconciler_review.v1",
-                    "status": "ok",
-                    "verdict": "blockers",
-                    "ai_reviewed": False,
-                    "not_ai_reviewed": True,
-                    "approved": False,
-                    "blocked": True,
-                    "model": "",
-                    "endpoint_label": "deterministic_layer1",
-                    "findings": [
-                        {
-                            "severity": "blocker",
-                            "path": f.path,
-                            "line": f.line,
-                            "summary": f.title,
-                            "suggestion": f.detail,
-                        }
-                        for f in high_flags
-                    ],
-                    "conflict_resolutions": [],
-                    "spotlight_bullets": risk_bullets,
-                    "summary": det_summary,
-                    "elapsed_ms": 0.0,
-                    "bytes_sent_to_cloud": 0,
-                    "triggers": ["deterministic_high_risk"],
-                    "error": None,
-                    "diff_risk": diff_risk_report.to_dict(),
-                }
-            else:
-                merged = dict(review_result)
-                merged["diff_risk"] = diff_risk_report.to_dict()
-                existing_bullets = list(merged.get("spotlight_bullets") or [])
-                for b in risk_bullets:
-                    if b not in existing_bullets:
-                        existing_bullets.append(b)
-                merged["spotlight_bullets"] = existing_bullets[:5]
-                merged["blocked"] = True
-                merged["verdict"] = "blockers"
-                existing_summary = str(merged.get("summary") or "").strip()
-                merged["summary"] = (
-                    f"{det_summary} {existing_summary}".strip() if existing_summary else det_summary
-                )
-                review_result = merged
             block_msg = f"{det_summary} Review the full diff or reply `apply force` to override."
             return {
                 "ok": False,
@@ -4015,7 +4165,7 @@ def _apply_proposal_standalone(
 
     apply_keystore: MirrorKeyStore | None = None
     any_encrypted = any(
-        _is_mirror_store_encrypted(cfg.state_dir, cfg.project_id)
+        ProjectPseudonymStore.is_store_encrypted(cfg.state_dir, cfg.project_id)
         for cfg in project_configs.values()
     )
     if project_configs and (any_encrypted or keystore is not None):
@@ -4037,7 +4187,10 @@ def _apply_proposal_standalone(
                 "ok": False,
                 "proposal_id": pid_clean,
                 "project_ids": list(needed_pids),
-                "error": {"code": "keystore_error", "message": sanitize_audit_text(str(exc), max_length=240)},
+                "error": {
+                    "code": "keystore_error",
+                    "message": scrub_host_paths(exc, mirrors_root, proposals_dir, *source_roots, max_length=240),
+                },
             }
 
     try:
@@ -4065,7 +4218,7 @@ def _apply_proposal_standalone(
             "project_ids": list(needed_pids),
             "error": {
                 "code": "proposal_apply_failed",
-                "message": sanitize_audit_text(str(exc), max_length=240),
+                "message": scrub_host_paths(exc, mirrors_root, proposals_dir, *source_roots, max_length=240),
             },
         }
 
@@ -4083,7 +4236,11 @@ def _apply_proposal_standalone(
         conflict_files.extend(res.conflict_files)
         skipped_files.extend(res.skipped_files)
         strict_blocked_files.extend(res.strict_blocked_files)
-        warnings.extend(sanitize_audit_text(str(w), max_length=240) for w in res.warnings if str(w).strip())
+        warnings.extend(
+            scrub_host_paths(w, mirrors_root, proposals_dir, *source_roots, max_length=240)
+            for w in res.warnings
+            if str(w).strip()
+        )
         if res.resync_result is not None:
             reg.upsert(project_configs[proj_id], res.resync_result)
             registry_dirty = True
@@ -4092,7 +4249,15 @@ def _apply_proposal_standalone(
         try:
             reg.save()
         except (MirrorSecurityError, MirrorConflictError, ContractValidationError, OSError) as exc:
-            warnings.append(sanitize_audit_text(f"Mirror registry save warning: {exc}", max_length=240))
+            warnings.append(
+                scrub_host_paths(
+                    f"Mirror registry save warning: {exc}",
+                    mirrors_root,
+                    proposals_dir,
+                    *source_roots,
+                    max_length=240,
+                )
+            )
 
     has_conflicts = bool(conflict_files or strict_blocked_files)
     proposal_deleted = False
@@ -4126,7 +4291,10 @@ def _reject_proposal_standalone(
         return {
             "ok": False,
             "proposal_id": proposal_id,
-            "error": {"code": "invalid_proposal_id", "message": sanitize_audit_text(str(exc), max_length=240)},
+            "error": {
+                "code": "invalid_proposal_id",
+                "message": scrub_host_paths(exc, proposals_dir, max_length=240),
+            },
         }
     try:
         store = StagedProposalStore(proposals_dir)
@@ -4135,7 +4303,10 @@ def _reject_proposal_standalone(
         return {
             "ok": False,
             "proposal_id": pid_clean,
-            "error": {"code": "proposal_reject_failed", "message": sanitize_audit_text(str(exc), max_length=240)},
+            "error": {
+                "code": "proposal_reject_failed",
+                "message": scrub_host_paths(exc, proposals_dir, max_length=240),
+            },
         }
     return {
         "ok": True,
@@ -4150,11 +4321,26 @@ def _format_chat_proposal_reply(
     proposal_id: str | None,
     result: Mapping[str, Any] | None,
     dashboard_base_url: str,
+    known_roots: Sequence[Path | str | None] = (),
 ) -> tuple[str, str, str | None]:
-    """Format a plain-English host response for chat `apply` / `apply force` / `discard`.
+    """Format a privacy-sealed host response for chat `apply` / `apply force` / `discard`.
+
+    Keeps ONLY a minimal non-sensitive status line outside sealed markers so Turn 2+
+    Frontier requests never receive Layer-2 Local AI review prose, real unmasked filenames,
+    or host filesystem paths.
 
     Returns `(reply_text, outcome, error_code)`.
     """
+    def _scrub(val: Any, *, max_length: int = 240) -> str:
+        return scrub_host_paths(val, *known_roots, max_length=max_length)
+
+    def _combine_with_sealed(header_line: str, detail_lines: Sequence[str]) -> str:
+        cleaned_details = [ln for ln in detail_lines if isinstance(ln, str) and ln.strip()]
+        if not cleaned_details:
+            return header_line
+        sealed = format_sealed_host_review_section("\n".join(cleaned_details))
+        return f"{header_line}\n\n{sealed}" if sealed else header_line
+
     if proposal_id is None:
         verb = "discard" if cmd.action == "discard" else "apply"
         return (
@@ -4177,15 +4363,13 @@ def _format_chat_proposal_reply(
                 "proposal_not_found",
             )
         err_obj = res.get("error") if isinstance(res.get("error"), Mapping) else {}
-        err_msg = sanitize_audit_text(
-            str(err_obj.get("message") or "Could not discard staged edit."),
-            max_length=240,
-        )
-        return (
-            f"Review & Apply stopped for `{proposal_id}`: {err_msg}",
-            "error",
-            str(err_obj.get("code") or "proposal_reject_failed"),
-        )
+        err_code = sanitize_error_code(str(err_obj.get("code") or "proposal_reject_failed")) or "proposal_reject_failed"
+        err_msg = _scrub(err_obj.get("message") or "Could not discard staged edit.", max_length=240)
+        if err_code == "invalid_proposal_id":
+            header = f"Review & Apply stopped for `{proposal_id}`: invalid proposal ID."
+        else:
+            header = f"Review & Apply stopped for `{proposal_id}`: could not discard staged edit ({err_code})."
+        return _combine_with_sealed(header, [err_msg] if err_msg else ()), "error", err_code
 
     # action == "apply"
     if res.get("not_found"):
@@ -4198,15 +4382,16 @@ def _format_chat_proposal_reply(
     if res.get("blocked_by_review"):
         rev = res.get("review_result") if isinstance(res.get("review_result"), Mapping) else {}
         err_obj = res.get("error") if isinstance(res.get("error"), Mapping) else {}
-        summary = sanitize_audit_text(
-            str(rev.get("summary") or err_obj.get("message") or "Safety scan flagged issues."),
+        err_code = sanitize_error_code(str(err_obj.get("code") or "review_blocked")) or "review_blocked"
+        summary = _scrub(
+            rev.get("summary") or err_obj.get("message") or "Safety scan flagged issues.",
             max_length=240,
         )
         bullets: list[str] = []
         seen_bullets: set[str] = set()
 
         def _add_bullet(raw_text: str) -> None:
-            clean = sanitize_audit_text(raw_text, max_length=200)
+            clean = _scrub(raw_text, max_length=200)
             if not clean:
                 return
             key = clean.lower()
@@ -4220,9 +4405,9 @@ def _format_chat_proposal_reply(
         for finding in rev.get("findings") or ():
             if not isinstance(finding, Mapping):
                 continue
-            fpath = str(finding.get("path") or "").strip()
+            fpath = _scrub(finding.get("path") or "", max_length=160)
             fline = finding.get("line")
-            fsum = str(finding.get("summary") or "").strip()
+            fsum = _scrub(finding.get("summary") or "", max_length=200)
             if not fsum:
                 continue
             anchor = (
@@ -4235,9 +4420,9 @@ def _format_chat_proposal_reply(
         for flag in diff_risk.get("flags") or ():
             if not isinstance(flag, Mapping):
                 continue
-            fpath = str(flag.get("path") or "").strip()
+            fpath = _scrub(flag.get("path") or "", max_length=160)
             fline = flag.get("line")
-            ftitle = str(flag.get("title") or flag.get("detail") or "").strip()
+            ftitle = _scrub(flag.get("title") or flag.get("detail") or "", max_length=200)
             if not ftitle:
                 continue
             anchor = (
@@ -4247,73 +4432,91 @@ def _format_chat_proposal_reply(
             )
             _add_bullet(f"{anchor}: {ftitle}" if anchor else ftitle)
 
-        lines = [f"Review & Apply blocked for `{proposal_id}`: {summary}"]
-        for b in bullets:
-            lines.append(f"- {b}")
-        lines.append(
+        header = (
+            f"Review & Apply blocked for `{proposal_id}`: safety scan found issues. "
             f"Review the full diff at {diff_url}, or reply `apply force` to apply anyway (or `discard` to drop)."
         )
-        return "\n".join(lines), "blocked_policy", str(err_obj.get("code") or "review_blocked")
+        detail_lines: list[str] = []
+        if summary:
+            detail_lines.append(summary)
+        for b in bullets:
+            detail_lines.append(f"- {b}")
+        return _combine_with_sealed(header, detail_lines), "blocked_policy", err_code
 
-    conflict_files = [str(p) for p in (res.get("conflict_files") or ()) if str(p).strip()]
-    strict_blocked = [str(p) for p in (res.get("strict_blocked_files") or ()) if str(p).strip()]
-    applied_files = [str(p) for p in (res.get("applied_files") or ()) if str(p).strip()]
-    deleted_files = [str(p) for p in (res.get("deleted_files") or ()) if str(p).strip()]
-    warnings = [sanitize_audit_text(str(w), max_length=240) for w in (res.get("warnings") or ()) if str(w).strip()]
+    conflict_files = [_scrub(p, max_length=200) for p in (res.get("conflict_files") or ()) if str(p).strip()]
+    strict_blocked = [_scrub(p, max_length=200) for p in (res.get("strict_blocked_files") or ()) if str(p).strip()]
+    applied_files = [_scrub(p, max_length=200) for p in (res.get("applied_files") or ()) if str(p).strip()]
+    deleted_files = [_scrub(p, max_length=200) for p in (res.get("deleted_files") or ()) if str(p).strip()]
+    warnings = [_scrub(w, max_length=240) for w in (res.get("warnings") or ()) if str(w).strip()]
 
     if conflict_files or strict_blocked:
-        reasons: list[str] = []
-        if conflict_files:
-            reasons.append(f"{len(conflict_files)} conflicted file(s)")
-        if strict_blocked:
-            reasons.append(f"{len(strict_blocked)} Sensitive (STRICT)-protected file(s)")
-        lines = [f"Review & Apply stopped for `{proposal_id}`: " + " and ".join(reasons) + "."]
-        if applied_files or deleted_files:
-            partial_n = len(applied_files) + len(deleted_files)
-            lines.append(f"Applied {partial_n} other file(s) before stopping.")
-        if conflict_files:
-            lines.append("Conflicted files:")
-            for rel in conflict_files:
-                lines.append(f"- {rel}")
-        if strict_blocked:
-            lines.append("Blocked Sensitive (STRICT) files (stay blocked even with `apply force`):")
-            for rel in strict_blocked:
-                lines.append(f"- {rel}")
-        if conflict_files:
-            lines.append(
-                f"Review the full diff at {diff_url}, reply `apply force` to override non-strict conflicts, or reply `discard` to drop."
+        if conflict_files and not strict_blocked:
+            header = (
+                f"Review & Apply conflict for `{proposal_id}`: "
+                f"{len(conflict_files)} source file(s) changed since staging. "
+                f"Review the full diff at {diff_url}, reply `apply force` to override non-strict conflicts, "
+                f"or reply `discard` to drop."
             )
         else:
-            lines.append(
-                f"Sensitive (STRICT) files stay blocked even with `apply force`. Review at {diff_url} or reply `discard` to drop."
+            reasons: list[str] = []
+            if conflict_files:
+                reasons.append(f"{len(conflict_files)} conflicted file(s)")
+            if strict_blocked:
+                reasons.append(f"{len(strict_blocked)} Sensitive (STRICT)-protected file(s)")
+            action_hint = (
+                f"Review the full diff at {diff_url}, reply `apply force` to override non-strict conflicts, or reply `discard` to drop."
+                if conflict_files
+                else f"Sensitive (STRICT) files stay blocked even with `apply force`. Review at {diff_url} or reply `discard` to drop."
             )
-        return "\n".join(lines), "blocked_policy", "proposal_conflicts_remaining"
+            header = f"Review & Apply stopped for `{proposal_id}`: " + " and ".join(reasons) + f". {action_hint}"
+
+        detail_lines = []
+        if applied_files or deleted_files:
+            partial_n = len(applied_files) + len(deleted_files)
+            detail_lines.append(f"Applied {partial_n} other file(s) before stopping:")
+            for rel in applied_files:
+                detail_lines.append(f"- {rel}")
+            for rel in deleted_files:
+                detail_lines.append(f"- {rel} (deleted)")
+        if conflict_files:
+            detail_lines.append("Conflicted files:")
+            for rel in conflict_files:
+                detail_lines.append(f"- {rel}")
+        if strict_blocked:
+            detail_lines.append("Blocked Sensitive (STRICT) files (stay blocked even with `apply force`):")
+            for rel in strict_blocked:
+                detail_lines.append(f"- {rel}")
+        if warnings:
+            detail_lines.append("Warnings:")
+            for w in warnings:
+                detail_lines.append(f"- {w}")
+        return _combine_with_sealed(header, detail_lines), "blocked_policy", "proposal_conflicts_remaining"
 
     if res.get("ok"):
-        project_ids = [str(p).strip() for p in (res.get("project_ids") or ()) if str(p).strip()]
+        project_ids = [_scrub(p, max_length=120) for p in (res.get("project_ids") or ()) if str(p).strip()]
         projects_label = ", ".join(project_ids) if project_ids else "workspace"
         total_count = len(applied_files) + len(deleted_files)
-        lines = [f"Applied {total_count} file(s) from `{proposal_id}` to {projects_label}:"]
+        file_word = "file" if total_count == 1 else "files"
+        header = f"Applied `{proposal_id}` ({total_count} {file_word})."
+        detail_lines = [f"Project: {projects_label}"]
         for rel in applied_files:
-            lines.append(f"- {rel}")
+            detail_lines.append(f"- {rel}")
         for rel in deleted_files:
-            lines.append(f"- {rel} (deleted)")
+            detail_lines.append(f"- {rel} (deleted)")
         if warnings:
-            lines.append("Warnings:")
+            detail_lines.append("Warnings:")
             for w in warnings:
-                lines.append(f"- {w}")
-        return "\n".join(lines), "ok", None
+                detail_lines.append(f"- {w}")
+        return _combine_with_sealed(header, detail_lines), "ok", None
 
     err_obj = res.get("error") if isinstance(res.get("error"), Mapping) else {}
-    err_msg = sanitize_audit_text(
-        str(err_obj.get("message") or "Unable to apply staged edit."),
-        max_length=240,
-    )
-    return (
-        f"Review & Apply stopped for `{proposal_id}`: {err_msg}",
-        "error",
-        str(err_obj.get("code") or "proposal_apply_failed"),
-    )
+    err_code = sanitize_error_code(str(err_obj.get("code") or "proposal_apply_failed")) or "proposal_apply_failed"
+    err_msg = _scrub(err_obj.get("message") or "Unable to apply staged edit.", max_length=240)
+    if err_code == "invalid_proposal_id":
+        header = f"Review & Apply stopped for `{proposal_id}`: invalid proposal ID."
+    else:
+        header = f"Review & Apply stopped for `{proposal_id}`: unable to apply staged edit ({err_code})."
+    return _combine_with_sealed(header, [err_msg] if err_msg else ()), "error", err_code
 
 
 # ---------------------------------------------------------------------------
@@ -4556,6 +4759,51 @@ class SandboxBridgeHandler:
             )
         stream = raw_stream
 
+        # 1b. Full Local-Only Lockdown gate (blocks ALL sandbox models & chat commands with 403)
+        if is_local_only_lockdown(ctrl):
+            _record_blocked(
+                cli_label=spec.cli,
+                outcome="blocked_policy",
+                verdict="blocked",
+                error_code="local_only_lockdown",
+            )
+            raise SandboxBridgeError(
+                "Cloud sandbox models are blocked while Local-Only Lockdown or default_engine='local_only' is active.",
+                http_status=403,
+                error_type="privacy_policy_error",
+                error_code="local_only_lockdown",
+            )
+
+        # 1c. Host-intercepted chat `apply` / `apply force` / `discard` (0 cloud bytes, cross-platform,
+        #     BEFORE `sandbox-airlock-tee` and Seatbelt gates so TEE threads can also apply/discard locally!)
+        chat_cmd = parse_chat_proposal_command(payload.get("messages"))
+        if chat_cmd is not None:
+            return self._handle_chat_proposal_command(
+                cmd=chat_cmd,
+                raw_messages=payload.get("messages"),
+                stream=stream,
+                ctrl=ctrl,
+                response_model=raw_model or spec.model_id,
+                eff_req_id=eff_req_id,
+                eff_trace_id=eff_trace_id,
+                eff_mirrors_root=eff_mirrors_root,
+                eff_proposals_dir=eff_proposals_dir,
+                eff_keystore=eff_keystore,
+                eff_keystore_dir=eff_keystore_dir,
+                resolved_dashboard_base_url=resolved_dashboard_base_url,
+                audit_ledger=audit_ledger,
+                shield_event_log=shield_event_log,
+                on_sse_start=on_sse_start,
+                on_sse_chunk=on_sse_chunk,
+                started=started,
+                proposal_apply_fn=(
+                    proposal_apply_fn if proposal_apply_fn is not None else self.proposal_apply_fn
+                ),
+                proposal_reject_fn=(
+                    proposal_reject_fn if proposal_reject_fn is not None else self.proposal_reject_fn
+                ),
+            )
+
         # 2. Explicit `sandbox-airlock-tee` branch (cross-platform; no Seatbelt CLI subprocess spawned)
         if spec.cli == "tee":
             return self._handle_explicit_tee_completion(
@@ -4581,8 +4829,8 @@ class SandboxBridgeHandler:
                 record_blocked=_record_blocked,
             )
 
-        # 2b. Local-only lockdown gate for cloud CLI models (0 cloud bytes)
-        if is_local_only_lockdown(ctrl) or ctrl.default_engine == "local_only":
+        # 2b. Default-engine local-only gate for cloud CLI models (0 cloud bytes)
+        if ctrl.default_engine == "local_only":
             _record_blocked(
                 cli_label=spec.cli,
                 outcome="blocked_policy",
@@ -4622,35 +4870,6 @@ class SandboxBridgeHandler:
                 http_status=400,
                 error_type="invalid_request_error",
                 error_code="zdr_unconfigured",
-            )
-
-        # 3b. Host-intercepted chat `apply` / `apply force` / `discard` (0 cloud bytes, cross-platform, before Seatbelt!)
-        chat_cmd = parse_chat_proposal_command(payload.get("messages"))
-        if chat_cmd is not None:
-            return self._handle_chat_proposal_command(
-                cmd=chat_cmd,
-                raw_messages=payload.get("messages"),
-                stream=stream,
-                ctrl=ctrl,
-                response_model=raw_model or spec.model_id,
-                eff_req_id=eff_req_id,
-                eff_trace_id=eff_trace_id,
-                eff_mirrors_root=eff_mirrors_root,
-                eff_proposals_dir=eff_proposals_dir,
-                eff_keystore=eff_keystore,
-                eff_keystore_dir=eff_keystore_dir,
-                resolved_dashboard_base_url=resolved_dashboard_base_url,
-                audit_ledger=audit_ledger,
-                shield_event_log=shield_event_log,
-                on_sse_start=on_sse_start,
-                on_sse_chunk=on_sse_chunk,
-                started=started,
-                proposal_apply_fn=(
-                    proposal_apply_fn if proposal_apply_fn is not None else self.proposal_apply_fn
-                ),
-                proposal_reject_fn=(
-                    proposal_reject_fn if proposal_reject_fn is not None else self.proposal_reject_fn
-                ),
             )
 
         # 4. macOS Seatbelt gate (never downgrade to unsandboxed execution)
@@ -5010,20 +5229,9 @@ class SandboxBridgeHandler:
                         keystore=eff_keystore,
                         keystore_dir=eff_keystore_dir,
                     )
-                    if staged is not None:
-                        footer = (
-                            f"\n\nReview & Apply: staged {len(staged.files)} file(s) as "
-                            f"`{staged.proposal_id}` — reply `apply` to save, `discard` to drop, "
-                            f"or review at {resolved_dashboard_base_url}/#proposals/{staged.proposal_id} "
-                            f"(`privacy-kit proposals review {staged.proposal_id}`)."
-                        )
-                        if not stream:
-                            final_text += footer
-                        else:
-                            _emit_sse_text(footer)
 
             # One-Way Sealed Private Cloud AI (TEE) / Local AI Subagent post-Frontier step:
-            # Runs strictly AFTER Frontier finishes and BEFORE SSE `[DONE]`.
+            # Runs strictly AFTER Frontier finishes and BEFORE emitting the host footer and SSE `[DONE]`.
             queued_requests = read_sealed_tee_requests(sealed_tee_request_file)
             matched_strict = select_matching_strict_files(
                 entries=entries,
@@ -5054,6 +5262,20 @@ class SandboxBridgeHandler:
                         final_text += appended_chunk
                     else:
                         _emit_sse_text(appended_chunk)
+
+            # Append the authentic host Review & Apply footer strictly AFTER any Sealed TEE section
+            # so it is always outside sealed markers and always the final canonical marker in the turn.
+            if staged is not None:
+                footer = (
+                    f"\n\nReview & Apply: staged {len(staged.files)} file(s) as "
+                    f"`{staged.proposal_id}` — reply `apply` to save, `discard` to drop, "
+                    f"or review at {resolved_dashboard_base_url}/#proposals/{staged.proposal_id} "
+                    f"(`privacy-kit proposals review {staged.proposal_id}`)."
+                )
+                if not stream:
+                    final_text += footer
+                else:
+                    _emit_sse_text(footer)
 
             if stream:
                 _ensure_sse_started()
@@ -5255,11 +5477,24 @@ class SandboxBridgeHandler:
                         proposals_dir=eff_proposals_dir,
                     )
 
+        known_roots: list[Path | str | None] = [eff_mirrors_root, eff_proposals_dir]
+        try:
+            for entry in load_onboarded_mirrors(eff_mirrors_root, allow_empty=True):
+                if entry.source_root:
+                    known_roots.append(entry.source_root)
+                if entry.mirror_root:
+                    known_roots.append(entry.mirror_root)
+                if entry.state_dir:
+                    known_roots.append(entry.state_dir)
+        except Exception:
+            pass
+
         reply_text, outcome, error_code = _format_chat_proposal_reply(
             cmd=cmd,
             proposal_id=resolved_pid,
             result=action_result,
             dashboard_base_url=resolved_dashboard_base_url,
+            known_roots=known_roots,
         )
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:20]}"
@@ -5304,7 +5539,7 @@ class SandboxBridgeHandler:
                         }
                     )
                     on_sse_chunk("[DONE]")
-            except (BrokenPipeError, ConnectionResetError):
+            except OSError:
                 pass
 
         verdict = "pass" if outcome == "ok" else ("blocked" if outcome == "blocked_policy" else "error")
@@ -5451,7 +5686,9 @@ class SandboxBridgeHandler:
             )
             return err_block, False, 0
 
-        answer_text = str(resp.get("content") or "").strip() or (
+        answer_text = _defang_untrusted_proposal_markers(
+            str(resp.get("content") or "").strip()
+        ) or (
             "No additional details found in the matched sensitive local files."
         )
         sealed_block = format_sealed_tee_section(
@@ -5596,7 +5833,7 @@ class SandboxBridgeHandler:
             except (TypeError, ValueError):
                 return default
 
-        answer = str(resp.get("content") or "").strip()
+        answer = _defang_untrusted_proposal_markers(str(resp.get("content") or "").strip())
         prompt_tokens = _safe_nonneg_int(resp.get("prompt_tokens"), 0)
         completion_tokens = _safe_nonneg_int(resp.get("completion_tokens"), 0)
         default_bytes_sent = len(json.dumps(enclave_messages, ensure_ascii=False).encode("utf-8"))

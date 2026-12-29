@@ -1169,6 +1169,74 @@ class SpotlightBulletsAndDiffRiskIntegrationTests(unittest.TestCase):
         self.assertTrue(is_review_result_blocked({"status": "unknown", "verdict": "clean"}))
         self.assertTrue(is_review_result_blocked({"status": "ok", "verdict": "unexpected"}))
 
+    def test_merge_deterministic_diff_risk_into_review_overrides_clean_and_prioritizes_bullets(self) -> None:
+        from gateway.core.diff_risk import DiffRiskFlag, DiffRiskReport
+        from gateway.core.reconciler_review import merge_deterministic_diff_risk_into_review
+
+        risk_report = DiffRiskReport(
+            clean=False,
+            risk_level="high",
+            flag_count=2,
+            flags=(
+                DiffRiskFlag(
+                    code="shell_exec",
+                    severity="high",
+                    path="deploy.sh",
+                    line=2,
+                    title="Remote pipe-to-shell detected",
+                    detail="Avoid piping remote content to sh.",
+                ),
+                DiffRiskFlag(
+                    code="secret_write",
+                    severity="high",
+                    path="config.env",
+                    line=1,
+                    title="Credential assignment added",
+                    detail="Secret literal detected in diff.",
+                ),
+            ),
+        )
+
+        clean_review = {
+            "schema_version": "reconciler_review.v1",
+            "status": "ok",
+            "verdict": "clean",
+            "ai_reviewed": True,
+            "approved": True,
+            "blocked": False,
+            "summary": "Local reviewer saw no syntax errors.",
+            "spotlight_bullets": [
+                "Existing bullet 1",
+                "Existing bullet 2",
+                "Existing bullet 3",
+                "Existing bullet 4",
+                "Existing bullet 5",
+            ],
+            "findings": [],
+        }
+
+        merged, summary = merge_deterministic_diff_risk_into_review(clean_review, risk_report)
+        self.assertFalse(merged["approved"])
+        self.assertTrue(merged["blocked"])
+        self.assertEqual(merged["verdict"], "blockers")
+        self.assertIn("2 high-risk diff issue(s)", summary)
+        self.assertEqual(len(merged["spotlight_bullets"]), 5)
+        expected_risk_bullets = list(risk_report.spotlight_bullets(max_items=5))
+        self.assertEqual(merged["spotlight_bullets"][: len(expected_risk_bullets)], expected_risk_bullets)
+        self.assertEqual(merged["spotlight_bullets"][len(expected_risk_bullets) :], [
+            "Existing bullet 1",
+            "Existing bullet 2",
+            "Existing bullet 3",
+        ])
+
+        # Merging when review_result is None constructs a blocked Layer-1 review dict
+        standalone, _ = merge_deterministic_diff_risk_into_review(None, risk_report)
+        self.assertFalse(standalone["approved"])
+        self.assertTrue(standalone["blocked"])
+        self.assertEqual(standalone["verdict"], "blockers")
+        self.assertEqual(len(standalone["findings"]), 2)
+        self.assertEqual(standalone["spotlight_bullets"], expected_risk_bullets)
+
 
 if __name__ == "__main__":
     unittest.main()

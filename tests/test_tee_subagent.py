@@ -346,6 +346,54 @@ class SealedHistoryStrippingTests(unittest.TestCase):
             self.assertNotIn("Hemoglobin", cleaned)
             self.assertNotIn("annual-bloodwork.md", cleaned)
 
+    def test_sealed_host_review_section_strips_with_and_without_html_comments(self) -> None:
+        from gateway.core.tee_subagent import (
+            SEALED_HOST_REVIEW_HEADING,
+            format_sealed_host_review_section,
+        )
+
+        header = "Review & Apply blocked for `prop_abcdef12`: safety scan found issues. Reply `apply force`."
+        details = (
+            "Confidential merger valuation prose.\n"
+            "- clients/Alice_Strategy.md (deleted)\n"
+            "- health/private_report.md"
+        )
+        sealed = format_sealed_host_review_section(details)
+        full_reply = f"{header}\n\n{sealed}"
+
+        # 1. With HTML comments intact
+        cleaned_with, cnt_with = strip_sealed_tee_sections(full_reply)
+        self.assertEqual(cnt_with, 1)
+        self.assertIn(header, cleaned_with)
+        self.assertNotIn("Confidential merger valuation", cleaned_with)
+        self.assertNotIn("Alice_Strategy.md", cleaned_with)
+        self.assertNotIn("private_report.md", cleaned_with)
+
+        # 2. With HTML comments stripped by chat client
+        no_comments = full_reply.replace(SEALED_TEE_START_MARKER, "").replace(SEALED_TEE_END_MARKER, "")
+        cleaned_no, cnt_no = strip_sealed_tee_sections(no_comments)
+        self.assertEqual(cnt_no, 1)
+        self.assertIn(header, cleaned_no)
+        self.assertNotIn(SEALED_HOST_REVIEW_HEADING, cleaned_no)
+        self.assertNotIn("Confidential merger valuation", cleaned_no)
+        self.assertNotIn("Alice_Strategy.md", cleaned_no)
+        self.assertNotIn("private_report.md", cleaned_no)
+
+        # 3. Bare heading without "(Sealed ...)" suffix also strips cleanly
+        bare_heading_msg = f"{header}\n\n### 🔒 Private Host Review Details\n\nSecret detail."
+        cleaned_bare, cnt_bare = strip_sealed_tee_sections(bare_heading_msg)
+        self.assertEqual(cnt_bare, 1)
+        self.assertIn(header, cleaned_bare)
+        self.assertNotIn("Secret detail", cleaned_bare)
+
+        # 4. Enclave marker cleaner strips host review heading boilerplate while preserving details
+        enclave = clean_sealed_markers_for_enclave([("assistant", full_reply)])
+        self.assertIn(header, enclave[0][1])
+        self.assertNotIn(SEALED_TEE_START_MARKER, enclave[0][1])
+        self.assertNotIn(SEALED_TEE_END_MARKER, enclave[0][1])
+        self.assertNotIn(SEALED_HOST_REVIEW_HEADING, enclave[0][1])
+        self.assertIn("Confidential merger valuation prose.", enclave[0][1])
+
     def test_turn_stripping_vs_enclave_continuity(self) -> None:
         sealed = format_sealed_tee_section(
             engine_label="Tinfoil `gemma4-31b` TEE",

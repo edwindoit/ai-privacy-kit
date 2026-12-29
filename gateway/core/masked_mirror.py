@@ -2832,6 +2832,25 @@ class ProjectPseudonymStore:
         raise FileNotFoundError(f"No {cls.MANIFEST_FILENAME} or {cls.FILENAME} found in {sdir}.")
 
     @classmethod
+    def is_store_encrypted(
+        cls,
+        state_dir: Path | str,
+        project_id: str | None = None,
+    ) -> bool:
+        """Return True when the mirror's pseudonym store is encrypted (zero Keychain calls)."""
+        sdir = Path(state_dir)
+        try:
+            manifest = cls.load_manifest(sdir, project_id)
+            return bool(manifest.get("encrypted", False))
+        except Exception:
+            enc_path = sdir / cls.ENCRYPTED_FILENAME
+            try:
+                st = os.lstat(enc_path)
+                return (not stat.S_ISLNK(st.st_mode)) and stat.S_ISREG(st.st_mode)
+            except OSError:
+                return False
+
+    @classmethod
     def _populate_from_secret_dict(
         cls,
         state_dir: Path,

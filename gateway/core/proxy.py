@@ -198,6 +198,7 @@ from .reconciler_review import (
     LocalReconcilerReviewer,
     ReconcilerFileInput,
     is_review_result_blocked,
+    merge_deterministic_diff_risk_into_review,
 )
 from .router import PrivacyRouter, TierAvailability
 from .sandbox_bridge import (
@@ -211,6 +212,7 @@ from .telemetry import (
     AuditLedger,
     DEFAULT_RECENT_LIMIT,
     DEFAULT_SHIELD_RING_MAX_EVENTS,
+    LOCAL_PATH_REDACTED_MARKER,
     LocalHiddenItem,
     LocalShieldEventLog,
     MAX_HIDDEN_ITEMS_PER_EVENT,
@@ -227,6 +229,7 @@ from .telemetry import (
     sanitize_error_code,
     sanitize_tool_decisions,
     sanitize_tool_sink_decisions,
+    scrub_host_paths,
 )
 from .tool_restore import (
     AnthropicToolCallStreamBuffer,
@@ -420,7 +423,7 @@ _PREVIEW_ALLOWED_EXTS: frozenset[str] = frozenset({".md", ".markdown", ".txt", "
 _ABS_PATH_SCRUB_RE = re.compile(
     r"(?:[A-Za-z]:\\[^\s'\"<>|]+|~\/[^\s'\"<>|]+|(?<![A-Za-z0-9_:/])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*)"
 )
-_LOCAL_PATH_REDACTED_MARKER = "[LOCAL_PATH_REDACTED]"
+_LOCAL_PATH_REDACTED_MARKER = LOCAL_PATH_REDACTED_MARKER
 _LOCAL_PATH_REDACTED_CI_RE = re.compile(r"\[local_path_redacted\]", re.IGNORECASE)
 _ALLOWED_ACTIVITY_SENSITIVITIES: frozenset[str] = frozenset(
     {"strict", "high", "medium", "low", "public", "unknown"}
@@ -1620,43 +1623,7 @@ def _scrub_mirror_warning(
     known_roots: Sequence[Path | str | None] = (),
 ) -> str:
     """Scrub raw absolute host paths (including space-containing roots) and secrets from a warning."""
-    text = str(raw or "").strip()
-    if not text:
-        return ""
-    exact_roots: list[str] = []
-    try:
-        home_raw = Path.home()
-        exact_roots.append(str(home_raw))
-        exact_roots.append(os.path.realpath(str(home_raw)))
-    except Exception:
-        pass
-    for root in known_roots:
-        if root is None:
-            continue
-        r_str = str(root).strip()
-        if not r_str:
-            continue
-        exact_roots.append(r_str)
-        try:
-            exact_roots.append(os.path.realpath(r_str))
-        except Exception:
-            pass
-    unique_roots = sorted(
-        {r.rstrip("/\\") for r in exact_roots if len(r.rstrip("/\\")) > 1},
-        key=len,
-        reverse=True,
-    )
-    scrubbed = text
-    re_flags = re.IGNORECASE if sys.platform == "darwin" else 0
-    for r_str in unique_roots:
-        scrubbed = re.sub(re.escape(r_str), _LOCAL_PATH_REDACTED_MARKER, scrubbed, flags=re_flags)
-    scrubbed = _ABS_PATH_SCRUB_RE.sub(_LOCAL_PATH_REDACTED_MARKER, scrubbed)
-    scrubbed = re.sub(
-        r"(?:\[LOCAL_PATH_REDACTED\])+(?:/\[LOCAL_PATH_REDACTED\])*",
-        _LOCAL_PATH_REDACTED_MARKER,
-        scrubbed,
-    )
-    return _truncate_activity_text(scrubbed, max_length=240)
+    return scrub_host_paths(raw, *known_roots, max_length=240)
 
 
 def _fold_ascii_lower(text: str) -> str:
@@ -5424,16 +5391,7 @@ class _ProxyRuntimeState:
     @staticmethod
     def mirror_store_is_encrypted(state_dir: Path, project_id: str) -> bool:
         """Return True when the mirror's pseudonym store is encrypted (zero Keychain calls)."""
-        try:
-            manifest = ProjectPseudonymStore.load_manifest(state_dir, project_id)
-            return bool(manifest.get("encrypted", False))
-        except Exception:
-            enc_path = state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
-            try:
-                st = os.lstat(enc_path)
-                return (not stat.S_ISLNK(st.st_mode)) and stat.S_ISREG(st.st_mode)
-            except OSError:
-                return False
+        return ProjectPseudonymStore.is_store_encrypted(state_dir, project_id)
 
     def should_encrypt_mirror_sync(
         self,
@@ -10476,58 +10434,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         or any(f.severity == "high" for f in diff_risk_report.flags)
                     )
                     if has_high_risk:
-                        high_flags = [f for f in diff_risk_report.flags if f.severity == "high"]
-                        risk_bullets = list(diff_risk_report.spotlight_bullets(max_items=5))
-                        det_summary = (
-                            f"Deterministic Layer-1 safety scan flagged {len(high_flags)} high-risk diff issue(s)."
+                        review_result, det_summary = merge_deterministic_diff_risk_into_review(
+                            review_result,
+                            diff_risk_report,
                         )
-                        if review_result is None:
-                            review_result = {
-                                "schema_version": "reconciler_review.v1",
-                                "status": "ok",
-                                "verdict": "blockers",
-                                "ai_reviewed": False,
-                                "not_ai_reviewed": True,
-                                "approved": False,
-                                "blocked": True,
-                                "model": "",
-                                "endpoint_label": "deterministic_layer1",
-                                "findings": [
-                                    {
-                                        "severity": "blocker",
-                                        "path": f.path,
-                                        "line": f.line,
-                                        "summary": f.title,
-                                        "suggestion": f.detail,
-                                    }
-                                    for f in high_flags
-                                ],
-                                "conflict_resolutions": [],
-                                "spotlight_bullets": risk_bullets,
-                                "summary": det_summary,
-                                "elapsed_ms": 0.0,
-                                "bytes_sent_to_cloud": 0,
-                                "triggers": ["deterministic_high_risk"],
-                                "error": None,
-                                "diff_risk": diff_risk_report.to_dict(),
-                            }
-                        else:
-                            merged = dict(review_result)
-                            merged["diff_risk"] = diff_risk_report.to_dict()
-                            existing_bullets = list(merged.get("spotlight_bullets") or [])
-                            for b in risk_bullets:
-                                if b not in existing_bullets:
-                                    existing_bullets.append(b)
-                            merged["spotlight_bullets"] = existing_bullets[:5]
-                            merged["blocked"] = True
-                            merged["verdict"] = "blockers"
-                            existing_summary = str(merged.get("summary") or "").strip()
-                            merged["summary"] = (
-                                f"{det_summary} {existing_summary}".strip()
-                                if existing_summary
-                                else det_summary
-                            )
-                            review_result = merged
                         block_msg = (
                             f"{det_summary} Review the full diff or reply `apply force` to override."
                         )
@@ -12299,24 +12209,24 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return resp_data
             except _HttpRequestError as exc:
-                if exc.status_code == 404 and exc.error_code == "proposal_not_found":
+                if exc.status == 404 and exc.code == "proposal_not_found":
                     return {
                         "ok": False,
                         "not_found": True,
                         "proposal_id": raw_proposal_id,
                         "error": {
                             "type": exc.error_type,
-                            "code": exc.error_code,
+                            "code": exc.code,
                             "message": exc.message,
                         },
                     }
                 return {
                     "ok": False,
-                    "http_status": exc.status_code,
+                    "http_status": exc.status,
                     "proposal_id": raw_proposal_id,
                     "error": {
                         "type": exc.error_type,
-                        "code": exc.error_code,
+                        "code": exc.code,
                         "message": exc.message,
                     },
                 }
@@ -12328,11 +12238,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             except _HttpRequestError as exc:
                 return {
                     "ok": False,
-                    "http_status": exc.status_code,
+                    "http_status": exc.status,
                     "proposal_id": raw_proposal_id,
                     "error": {
                         "type": exc.error_type,
-                        "code": exc.error_code,
+                        "code": exc.code,
                         "message": exc.message,
                     },
                 }
