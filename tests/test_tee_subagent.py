@@ -363,10 +363,152 @@ class SealedHistoryStrippingTests(unittest.TestCase):
         self.assertEqual(stripped_cnt, 1)
         self.assertNotIn("Ferritin", frontier_turns[1][1])
         self.assertIn(SEALED_TEE_OMITTED_PLACEHOLDER, frontier_turns[1][1])
-        # Enclave retains full prose continuity while removing HTML comment tags
+        # Enclave retains full prose continuity while removing HTML comment tags AND wrapper boilerplate
         self.assertIn("Ferritin is 95 ug/L.", enclave_turns[1][1])
         self.assertNotIn(SEALED_TEE_START_MARKER, enclave_turns[1][1])
         self.assertNotIn(SEALED_TEE_END_MARKER, enclave_turns[1][1])
+        self.assertNotIn(SEALED_TEE_HEADING, enclave_turns[1][1])
+        self.assertNotIn("Read 1 sensitive file(s)", enclave_turns[1][1])
+
+    def test_clean_sealed_markers_strips_wrapper_headings_and_preserves_prose_and_italics(self) -> None:
+        sealed = format_sealed_tee_section(
+            engine_label="Tinfoil `gemma4-31b` TEE",
+            answer_text="*Note: fasting blood draw.*\n\nFerritin is 95 ug/L and Vitamin D is 78 nmol/L.",
+            file_paths=["health/blood-work.md", "health/annual-bloodwork.md"],
+        )
+        # Also test comment-stripped history & legacy direct header variants
+        comment_stripped = (
+            "General overview.\n\n"
+            "---\n\n"
+            "## Private Cloud AI (Sealed \u2013 never sent to regular cloud AI)\n"
+            "*Tinfoil gemma4-31b TEE · Read 6 sensitive file(s): `health/a.md`, `health/b.md`*\n\n"
+            "Hemoglobin is 14.2 g/dL."
+        )
+        legacy_direct = (
+            "**Private Cloud AI (Tinfoil `gemma4-31b` TEE)** · *Read 2 local file(s): `health/a.md`*\n\n"
+            "Iron saturation is 31%."
+        )
+        status_only = format_sealed_tee_section(
+            engine_label="Tinfoil `gemma4-31b` TEE",
+            status_note="No matching sensitive files found",
+            answer_text="No lab values were loaded on this turn.",
+        )
+
+        cleaned = clean_sealed_markers_for_enclave(
+            [
+                ("assistant", f"General tips.\n\n{sealed}"),
+                ("assistant", comment_stripped),
+                ("assistant", legacy_direct),
+                ("assistant", status_only),
+            ]
+        )
+
+        # Turn 1: wrapper heading, divider, and file-count line gone; prose + unrelated italic note kept
+        t0 = cleaned[0][1]
+        self.assertIn("General tips.", t0)
+        self.assertIn("*Note: fasting blood draw.*", t0)
+        self.assertIn("Ferritin is 95 ug/L and Vitamin D is 78 nmol/L.", t0)
+        self.assertNotIn("Private Cloud AI", t0)
+        self.assertNotIn("Read 2 sensitive file(s)", t0)
+        self.assertNotIn("---", t0)
+
+        # Turn 2: comment-stripped H2 en-dash wrapper stripped
+        t1 = cleaned[1][1]
+        self.assertIn("General overview.", t1)
+        self.assertIn("Hemoglobin is 14.2 g/dL.", t1)
+        self.assertNotIn("Private Cloud AI", t1)
+        self.assertNotIn("Read 6 sensitive file(s)", t1)
+
+        # Turn 3: legacy bold header stripped
+        t2 = cleaned[2][1]
+        self.assertEqual(t2, "Iron saturation is 31%.")
+
+        # Turn 4: status-note wrapper stripped
+        t3 = cleaned[3][1]
+        self.assertEqual(t3, "No lab values were loaded on this turn.")
+
+    def test_format_sealed_tee_section_deduplicates_echoed_headers_including_stacked_duplicates(self) -> None:
+        # Simulate gemma4-31b imitating TWO stacked headers with hallucinated wrong file counts!
+        echoed_twice = (
+            "### 🔒 Private Cloud AI (Sealed — never sent to regular cloud AI)\n"
+            "*Tinfoil gemma4-31b TEE · Read 6 sensitive file(s): `health/a.md`, `health/b.md`*\n\n"
+            "---\n\n"
+            "### 🔒 Private Cloud AI (Sealed — never sent to regular cloud AI)\n"
+            "*Tinfoil gemma4-31b TEE · Read 4 sensitive file(s): `health/a.md`*\n\n"
+            "Your Vitamin D is 78 nmol/L."
+        )
+        wrapped = format_sealed_tee_section(
+            engine_label="Tinfoil `gemma4-31b` TEE",
+            answer_text=echoed_twice,
+            file_paths=["health/annual-bloodwork.md"],
+        )
+        self.assertEqual(wrapped.count(SEALED_TEE_HEADING), 1)
+        self.assertEqual(wrapped.count("Private Cloud AI"), 1)
+        self.assertIn("Read 1 sensitive file(s): `health/annual-bloodwork.md`", wrapped)
+        self.assertNotIn("Read 6 sensitive file(s)", wrapped)
+        self.assertNotIn("Read 4 sensitive file(s)", wrapped)
+        self.assertIn("Your Vitamin D is 78 nmol/L.", wrapped)
+
+        # Bold variant + standalone echoed file-count metadata line
+        echoed_bold = (
+            "**Private Cloud AI (Tinfoil `gemma4-31b` TEE)** · *Read 3 local file(s): `health/x.md`*\n\n"
+            "*Tinfoil gemma4-31b TEE · Read 5 sensitive file(s): `health/y.md`*\n\n"
+            "Ferritin is 95 ug/L."
+        )
+        wrapped_bold = format_sealed_tee_section(
+            engine_label="Tinfoil `gemma4-31b` TEE",
+            answer_text=echoed_bold,
+            file_paths=["health/blood-work.md"],
+        )
+        self.assertEqual(wrapped_bold.count("Private Cloud AI"), 1)
+        self.assertNotIn("Read 3 local file(s)", wrapped_bold)
+        self.assertNotIn("Read 5 sensitive file(s)", wrapped_bold)
+        self.assertIn("Read 1 sensitive file(s): `health/blood-work.md`", wrapped_bold)
+        self.assertIn("Ferritin is 95 ug/L.", wrapped_bold)
+
+        # Legitimate leading italic prose MUST NOT be stripped
+        with_legit_italic = "*Note: measured after a 12-hour fast.*\n\nHemoglobin is 14.2 g/dL."
+        wrapped_legit = format_sealed_tee_section(
+            engine_label="Tinfoil `gemma4-31b` TEE",
+            answer_text=with_legit_italic,
+            file_paths=["health/annual-bloodwork.md"],
+        )
+        self.assertIn("*Note: measured after a 12-hour fast.*", wrapped_legit)
+        self.assertIn("Hemoglobin is 14.2 g/dL.", wrapped_legit)
+
+    def test_turn2_enclave_prompt_hygiene_and_anti_echo_system_instruction(self) -> None:
+        turn1_sealed = format_sealed_tee_section(
+            engine_label="Tinfoil `gemma4-31b` TEE",
+            answer_text="Ferritin is 95 ug/L.",
+            file_paths=["health/blood-work.md", "health/annual-bloodwork.md"],
+        )
+        raw_turns = [
+            ("user", "Check my blood work"),
+            ("assistant", f"General health context.\n\n{turn1_sealed}"),
+            ("user", "Compare that to my previous checkup"),
+        ]
+        enclave_turns = clean_sealed_markers_for_enclave(raw_turns)
+
+        for mode in ("subagent", "direct_tee"):
+            msgs = build_enclave_messages(
+                enclave_turns=enclave_turns,
+                loaded_files=(),
+                mode=mode,  # type: ignore[arg-type]
+            )
+            sys_prompt = msgs[0]["content"]
+            self.assertIn(
+                "Do NOT output a 'Private Cloud AI' heading or 'Read N sensitive/local file(s)' metadata line; "
+                "the host adds that wrapper automatically.",
+                sys_prompt,
+            )
+            assistant_msgs = [m["content"] for m in msgs if m["role"] == "assistant"]
+            self.assertEqual(len(assistant_msgs), 1)
+            self.assertIn("General health context.", assistant_msgs[0])
+            self.assertIn("Ferritin is 95 ug/L.", assistant_msgs[0])
+            self.assertNotIn("Private Cloud AI", assistant_msgs[0])
+            self.assertNotIn("Read 2 sensitive file(s)", assistant_msgs[0])
+            self.assertNotIn(SEALED_TEE_START_MARKER, assistant_msgs[0])
+            self.assertNotIn(SEALED_TEE_END_MARKER, assistant_msgs[0])
 
 
 class AskPrivateFilesMcpToolTests(unittest.TestCase):

@@ -4661,6 +4661,46 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, res.text)
 
+    def test_search_comms_preserves_long_email_body_up_to_12000_chars_with_masking(self) -> None:
+        filler_line = "Line item: ergonomic keyboard cable kit qty 1 status delivered.\n"
+        body_6000 = (
+            "From: Clara Vance <clara@nordic-widgets.example>\n"
+            "Order confirmation for your studio equipment.\n"
+            + (filler_line * 90)
+            + "ORDER_RECEIPT_TAIL_MARKER_6000: Total 189.50 EUR settled.\n"
+        )
+        self.assertGreater(len(body_6000), 5800)
+        self.assertLess(len(body_6000), 7000)
+
+        body_14000 = (
+            "From: Jonas Mercer <jonas@nordic-widgets.example>\n"
+            + (filler_line * 215)
+            + "OVER_12000_CAP_MARKER_SHOULD_TRUNCATE\n"
+        )
+        self.assertGreater(len(body_14000), 13000)
+
+        def fake_comms(query: str, top_k: int, **kwargs: Any) -> list[dict[str, Any]]:
+            del top_k, kwargs
+            if "receipt" in query:
+                return [{"title": "Order #NW-88412", "body": body_6000}]
+            return [{"title": "Long Archive Thread", "body": body_14000}]
+
+        handlers = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(),
+            comms_search_fn=fake_comms,
+        )
+        r_6k = handlers.call_tool("search_comms", {"query": "receipt", "scope": "work"})
+        self.assertTrue(r_6k.ok, r_6k.text)
+        self.assertIn("ORDER_RECEIPT_TAIL_MARKER_6000", r_6k.text)
+        self.assertNotIn("Clara Vance", r_6k.text)
+        self.assertNotIn("clara@nordic-widgets.example", r_6k.text)
+
+        r_14k = handlers.call_tool("search_comms", {"query": "archive", "scope": "work"})
+        self.assertTrue(r_14k.ok, r_14k.text)
+        self.assertNotIn("OVER_12000_CAP_MARKER_SHOULD_TRUNCATE", r_14k.text)
+        self.assertNotIn("Jonas Mercer", r_14k.text)
+        self.assertNotIn("jonas@nordic-widgets.example", r_14k.text)
+
     def test_per_tool_call_zero_pii_telemetry_across_all_safe_tools(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

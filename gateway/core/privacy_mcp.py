@@ -270,6 +270,7 @@ _ALLOWED_SEARCH_COMMS_KEYS: frozenset[str] = frozenset({
 })
 _MAX_COMMS_FILTER_TEXT_CHARS = 120
 _MAX_COMMS_FILTER_DATE_CHARS = 40
+_MAX_HIT_BODY_CHARS = 12000
 _COMMS_FILTER_DATE_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?)?$"
 )
@@ -4460,7 +4461,7 @@ class PrivacyMcpHandlers:
                 strict_hidden += 1
                 continue
             title_h = str(hit.get("title") or hit.get("heading") or "item").strip()[:200]
-            body_h = str(hit.get("snippet") or hit.get("text") or hit.get("body") or "").strip()[:4000]
+            body_h = str(hit.get("snippet") or hit.get("text") or hit.get("body") or "").strip()[:_MAX_HIT_BODY_CHARS]
             try:
                 att_lines = (
                     self._format_comms_attachment_lines(

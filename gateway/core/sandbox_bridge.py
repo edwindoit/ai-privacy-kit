@@ -40,6 +40,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,6 +55,8 @@ from .airlock import (
     SessionVault,
     StreamRehydrator,
     VAULT_SCHEMA_VERSION,
+    has_local_path,
+    redact_local_paths,
 )
 from .contracts import (
     ContractValidationError,
@@ -539,12 +542,618 @@ def _is_hard_redacted_token(token: str) -> bool:
     return bool(_HARD_REDACTED_TOKEN_RE.fullmatch(token.strip()))
 
 
-class StreamingTextRehydrator:
-    """Streaming-safe rehydrator for Airlock tokens and masked mirror relpaths.
+_EXT_URL_AUTH_SCHEME_TAIL_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,31})://$"
+)
+_EXT_URL_NON_AUTH_SCHEME_TAIL_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9+.-])(mailto|javascript|data|vbscript|blob):$",
+    re.IGNORECASE,
+)
+_EXT_URL_TAIL_LEN = 48
+_EXT_URL_WHITESPACE = frozenset(" \t\r\n")
+_EXT_URL_PROTO_REL_PRE = frozenset(" \t\r\n\"'`<([=")
+_EXT_URL_PROTO_REL_ABORT = frozenset(" \t\r\n/\"'`<>)]}")
+_PLAIN_PATH_LEFT_BOUNDARY = frozenset(" \t\r\n([{\"<'`=;,")
+_SCHEME_DISALLOWED_LEFT_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-."
+)
+_PATH_ROOT_STOP_CHARS = frozenset(" \t\r\n)]>\"'`#?,;!:|")
+_PATH_AFTER_DOT_STOP_CHARS = frozenset(" \t\r\n)]>\"'`,;!?|")
+_PATH_TRAILING_PUNCT = frozenset(".,;!?:\"")
+_PATH_PLAIN_STOP_CHARS = frozenset("\r\n\"'`<>|")
+_PATH_LINE_COL_SUFFIX_RE = re.compile(r"(:[0-9]+(?::[0-9]+)?)\Z")
 
-    Buffers ambiguous prefix tails across arbitrary chunk boundaries (e.g. `"PER"` + `"SON_1"`
-    or `"<<PER"` + `"SON_a1b2c3_1>>"`), enforces Rehydration Oracle URL/HTML/Markdown-link
-    defenses via `StreamRehydrator`, and NEVER restores hard-redacted markers such as
+
+class _ExternalUrlTracker:
+    """Streaming state machine tracking whether the scanner is inside a non-`file://` URL token.
+
+    Ensures ephemeral mount paths embedded inside `http://`, `https://`, protocol-relative `//`,
+    `ftp://`, `mailto:`, `javascript:`, `data:`, etc. are NEVER rewritten to the user's real local
+    home path (preventing Rehydration-Oracle exfiltration).
+    """
+
+    def __init__(self) -> None:
+        self.in_external_url: bool = False
+        self.proto_rel_pending: bool = False
+        self.open_delim: str = ""
+        self.escaped: bool = False
+        self.paren_depth: int = 0
+        self.bracket_depth: int = 0
+        self.angle_depth: int = 0
+        self.tail: str = ""
+        self.prev_ch: str = ""
+
+    def _enter(self, delim: str) -> None:
+        self.in_external_url = True
+        self.open_delim = delim if delim in ('"', "'", "`", "<", "(", "[") else ""
+        self.escaped = False
+        self.paren_depth = 0
+        self.bracket_depth = 0
+        self.angle_depth = 1 if self.open_delim == "<" else 0
+
+    def _exit(self) -> None:
+        self.in_external_url = False
+        self.open_delim = ""
+        self.escaped = False
+        self.paren_depth = 0
+        self.bracket_depth = 0
+        self.angle_depth = 0
+
+    def feed_char(self, ch: str) -> None:
+        prev = self.prev_ch
+        new_tail = (self.tail + ch)[-_EXT_URL_TAIL_LEN:]
+
+        if self.proto_rel_pending:
+            self.proto_rel_pending = False
+            if ch not in _EXT_URL_PROTO_REL_ABORT:
+                self._enter(self.open_delim)
+            else:
+                self.open_delim = ""
+
+        if self.in_external_url:
+            if ch in _EXT_URL_WHITESPACE:
+                self._exit()
+            elif self.open_delim in ('"', "'", "`"):
+                if self.escaped:
+                    self.escaped = False
+                elif ch == "\\" and self.open_delim in ('"', "'"):
+                    self.escaped = True
+                elif ch == self.open_delim:
+                    self._exit()
+            elif self.open_delim == "<":
+                if ch == "<":
+                    self.angle_depth += 1
+                elif ch == ">":
+                    self.angle_depth -= 1
+                    if self.angle_depth <= 0:
+                        self._exit()
+            elif self.open_delim == "(":
+                if ch == "(":
+                    self.paren_depth += 1
+                elif ch == ")":
+                    if self.paren_depth > 0:
+                        self.paren_depth -= 1
+                    else:
+                        self._exit()
+            elif self.open_delim == "[":
+                if ch == "[":
+                    self.bracket_depth += 1
+                elif ch == "]":
+                    if self.bracket_depth > 0:
+                        self.bracket_depth -= 1
+                    else:
+                        self._exit()
+            else:
+                if ch in ('"', "'", "`", "<", ">"):
+                    self._exit()
+                elif ch == "(":
+                    self.paren_depth += 1
+                elif ch == ")":
+                    if self.paren_depth > 0:
+                        self.paren_depth -= 1
+                    else:
+                        self._exit()
+                elif ch == "[":
+                    self.bracket_depth += 1
+                elif ch == "]":
+                    if self.bracket_depth > 0:
+                        self.bracket_depth -= 1
+                    else:
+                        self._exit()
+        else:
+            m_auth = _EXT_URL_AUTH_SCHEME_TAIL_RE.search(new_tail)
+            if m_auth is not None:
+                if m_auth.group(1).lower() != "file":
+                    b_idx = m_auth.start(1) - 1
+                    b_ch = new_tail[b_idx] if b_idx >= 0 else ""
+                    self._enter(b_ch)
+            else:
+                m_non = _EXT_URL_NON_AUTH_SCHEME_TAIL_RE.search(new_tail)
+                if m_non is not None:
+                    b_idx = m_non.start(1) - 1
+                    b_ch = new_tail[b_idx] if b_idx >= 0 else ""
+                    self._enter(b_ch)
+                elif ch == "/" and prev == "/":
+                    before_slash = self.tail[-2] if len(self.tail) >= 2 else ""
+                    if not before_slash or before_slash in _EXT_URL_PROTO_REL_PRE:
+                        self.proto_rel_pending = True
+                        self.open_delim = (
+                            before_slash if before_slash in ('"', "'", "`", "<", "(", "[") else ""
+                        )
+
+        self.tail = new_tail
+        self.prev_ch = ch
+
+    def feed_text(self, text: str) -> None:
+        for ch in text:
+            self.feed_char(ch)
+
+
+@dataclass(frozen=True)
+class _MountRewriteEntry:
+    """Normalized ephemeral-root -> real-source-root rewrite entry."""
+
+    ephemeral_prefix: str
+    real_root: str
+    relpath_map: Mapping[str, str]
+    spaced_relpath_keys: tuple[str, ...] = ()
+    is_percent_encoded: bool = False
+
+
+class _StreamingMountPathRewriter:
+    """Chunk-boundary-invariant streaming rewriter for ephemeral CoW/mirror paths -> real workspace paths.
+
+    Rewrites ONLY safe local contexts (`file://<ephemeral_root>/...` and plain `<ephemeral_root>/...`
+    outside external URL tokens such as `http://`/`https://`), restoring masked mirror relpaths back
+    to real local workspace paths.
+    """
+
+    def __init__(
+        self,
+        mount_path_rewrites: Sequence[tuple[Path | str, Path | str]],
+        *,
+        mount_relpath_maps: Mapping[str, Mapping[str, str]] | None = None,
+        fallback_relpath_map: Mapping[str, str] | None = None,
+    ) -> None:
+        norm_mount_maps: dict[str, dict[str, str]] = {}
+        if mount_relpath_maps:
+            for raw_k, raw_v in mount_relpath_maps.items():
+                if not isinstance(raw_v, Mapping):
+                    continue
+                k_clean = str(Path(raw_k)).rstrip("/")
+                k_real = os.path.realpath(k_clean).rstrip("/")
+                clean_map = {
+                    str(mk).lstrip("/"): str(rv).lstrip("/")
+                    for mk, rv in raw_v.items()
+                    if isinstance(mk, str) and isinstance(rv, str) and mk and rv and mk != rv
+                }
+                if clean_map:
+                    if k_clean:
+                        norm_mount_maps[k_clean] = clean_map
+                    if k_real:
+                        norm_mount_maps[k_real] = clean_map
+
+        fallback_map: dict[str, str] = {}
+        if fallback_relpath_map:
+            for mk, rv in fallback_relpath_map.items():
+                if isinstance(mk, str) and isinstance(rv, str) and mk and rv and mk != rv:
+                    fallback_map[mk.lstrip("/")] = rv.lstrip("/")
+
+        plain_by_prefix: dict[str, _MountRewriteEntry] = {}
+        file_by_prefix: dict[str, _MountRewriteEntry] = {}
+
+        def _add_entry(
+            eph_str: str,
+            real_str: str,
+            rel_map: Mapping[str, str],
+            *,
+            include_plain: bool,
+            is_pct: bool,
+        ) -> None:
+            spaced_keys = tuple(k for k in rel_map if " " in k)
+            entry = _MountRewriteEntry(
+                ephemeral_prefix=eph_str,
+                real_root=real_str,
+                relpath_map=rel_map,
+                spaced_relpath_keys=spaced_keys,
+                is_percent_encoded=is_pct,
+            )
+            if include_plain and eph_str not in plain_by_prefix:
+                plain_by_prefix[eph_str] = entry
+            if eph_str not in file_by_prefix:
+                file_by_prefix[eph_str] = entry
+
+        for raw_eph, raw_real in mount_path_rewrites:
+            eph_raw = str(Path(raw_eph)).rstrip("/")
+            real_str = str(Path(raw_real)).rstrip("/")
+            if not eph_raw or eph_raw == "/" or not eph_raw.startswith("/"):
+                continue
+            if not real_str or not real_str.startswith("/"):
+                continue
+            eph_real = os.path.realpath(eph_raw).rstrip("/")
+            rel_map = (
+                norm_mount_maps.get(eph_raw)
+                or norm_mount_maps.get(eph_real)
+                or norm_mount_maps.get(real_str)
+                or fallback_map
+            )
+            for cand in dict.fromkeys((eph_raw, eph_real)):
+                if not cand or cand == "/" or not cand.startswith("/"):
+                    continue
+                _add_entry(cand, real_str, rel_map, include_plain=True, is_pct=False)
+                quoted_cand = urllib.parse.quote(cand, safe="/")
+                if quoted_cand != cand:
+                    _add_entry(quoted_cand, real_str, rel_map, include_plain=False, is_pct=True)
+
+        # Longest prefix first ensures nested roots win cleanly.
+        self._plain_entries: tuple[_MountRewriteEntry, ...] = tuple(
+            sorted(plain_by_prefix.values(), key=lambda e: len(e.ephemeral_prefix), reverse=True)
+        )
+        # Precompute `file://` trigger table: (trigger_after_file_scheme, host_part, entry)
+        file_triggers: list[tuple[str, str, _MountRewriteEntry]] = []
+        for entry in sorted(file_by_prefix.values(), key=lambda e: len(e.ephemeral_prefix), reverse=True):
+            file_triggers.append((entry.ephemeral_prefix, "", entry))
+            file_triggers.append(("localhost" + entry.ephemeral_prefix, "localhost", entry))
+        file_triggers.sort(key=lambda item: len(item[0]), reverse=True)
+        self._file_triggers: tuple[tuple[str, str, _MountRewriteEntry], ...] = tuple(file_triggers)
+
+        max_eph = max((len(e.ephemeral_prefix) for e in file_by_prefix.values()), default=0)
+        max_rel = max(
+            (max((len(k) for k in e.relpath_map), default=0) for e in file_by_prefix.values()),
+            default=0,
+        )
+        self._max_path_len: int = max(4096, max_eph + max_rel + 256)
+        self._buf: str = ""
+        self._tracker = _ExternalUrlTracker()
+        self._finished: bool = False
+        self._aborted: bool = False
+
+    @property
+    def active(self) -> bool:
+        return bool(self._file_triggers or self._plain_entries)
+
+    @staticmethod
+    def _match_file_scheme_prefix(s: str) -> Literal["full", "partial", "none"]:
+        low = s[:7].lower()
+        if len(low) < 7:
+            return "partial" if "file://".startswith(low) else "none"
+        return "full" if low == "file://" else "none"
+
+    def _match_file_trigger(
+        self,
+        tail: str,
+        *,
+        eof: bool,
+    ) -> tuple[Literal["match", "hold", "none"], int, str, _MountRewriteEntry | None]:
+        st = self._match_file_scheme_prefix(tail)
+        if st == "none":
+            return "none", 0, "", None
+        if st == "partial":
+            return ("none" if eof else "hold"), 0, "", None
+
+        rest = tail[7:]
+        has_partial = False
+        for trig, host_part, entry in self._file_triggers:
+            if host_part:
+                # Match "localhost" case-insensitively, path part case-sensitively.
+                if len(rest) < len(trig):
+                    if len(rest) <= len(host_part):
+                        if host_part.startswith(rest.lower()):
+                            has_partial = True
+                    elif rest[: len(host_part)].lower() == host_part and entry.ephemeral_prefix.startswith(
+                        rest[len(host_part) :]
+                    ):
+                        has_partial = True
+                    continue
+                if (
+                    rest[: len(host_part)].lower() == host_part
+                    and rest[len(host_part) : len(trig)] == entry.ephemeral_prefix
+                ):
+                    return "match", 7 + len(trig), host_part, entry
+            else:
+                if len(rest) < len(trig):
+                    if trig.startswith(rest):
+                        has_partial = True
+                    continue
+                if rest.startswith(trig):
+                    return "match", 7 + len(trig), "", entry
+
+        if has_partial and not eof:
+            return "hold", 0, "", None
+        return "none", 0, "", None
+
+    def _match_plain_trigger(
+        self,
+        tail: str,
+        *,
+        eof: bool,
+    ) -> tuple[Literal["match", "hold", "none"], int, _MountRewriteEntry | None]:
+        has_partial = False
+        for entry in self._plain_entries:
+            pref = entry.ephemeral_prefix
+            if len(tail) < len(pref):
+                if pref.startswith(tail):
+                    has_partial = True
+                continue
+            if tail.startswith(pref):
+                return "match", len(pref), entry
+        if has_partial and not eof:
+            return "hold", 0, None
+        return "none", 0, None
+
+    def _scan_path_token(
+        self,
+        buf: str,
+        start_idx: int,
+        after_root: int,
+        *,
+        is_file_uri: bool,
+        open_delim: str,
+        entry: _MountRewriteEntry,
+        eof: bool,
+    ) -> int | None | Literal[False]:
+        """Scan from `after_root` to end of path token.
+
+        Returns:
+        - `int`: end index of matched token (excluding trailing prose punctuation)
+        - `None`: need more input (hold in streaming buffer)
+        - `False`: root boundary rejected (e.g. sibling dir `/tmp/cow/proj-other`)
+        """
+        n = len(buf)
+        if after_root == n:
+            return None if not eof else after_root
+
+        ch0 = buf[after_root]
+        if ch0 == "/":
+            scan_start = after_root
+        elif ch0 in _PATH_ROOT_STOP_CHARS:
+            if is_file_uri and ch0 in ("#", "?"):
+                scan_start = after_root
+            elif ch0 == ":":
+                if after_root + 1 == n:
+                    return None if not eof else after_root
+                if buf[after_root + 1].isdigit():
+                    scan_start = after_root
+                else:
+                    return after_root
+            else:
+                return after_root
+        elif ch0 == ".":
+            if after_root + 1 == n:
+                return None if not eof else after_root
+            if buf[after_root + 1] in _PATH_AFTER_DOT_STOP_CHARS:
+                return after_root
+            return False
+        else:
+            return False
+
+        in_angle = open_delim == "<"
+        paren_depth = 0
+        bracket_depth = 0
+        max_end = min(n, start_idx + self._max_path_len)
+        j = scan_start
+
+        while j < max_end:
+            ch = buf[j]
+            if in_angle:
+                if ch in (">", "\r", "\n"):
+                    break
+                j += 1
+                continue
+
+            if ch in _PATH_PLAIN_STOP_CHARS:
+                break
+            if ch in (" ", "\t"):
+                if (
+                    not is_file_uri
+                    and ch == " "
+                    and entry.spaced_relpath_keys
+                    and j > after_root + 1
+                ):
+                    cur_rel = buf[after_root + 1 : j]
+                    probe = cur_rel + " "
+                    if any(k.startswith(probe) for k in entry.spaced_relpath_keys):
+                        j += 1
+                        continue
+                break
+            if ch == "(":
+                paren_depth += 1
+                j += 1
+                continue
+            if ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                    j += 1
+                    continue
+                break
+            if ch == "[":
+                bracket_depth += 1
+                j += 1
+                continue
+            if ch == "]":
+                if bracket_depth > 0:
+                    bracket_depth -= 1
+                    j += 1
+                    continue
+                break
+            j += 1
+        else:
+            if not eof and (n - start_idx) < self._max_path_len:
+                return None
+
+        token_end = j
+        # Strip trailing prose punctuation (preserving `:digits` line/col suffixes).
+        while token_end > after_root and buf[token_end - 1] in _PATH_TRAILING_PUNCT:
+            token_end -= 1
+        return token_end
+
+    @staticmethod
+    def _rewrite_matched_path(
+        *,
+        is_file_uri: bool,
+        host_part: str,
+        entry: _MountRewriteEntry,
+        raw_remainder: str,
+    ) -> str:
+        split_idx = -1
+        for sep in ("#", "?") if is_file_uri else ("#",):
+            pos = raw_remainder.find(sep)
+            if pos != -1 and (split_idx == -1 or pos < split_idx):
+                split_idx = pos
+        if split_idx != -1:
+            path_part = raw_remainder[:split_idx]
+            frag_suffix = raw_remainder[split_idx:]
+        else:
+            path_part = raw_remainder
+            frag_suffix = ""
+
+        if path_part in ("", "/"):
+            trailing = "/" if path_part == "/" else ""
+            if is_file_uri:
+                quoted_root = urllib.parse.quote(entry.real_root, safe="/")
+                return f"file://{host_part}{quoted_root}{trailing}{frag_suffix}"
+            return f"{entry.real_root}{trailing}{frag_suffix}"
+
+        if path_part.startswith(":"):
+            if is_file_uri:
+                quoted_root = urllib.parse.quote(entry.real_root, safe="/")
+                return f"file://{host_part}{quoted_root}{path_part}{frag_suffix}"
+            return f"{entry.real_root}{path_part}{frag_suffix}"
+
+        raw_rel = path_part[1:] if path_part.startswith("/") else path_part
+        has_trailing_slash = raw_rel.endswith("/")
+        core_rel = raw_rel.rstrip("/")
+        decoded_rel = urllib.parse.unquote(core_rel) if is_file_uri else core_rel
+
+        base_rel = decoded_rel
+        line_suffix = ""
+        if decoded_rel not in entry.relpath_map:
+            m_lc = _PATH_LINE_COL_SUFFIX_RE.search(decoded_rel)
+            if m_lc is not None and m_lc.start() > 0:
+                base_rel = decoded_rel[: m_lc.start()]
+                line_suffix = m_lc.group(1)
+
+        restored_rel = entry.relpath_map.get(base_rel, base_rel)
+        trailing = "/" if has_trailing_slash else ""
+        if is_file_uri:
+            quoted_root = urllib.parse.quote(entry.real_root, safe="/")
+            quoted_rel = urllib.parse.quote(restored_rel, safe="/")
+            return f"file://{host_part}{quoted_root}/{quoted_rel}{trailing}{line_suffix}{frag_suffix}"
+        return f"{entry.real_root}/{restored_rel}{trailing}{line_suffix}{frag_suffix}"
+
+    def _scan(self, *, eof: bool) -> str:
+        buf = self._buf
+        n = len(buf)
+        if not buf or not self.active:
+            if buf:
+                self._tracker.feed_text(buf)
+            self._buf = ""
+            return buf
+
+        out: list[str] = []
+        i = 0
+        tracker = self._tracker
+
+        while i < n:
+            ch = buf[i]
+            if not tracker.in_external_url:
+                prev_ch = tracker.prev_ch
+                # 1. `file://<ephemeral_root>/...` URI
+                if ch in ("f", "F") and prev_ch not in _SCHEME_DISALLOWED_LEFT_CHARS:
+                    st, matched_len, host_part, entry = self._match_file_trigger(buf[i:], eof=eof)
+                    if st == "hold":
+                        break
+                    if st == "match" and entry is not None:
+                        after_root = i + matched_len
+                        open_delim = prev_ch if prev_ch in ('"', "'", "`", "<", "(", "[") else ""
+                        token_end = self._scan_path_token(
+                            buf,
+                            i,
+                            after_root,
+                            is_file_uri=True,
+                            open_delim=open_delim,
+                            entry=entry,
+                            eof=eof,
+                        )
+                        if token_end is None:
+                            break
+                        if token_end is not False:
+                            rewritten = self._rewrite_matched_path(
+                                is_file_uri=True,
+                                host_part=host_part,
+                                entry=entry,
+                                raw_remainder=buf[after_root:token_end],
+                            )
+                            out.append(rewritten)
+                            tracker.feed_text(rewritten)
+                            i = token_end
+                            continue
+
+                # 2. Plain local path `<ephemeral_root>/...` outside external URLs
+                if ch == "/" and (not prev_ch or prev_ch in _PLAIN_PATH_LEFT_BOUNDARY):
+                    st_p, matched_len_p, entry_p = self._match_plain_trigger(buf[i:], eof=eof)
+                    if st_p == "hold":
+                        break
+                    if st_p == "match" and entry_p is not None:
+                        after_root = i + matched_len_p
+                        open_delim = prev_ch if prev_ch in ('"', "'", "`", "<", "(", "[") else ""
+                        token_end = self._scan_path_token(
+                            buf,
+                            i,
+                            after_root,
+                            is_file_uri=False,
+                            open_delim=open_delim,
+                            entry=entry_p,
+                            eof=eof,
+                        )
+                        if token_end is None:
+                            break
+                        if token_end is not False:
+                            rewritten = self._rewrite_matched_path(
+                                is_file_uri=False,
+                                host_part="",
+                                entry=entry_p,
+                                raw_remainder=buf[after_root:token_end],
+                            )
+                            out.append(rewritten)
+                            tracker.feed_text(rewritten)
+                            i = token_end
+                            continue
+
+            out.append(ch)
+            tracker.feed_char(ch)
+            i += 1
+
+        self._buf = buf[i:]
+        return "".join(out)
+
+    def feed(self, chunk: str) -> str:
+        if self._aborted or self._finished or not chunk:
+            return ""
+        self._buf += chunk
+        return self._scan(eof=False)
+
+    def finish(self) -> str:
+        if self._aborted or self._finished:
+            return ""
+        emitted = self._scan(eof=True)
+        self._buf = ""
+        self._finished = True
+        return emitted
+
+    def abort(self) -> None:
+        self._buf = ""
+        self._aborted = True
+        self._finished = True
+
+
+class StreamingTextRehydrator:
+    """Streaming-safe rehydrator for Airlock tokens, masked mirror relpaths, and ephemeral mount links.
+
+    Buffers ambiguous prefix tails across arbitrary chunk boundaries (e.g. `"PER"` + `"SON_1"`,
+    `"<<PER"` + `"SON_a1b2c3_1>>"`, or `"file:///private/var/..."` CoW links), enforces Rehydration
+    Oracle URL/HTML/Markdown-link defenses via `StreamRehydrator` (never rewriting ephemeral mount
+    paths inside `http://`/`https://` URLs), and NEVER restores hard-redacted markers such as
     `[SECRET_REDACTED]` or `[IBAN_REDACTED]`.
     """
 
@@ -555,9 +1164,12 @@ class StreamingTextRehydrator:
         mirror_stores: Sequence[ProjectPseudonymStore] = (),
         mask_to_real: Mapping[str, str] | None = None,
         mirror_relpath_to_real: Mapping[str, str] | None = None,
+        mount_path_rewrites: Sequence[tuple[Path | str, Path | str]] = (),
+        mount_relpath_maps: Mapping[Path | str, Mapping[str, str]] | None = None,
         on_oracle_block: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         merged: dict[str, str] = {}
+        fallback_relpaths: dict[str, str] = {}
 
         def _register(token: str, real_val: str) -> None:
             if not isinstance(token, str) or not isinstance(real_val, str):
@@ -584,13 +1196,35 @@ class StreamingTextRehydrator:
         # Skip ambiguous bare relpaths that collide across multiple mounted mirrors.
         for mir_rel, real_rels in mir_rel_targets.items():
             if len(real_rels) == 1:
-                _register(mir_rel, next(iter(real_rels)))
+                resolved_rel = next(iter(real_rels))
+                _register(mir_rel, resolved_rel)
+                fallback_relpaths[mir_rel] = resolved_rel
         if mask_to_real:
             for tok, real in mask_to_real.items():
                 _register(tok, real)
         if mirror_relpath_to_real:
             for mir_rel, real_rel in mirror_relpath_to_real.items():
                 _register(mir_rel, real_rel)
+                if mir_rel and real_rel and mir_rel != real_rel:
+                    fallback_relpaths[mir_rel] = real_rel
+
+        norm_mount_rel_maps: dict[str, Mapping[str, str]] | None = None
+        if mount_relpath_maps:
+            norm_mount_rel_maps = {
+                str(k): v for k, v in mount_relpath_maps.items() if isinstance(v, Mapping)
+            }
+
+        self._mount_rewriter: _StreamingMountPathRewriter | None = (
+            _StreamingMountPathRewriter(
+                mount_path_rewrites,
+                mount_relpath_maps=norm_mount_rel_maps,
+                fallback_relpath_map=fallback_relpaths,
+            )
+            if mount_path_rewrites
+            else None
+        )
+        if self._mount_rewriter is not None and not self._mount_rewriter.active:
+            self._mount_rewriter = None
 
         session_id = airlock_session.session_id if airlock_session is not None else "sandbox-bridge"
         self._mask_to_real = merged
@@ -608,12 +1242,21 @@ class StreamingTextRehydrator:
         return self._inner.rehydration_oracle_blocked_count
 
     def feed(self, chunk: str) -> str:
+        if self._mount_rewriter is not None:
+            rewritten = self._mount_rewriter.feed(chunk)
+            return self._inner.feed(rewritten) if rewritten else ""
         return self._inner.feed(chunk)
 
     def finish(self) -> str:
+        if self._mount_rewriter is not None:
+            tail = self._mount_rewriter.finish()
+            mid = self._inner.feed(tail) if tail else ""
+            return mid + self._inner.finish()
         return self._inner.finish()
 
     def abort(self) -> None:
+        if self._mount_rewriter is not None:
+            self._mount_rewriter.abort()
         self._inner.abort()
 
     def rehydrate(self, text: str) -> str:
@@ -1291,8 +1934,9 @@ def _format_and_mask_conversation(
     airlock_session: AirlockSession,
     settings: ControlCenterSettings,
     mirror_stores: Sequence[ProjectPseudonymStore] = (),
+    source_roots: Sequence[str | Path] = (),
 ) -> tuple[str, dict[str, int], dict[str, int], list[LocalHiddenItem], int]:
-    """Mask every conversation turn (2-pass cross-turn), enforce custom strip + leak guard."""
+    """Mask every conversation turn (2-pass cross-turn), enforce local-path/custom strip + leak guard."""
     real_rel_targets: dict[str, set[str]] = {}
     for store in mirror_stores:
         for real_rel, mir_rel in store.real_relpath_to_mirror_relpath.items():
@@ -1305,6 +1949,32 @@ def _format_and_mask_conversation(
         if len(mir_rels) == 1
     ]
     relpath_replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+    source_root_variants: list[str] = []
+    seen_src_variants: set[str] = set()
+    for raw_sr in source_roots:
+        sr_clean = str(Path(raw_sr)).rstrip("/")
+        if not sr_clean or sr_clean == "/" or not sr_clean.startswith("/"):
+            continue
+        sr_real = os.path.realpath(sr_clean).rstrip("/")
+        for cand in (sr_clean, sr_real):
+            if not cand or cand == "/" or not cand.startswith("/"):
+                continue
+            for form in (cand, urllib.parse.quote(cand, safe="/")):
+                if form and form not in seen_src_variants:
+                    seen_src_variants.add(form)
+                    source_root_variants.append(form)
+    source_root_variants.sort(key=len, reverse=True)
+    source_root_pat: re.Pattern[str] | None = (
+        re.compile(
+            r"(?:file://(?:localhost)?)?(?:"
+            + "|".join(re.escape(v) for v in source_root_variants)
+            + r")(?:/[^\s\"'`<>()\[\]{},;|]*)?",
+            re.IGNORECASE,
+        )
+        if source_root_variants
+        else None
+    )
 
     masked_sections: list[str] = []
     all_spans: list[EntitySpan] = []
@@ -1326,6 +1996,27 @@ def _format_and_mask_conversation(
         for real_rel, mir_rel in relpath_replacements:
             if real_rel in prepared_text:
                 prepared_text = prepared_text.replace(real_rel, mir_rel)
+        # Redact local filesystem paths & `file://` URIs irreversibly so Turn-2+ replies
+        # containing rewritten local workspace links NEVER leak local home paths to cloud AI.
+        lp_counts: dict[str, int] = {}
+        prepared_text = redact_local_paths(prepared_text, lp_counts, extra_closers=True)
+        if source_root_pat is not None:
+            prepared_text, extra_lp = source_root_pat.subn("[LOCAL_PATH_REDACTED]", prepared_text)
+            if extra_lp > 0:
+                lp_counts["LOCAL_PATH"] = lp_counts.get("LOCAL_PATH", 0) + extra_lp
+        lp_total = lp_counts.get("LOCAL_PATH", 0)
+        if lp_total > 0:
+            permanently_removed_counts["LOCAL_PATH"] = (
+                permanently_removed_counts.get("LOCAL_PATH", 0) + lp_total
+            )
+            hidden_items.append(
+                LocalHiddenItem(
+                    label="LOCAL_PATH",
+                    original="[local_path_redacted]",
+                    placeholder="[LOCAL_PATH_REDACTED]",
+                    action="stripped",
+                )
+            )
         prepared_turns.append((role, prepared_text))
 
     # Pass 1 (multi-turn): register anchored entities across all turns into the shared vault
@@ -1414,6 +2105,14 @@ def _format_and_mask_conversation(
             error_type="privacy_policy_error",
             error_code="outbound_leak_blocked",
         ) from exc
+
+    if has_local_path(masked_prompt) or any(v in masked_prompt for v in source_root_variants):
+        raise SandboxBridgeSecurityError(
+            "Blocked before cloud launch: local filesystem path survived masking.",
+            http_status=403,
+            error_type="privacy_policy_error",
+            error_code="outbound_leak_blocked",
+        )
 
     return (
         masked_prompt,
@@ -3200,6 +3899,7 @@ class SandboxBridgeHandler:
                 airlock_session=airlock_session,
                 settings=ctrl,
                 mirror_stores=mirror_stores,
+                source_roots=tuple(e.source_root for e in entries if e.source_root),
             )
         except SandboxBridgeSecurityError as exc:
             _record_blocked(
@@ -3300,11 +4000,7 @@ class SandboxBridgeHandler:
             if "rehydration_oracle_blocked" not in oracle_warnings:
                 oracle_warnings.append("rehydration_oracle_blocked")
 
-        rehydrator = StreamingTextRehydrator(
-            airlock_session=airlock_session,
-            mirror_stores=mirror_stores,
-            on_oracle_block=_on_oracle_block,
-        )
+        rehydrator: StreamingTextRehydrator | None = None
 
         sse_started = False
         first_chunk_sent = False
@@ -3348,7 +4044,7 @@ class SandboxBridgeHandler:
 
         def _collect_warnings() -> tuple[str, ...]:
             warns = list(oracle_warnings)
-            if rehydrator.rehydration_oracle_blocked_count > 0:
+            if rehydrator is not None and rehydrator.rehydration_oracle_blocked_count > 0:
                 if "rehydration_oracle_blocked" not in warns:
                     warns.append("rehydration_oracle_blocked")
                 warns.append(f"rehydration_oracle_blocked_count={rehydrator.rehydration_oracle_blocked_count}")
@@ -3366,9 +4062,25 @@ class SandboxBridgeHandler:
                 cow_paths: dict[str, Path] = {}
                 pre_snapshots: dict[str, dict[str, tuple[int, bytes]]] = {}
                 mounted_mirrors: list[str] = []
+                mount_path_rewrites: list[tuple[Path, Path]] = []
+                mount_relpath_maps: dict[Path, Mapping[str, str]] = {}
+                stores_by_project_id = {st.project_id: st for st in mirror_stores}
                 # Always mount APFS CoW clones for editable turns AND all Antigravity turns
                 # so canonical read-only mirrors are never exposed to writable Seatbelt mounts.
                 use_cow_mounts = bool(entries) and (allow_edits or spec.cli == "antigravity")
+
+                def _register_mount_rewrite(mount_p: Path | str, entry_obj: MirrorProjectEntry) -> None:
+                    if not entry_obj.source_root:
+                        return
+                    src_p = Path(entry_obj.source_root)
+                    mp = Path(mount_p)
+                    mp_real = Path(os.path.realpath(str(mp)))
+                    st_obj = stores_by_project_id.get(entry_obj.project_id)
+                    rel_map = st_obj.mirror_relpath_to_real_relpath if st_obj is not None else None
+                    for cand in dict.fromkeys((mp, mp_real)):
+                        mount_path_rewrites.append((cand, src_p))
+                        if rel_map:
+                            mount_relpath_maps[cand] = rel_map
 
                 if not entries:
                     empty_ws = session_dir / "empty_workspace"
@@ -3390,9 +4102,20 @@ class SandboxBridgeHandler:
                                 pre_snapshots[entry.project_id] = snapshot_cow_tree(cow_clone)
                         cow_paths[entry.project_id] = cow_clone
                         mounted_mirrors.append(str(cow_clone))
+                        _register_mount_rewrite(cow_clone, entry)
+                        _register_mount_rewrite(entry.mirror_root, entry)
                 else:
                     for entry in entries:
                         mounted_mirrors.append(entry.mirror_root)
+                        _register_mount_rewrite(entry.mirror_root, entry)
+
+                rehydrator = StreamingTextRehydrator(
+                    airlock_session=airlock_session,
+                    mirror_stores=mirror_stores,
+                    mount_path_rewrites=mount_path_rewrites,
+                    mount_relpath_maps=mount_relpath_maps,
+                    on_oracle_block=_on_oracle_block,
+                )
 
                 if spec.cli == "claude":
                     prepared = _prepare_claude_turn(
