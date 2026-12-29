@@ -3591,119 +3591,658 @@ _CHAT_PROPOSAL_ID_RE = re.compile(r"\Aprop_[A-Za-z0-9_-]{1,64}\Z")
 _THREAD_PROPOSAL_MARKER_RE = re.compile(
     r"(?m)^Review & Apply(?:: staged \d+ file\(s\) as | (?:blocked|stopped|conflict) for )`(prop_[A-Za-z0-9_-]{1,64})`"
 )
+_LINE_BREAK_SPLIT_RE = re.compile(r"(\r\n|[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029])")
+_LINE_BREAK_CHARS: frozenset[str] = frozenset("\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 _UNTRUSTED_REVIEW_APPLY_LINE_RE = re.compile(
-    r"(?im)^([ \t]*)Review[ \t]*&[ \t]*Apply(?=[ \t]*(?::|\(|(?:blocked|stopped|conflict)\b))"
+    r"(?i)\A([ \t]*)Review[ \t]*&[ \t]*Apply(?=[ \t]*(?::|\(|(?:blocked|stopped|conflict)\b))"
 )
 _UNTRUSTED_REVIEW_APPLY_INLINE_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])Review[ \t]*&[ \t]*Apply"
     r"(?=[ \t]*(?::[ \t]*staged\b|\([ \t]*(?:blocked|stopped|conflict)\b|[ \t]+(?:blocked|stopped|conflict)[ \t]+for\b))"
 )
+_UNTRUSTED_SEALED_COMMENT_MARKER_RE = re.compile(
+    r"(?i)<!--[ \t]*PRIVACY_SHIELD_SEALED_TEE_(START|END)[ \t]*-->"
+)
+_UNTRUSTED_SEALED_INCOMPLETE_COMMENT_TAIL_RE = re.compile(
+    r"(?i)<!--[ \t]*PRIVACY_SHIELD_SEALED_TEE_(?:START|END)[ \t]*(?:--?)?\Z"
+)
+_UNTRUSTED_SEALED_BARE_MARKER_RE = re.compile(
+    r"(?i)PRIVACY_SHIELD_SEALED_TEE_(START|END)"
+)
+_UNTRUSTED_SEALED_CLOUD_HEADING_RE = re.compile(
+    r"(?i)#+[ \t]+(?:🔒[ \t]*)?Private[ \t]+Cloud[ \t]+AI[ \t]+\([ \t]*Sealed\b"
+)
+_UNTRUSTED_SEALED_HOST_REVIEW_HEADING_RE = re.compile(
+    r"(?i)#+[ \t]+(?:🔒[ \t]*)?Private[ \t]+Host[ \t]+Review[ \t]+Details\b"
+)
+_UNTRUSTED_SEALED_CLOUD_CONT_HASH0_RE = re.compile(
+    r"(?i)\A([ \t]+(?:🔒[ \t]*)?)Private[ \t]+Cloud[ \t]+AI[ \t]+\([ \t]*Sealed\b"
+)
+_UNTRUSTED_SEALED_HOST_CONT_HASH0_RE = re.compile(
+    r"(?i)\A([ \t]+(?:🔒[ \t]*)?)Private[ \t]+Host[ \t]+Review[ \t]+Details\b"
+)
+_UNTRUSTED_SEALED_CLOUD_CONT_HASH_RE = re.compile(
+    r"(?i)\A([ \t]*(?:🔒[ \t]*)?)Private[ \t]+Cloud[ \t]+AI[ \t]+\([ \t]*Sealed\b"
+)
+_UNTRUSTED_SEALED_HOST_CONT_HASH_RE = re.compile(
+    r"(?i)\A([ \t]*(?:🔒[ \t]*)?)Private[ \t]+Host[ \t]+Review[ \t]+Details\b"
+)
+_UNTRUSTED_SEALED_CLOUD_CONT_LOCK_RE = re.compile(
+    r"(?i)\A([ \t]*)Private[ \t]+Cloud[ \t]+AI[ \t]+\([ \t]*Sealed\b"
+)
+_UNTRUSTED_SEALED_HOST_CONT_LOCK_RE = re.compile(
+    r"(?i)\A([ \t]*)Private[ \t]+Host[ \t]+Review[ \t]+Details\b"
+)
+_UNTRUSTED_SEALED_CLOUD_CONT_PCA_RE = re.compile(
+    r"(?i)\A([ \t]*)\([ \t]*Sealed\b"
+)
+_UNTRUSTED_SEALED_LEGACY_OPEN_RE = re.compile(
+    r"(?i)\*\*(?:🔒[ \t]*)?Private[ \t]+Cloud[ \t]+AI[ \t]+\("
+)
+_UNTRUSTED_SEALED_LEGACY_CLOSE_TAIL_RE = re.compile(
+    r"\)\*\*(?=[ \t]*·[ \t]*\*)"
+)
+_UNTRUSTED_SEALED_LEGACY_DOT_CONT_RE = re.compile(
+    r"\A([ \t]*)·(?=[ \t]*\*)"
+)
 _DEFANG_REPLACEMENT = "[model-emitted] Review and Apply"
-_MAX_DEFANG_HOLDBACK_CHARS = 128
+_DEFANG_SEALED_CLOUD_REPLACEMENT = "[model-emitted] Private Cloud AI (untrusted sealed"
+_DEFANG_SEALED_HOST_REVIEW_REPLACEMENT = "[model-emitted] Host Review Details"
+_MAX_DEFANG_HOLDBACK_CHARS = 256
+_SEALED_CLOUD_HEADING_TOKENS: tuple[tuple[str, bool], ...] = (
+    ("private", False),
+    ("cloud", True),
+    ("ai", True),
+    ("(", True),
+    ("sealed", False),
+)
+_SEALED_HOST_REVIEW_HEADING_TOKENS: tuple[tuple[str, bool], ...] = (
+    ("private", False),
+    ("host", True),
+    ("review", True),
+    ("details", True),
+)
+_SEALED_PCA_CONT_TOKENS: tuple[tuple[str, bool], ...] = (
+    ("(", False),
+    ("sealed", False),
+)
+_SEALED_LEGACY_OPEN_TOKENS: tuple[tuple[str, bool], ...] = (
+    ("private", False),
+    ("cloud", True),
+    ("ai", True),
+    ("(", True),
+)
+_SEALED_MARKER_LOWER_TARGETS: tuple[str, ...] = (
+    "privacy_shield_sealed_tee_start",
+    "privacy_shield_sealed_tee_end",
+)
 
 
-def _defang_untrusted_proposal_markers(text: str, *, at_line_start: bool = True) -> str:
-    """Neutralize untrusted model-emitted `Review & Apply` markers so they cannot spoof host footers."""
-    if not text:
+def _replace_sealed_marker_match(match: re.Match[str]) -> str:
+    return f"[SEALED_TEE_{match.group(1).upper()}_ESCAPED]"
+
+
+def _rfind_line_break(text: str) -> int:
+    """Return the index of the last Unicode/ASCII line-break character in `text`, or `-1`."""
+    for idx in range(len(text) - 1, -1, -1):
+        if text[idx] in _LINE_BREAK_CHARS:
+            return idx
+    return -1
+
+
+def _defang_legacy_direct_headers(line: str) -> str:
+    """Neutralize spoofed legacy `**Private Cloud AI (...)** · *...*` headers in strictly O(N) time."""
+    if "**" not in line or "·" not in line:
+        return line
+    parts: list[str] = []
+    pos = 0
+    n = len(line)
+    changed = False
+    while pos < n:
+        m = _UNTRUSTED_SEALED_LEGACY_OPEN_RE.search(line, pos)
+        if m is None:
+            parts.append(line[pos:])
+            break
+        close_paren = line.find(")", m.end())
+        if close_paren == -1:
+            parts.append(line[pos:])
+            break
+        if close_paren > m.end() and line[close_paren : close_paren + 3] == ")**":
+            q = close_paren + 3
+            while q < n and line[q] in (" ", "\t"):
+                q += 1
+            if q < n and line[q] == "·":
+                r = q + 1
+                while r < n and line[r] in (" ", "\t"):
+                    r += 1
+                if r < n and line[r] == "*":
+                    parts.append(line[pos : m.start()])
+                    parts.append("[model-emitted] Private Cloud AI (")
+                    parts.append(line[m.end() : close_paren])
+                    parts.append(")")
+                    pos = close_paren + 3
+                    changed = True
+                    continue
+        parts.append(line[pos : close_paren + 1])
+        pos = close_paren + 1
+    return "".join(parts) if changed else line
+
+
+def _defang_untrusted_line(
+    line: str,
+    *,
+    at_line_start: bool = True,
+    is_complete_line: bool = True,
+    defang_sealed_headings: bool = True,
+    heading_state: str = "none",
+    legacy_state: str = "none",
+) -> str:
+    """Neutralize untrusted proposal & sealed-section markers on a single line (no line breaks)."""
+    if not line:
         return ""
-    out = text
+    out = line
+
+    # 1. Defang untrusted `Review & Apply` markers.
     if at_line_start:
         out = _UNTRUSTED_REVIEW_APPLY_LINE_RE.sub(rf"\1{_DEFANG_REPLACEMENT}", out)
-    elif "\n" in out:
-        head, tail = out.split("\n", 1)
-        tail = _UNTRUSTED_REVIEW_APPLY_LINE_RE.sub(rf"\1{_DEFANG_REPLACEMENT}", tail)
-        out = head + "\n" + tail
-    return _UNTRUSTED_REVIEW_APPLY_INLINE_RE.sub(_DEFANG_REPLACEMENT, out)
+    out = _UNTRUSTED_REVIEW_APPLY_INLINE_RE.sub(_DEFANG_REPLACEMENT, out)
+
+    # 2. Defang untrusted `SEALED_TEE_START_MARKER` / `SEALED_TEE_END_MARKER` (comment and bare forms).
+    if "privacy_shield_sealed_tee_" in out.lower():
+        out = _UNTRUSTED_SEALED_COMMENT_MARKER_RE.sub(_replace_sealed_marker_match, out)
+        if "privacy_shield_sealed_tee_" in out.lower():
+            if is_complete_line:
+                out = _UNTRUSTED_SEALED_BARE_MARKER_RE.sub(_replace_sealed_marker_match, out)
+            else:
+                tail_m = (
+                    _UNTRUSTED_SEALED_INCOMPLETE_COMMENT_TAIL_RE.search(out)
+                    if "<!--" in out
+                    else None
+                )
+                if tail_m is not None and (len(out) - tail_m.start()) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                    prefix_defanged = _UNTRUSTED_SEALED_BARE_MARKER_RE.sub(
+                        _replace_sealed_marker_match, out[: tail_m.start()]
+                    )
+                    out = prefix_defanged + out[tail_m.start() :]
+                else:
+                    out = _UNTRUSTED_SEALED_BARE_MARKER_RE.sub(_replace_sealed_marker_match, out)
+
+    # 3. Defang spoofed visible sealed headings & legacy direct headers (parity with `strip_sealed_tee_sections`).
+    if defang_sealed_headings:
+        if heading_state == "hash":
+            out = _UNTRUSTED_SEALED_CLOUD_CONT_HASH0_RE.sub(
+                rf"\1{_DEFANG_SEALED_CLOUD_REPLACEMENT}", out
+            )
+            out = _UNTRUSTED_SEALED_HOST_CONT_HASH0_RE.sub(
+                rf"\1{_DEFANG_SEALED_HOST_REVIEW_REPLACEMENT}", out
+            )
+        elif heading_state == "hash_ws":
+            out = _UNTRUSTED_SEALED_CLOUD_CONT_HASH_RE.sub(
+                rf"\1{_DEFANG_SEALED_CLOUD_REPLACEMENT}", out
+            )
+            out = _UNTRUSTED_SEALED_HOST_CONT_HASH_RE.sub(
+                rf"\1{_DEFANG_SEALED_HOST_REVIEW_REPLACEMENT}", out
+            )
+        elif heading_state in ("hash_lock", "hash_lock_ws"):
+            out = _UNTRUSTED_SEALED_CLOUD_CONT_LOCK_RE.sub(
+                rf"\1{_DEFANG_SEALED_CLOUD_REPLACEMENT}", out
+            )
+            out = _UNTRUSTED_SEALED_HOST_CONT_LOCK_RE.sub(
+                rf"\1{_DEFANG_SEALED_HOST_REVIEW_REPLACEMENT}", out
+            )
+        elif heading_state == "hash_pca_ws":
+            out = _UNTRUSTED_SEALED_CLOUD_CONT_PCA_RE.sub(r"\1(untrusted sealed", out)
+
+        if "#" in out:
+            out = _UNTRUSTED_SEALED_CLOUD_HEADING_RE.sub(_DEFANG_SEALED_CLOUD_REPLACEMENT, out)
+            out = _UNTRUSTED_SEALED_HOST_REVIEW_HEADING_RE.sub(_DEFANG_SEALED_HOST_REVIEW_REPLACEMENT, out)
+
+        if legacy_state == "in_paren":
+            close_paren = out.find(")")
+            if close_paren != -1 and _UNTRUSTED_SEALED_LEGACY_CLOSE_TAIL_RE.match(out, close_paren):
+                out = out[:close_paren] + ") [model-emitted]" + out[close_paren + 3 :]
+        elif legacy_state == "after_bold":
+            out = _UNTRUSTED_SEALED_LEGACY_DOT_CONT_RE.sub(r"\1-", out)
+
+        out = _defang_legacy_direct_headers(out)
+
+    return out
 
 
-def _potential_marker_prefix_start(tail: str, *, at_line_start: bool) -> int:
+def _defang_untrusted_proposal_markers(
+    text: str,
+    *,
+    at_line_start: bool = True,
+    is_complete_line: bool = True,
+    defang_sealed_headings: bool = True,
+    heading_state: str = "none",
+    legacy_state: str = "none",
+) -> str:
+    """Neutralize untrusted model-emitted `Review & Apply` and sealed-section markers.
+
+    Handles `\n`, `\r\n`, bare `\r`, `\u2028`, `\u2029`, and other Unicode line breaks
+    in strictly linear O(N) time while preserving exact line break delimiters.
+    """
+    if not text:
+        return ""
+    parts = _LINE_BREAK_SPLIT_RE.split(text)
+    last_idx = len(parts) - 1
+    out_parts: list[str] = []
+    for idx, seg in enumerate(parts):
+        if idx % 2 == 1:
+            out_parts.append(seg)
+            continue
+        is_first = idx == 0
+        out_parts.append(
+            _defang_untrusted_line(
+                seg,
+                at_line_start=at_line_start if is_first else True,
+                is_complete_line=is_complete_line if idx == last_idx else True,
+                defang_sealed_headings=defang_sealed_headings,
+                heading_state=heading_state if is_first else "none",
+                legacy_state=legacy_state if is_first else "none",
+            )
+        )
+    return "".join(out_parts)
+
+
+def _is_ws_separated_prefix(rem: str, tokens: tuple[tuple[str, bool], ...]) -> bool:
+    """Return True iff `rem` (already lowercased, non-empty) is a prefix of `tokens`."""
+    if not rem:
+        return True
+    p = 0
+    n = len(rem)
+    for idx, (lit, req_ws) in enumerate(tokens):
+        if idx > 0:
+            ws_start = p
+            while p < n and rem[p] in (" ", "\t"):
+                p += 1
+            if p == n:
+                return (p > ws_start) if req_ws else True
+            if req_ws and p == ws_start:
+                return False
+        seg = rem[p:]
+        if len(seg) < len(lit):
+            return lit.startswith(seg)
+        if not seg.startswith(lit):
+            return False
+        p += len(lit)
+        if p == n:
+            return True
+    return False
+
+
+def _is_prefix_of_sealed_heading_body(rem_low: str) -> bool:
+    """Return True iff `rem_low` can still complete a spoofed sealed visible heading."""
+    return _is_ws_separated_prefix(rem_low, _SEALED_CLOUD_HEADING_TOKENS) or _is_ws_separated_prefix(
+        rem_low, _SEALED_HOST_REVIEW_HEADING_TOKENS
+    )
+
+
+def _heading_body_holdback_pos(
+    tail: str,
+    tail_low: str,
+    p: int,
+    *,
+    full_hold_from: int,
+) -> int | None:
+    """Return earliest holdback index for a sealed-heading body starting at `p`, or `None`."""
+    n = len(tail)
+    if p == n:
+        return full_hold_from if (n - full_hold_from) <= _MAX_DEFANG_HOLDBACK_CHARS else None
+    if not _is_prefix_of_sealed_heading_body(tail_low[p:]):
+        return None
+    if (n - full_hold_from) <= _MAX_DEFANG_HOLDBACK_CHARS:
+        return full_hold_from
+    if (n - p) <= _MAX_DEFANG_HOLDBACK_CHARS:
+        return p
+    if tail_low.startswith("private cloud ai", p):
+        q = p + len("private cloud ai")
+        if q < n and tail[q] in (" ", "\t"):
+            while q < n and tail[q] in (" ", "\t"):
+                q += 1
+            if q < n and (n - q) <= _MAX_DEFANG_HOLDBACK_CHARS and _is_ws_separated_prefix(
+                tail_low[q:], _SEALED_PCA_CONT_TOKENS
+            ):
+                return q
+    return None
+
+
+def _is_legacy_close_tail_prefix(rem: str) -> bool:
+    """Return True iff `rem` (starting at `)`) can still complete `)** [ws] · [ws] *`."""
+    if not rem or rem[0] != ")":
+        return False
+    if len(rem) < 3:
+        return ")**".startswith(rem)
+    if not rem.startswith(")**"):
+        return False
+    p = 3
+    n = len(rem)
+    while p < n and rem[p] in (" ", "\t"):
+        p += 1
+    if p == n:
+        return True
+    if rem[p] != "·":
+        return False
+    p += 1
+    while p < n and rem[p] in (" ", "\t"):
+        p += 1
+    return p == n
+
+
+def _advance_heading_state(state: str, text: str) -> str:
+    """Update O(1) streaming heading-prefix state across a flushed line fragment."""
+    if not text:
+        return state
+    i = 0
+    n = len(text)
+    low = text.lower()
+    while i < n:
+        ch = text[i]
+        if ch == "#":
+            while i < n and text[i] == "#":
+                i += 1
+            state = "hash"
+            continue
+        if ch in (" ", "\t"):
+            while i < n and text[i] in (" ", "\t"):
+                i += 1
+            if state == "hash":
+                state = "hash_ws"
+            elif state == "hash_lock":
+                state = "hash_lock_ws"
+            elif state in ("hash_ws", "hash_lock_ws", "hash_pca_ws"):
+                pass
+            else:
+                state = "none"
+            continue
+        if ch == "🔒":
+            state = "hash_lock" if state == "hash_ws" else "none"
+            i += 1
+            continue
+        if state in ("hash_ws", "hash_lock", "hash_lock_ws") and low.startswith("private cloud ai", i):
+            j = i + len("private cloud ai")
+            if j < n and text[j] in (" ", "\t"):
+                while j < n and text[j] in (" ", "\t"):
+                    j += 1
+                state = "hash_pca_ws"
+                i = j
+                continue
+        state = "none"
+        i += 1
+    return state
+
+
+def _advance_legacy_state(state: str, text: str) -> str:
+    """Update O(1) streaming legacy direct-header state across a flushed line fragment."""
+    if not text:
+        return state
+    pos = 0
+    n = len(text)
+    while pos < n:
+        if state == "none":
+            m = _UNTRUSTED_SEALED_LEGACY_OPEN_RE.search(text, pos)
+            if m is None:
+                return "none"
+            state = "in_paren"
+            pos = m.end()
+        elif state == "in_paren":
+            close_paren = text.find(")", pos)
+            if close_paren == -1:
+                return "in_paren"
+            if text[close_paren : close_paren + 3] == ")**":
+                state = "after_bold"
+                pos = close_paren + 3
+            else:
+                state = "none"
+                pos = close_paren + 1
+        elif state == "after_bold":
+            while pos < n and text[pos] in (" ", "\t"):
+                pos += 1
+            if pos == n:
+                return "after_bold"
+            state = "none"
+    return state
+
+
+def _potential_marker_prefix_start(
+    tail: str,
+    *,
+    at_line_start: bool,
+    heading_state: str = "none",
+    legacy_state: str = "none",
+) -> int:
     """Return the earliest index in a single incomplete line that could still complete a marker."""
     if not tail:
         return 0
     n = len(tail)
+    earliest = n
     if at_line_start and tail.strip(" \t") == "":
-        return 0 if n <= _MAX_DEFANG_HOLDBACK_CHARS else max(0, n - _MAX_DEFANG_HOLDBACK_CHARS)
+        earliest = min(earliest, 0 if n <= _MAX_DEFANG_HOLDBACK_CHARS else max(0, n - _MAX_DEFANG_HOLDBACK_CHARS))
 
     tail_low = tail.lower()
     keywords = ("blocked", "stopped", "conflict")
 
+    # Continuation holdback when a heading or legacy direct header prefix was already flushed earlier on this line.
+    if heading_state != "none":
+        p = 0
+        if heading_state in ("hash", "hash_ws"):
+            while p < n and tail[p] in (" ", "\t"):
+                p += 1
+            if heading_state == "hash_ws" or p > 0:
+                if p < n and tail[p] == "🔒":
+                    p += 1
+                    while p < n and tail[p] in (" ", "\t"):
+                        p += 1
+                hb = _heading_body_holdback_pos(tail, tail_low, p, full_hold_from=0)
+                if hb is not None:
+                    earliest = min(earliest, hb)
+        elif heading_state in ("hash_lock", "hash_lock_ws"):
+            while p < n and tail[p] in (" ", "\t"):
+                p += 1
+            hb = _heading_body_holdback_pos(tail, tail_low, p, full_hold_from=0)
+            if hb is not None:
+                earliest = min(earliest, hb)
+        elif heading_state == "hash_pca_ws":
+            while p < n and tail[p] in (" ", "\t"):
+                p += 1
+            if p == n:
+                if n <= _MAX_DEFANG_HOLDBACK_CHARS:
+                    earliest = 0
+            elif _is_ws_separated_prefix(tail_low[p:], _SEALED_PCA_CONT_TOKENS):
+                if n <= _MAX_DEFANG_HOLDBACK_CHARS:
+                    earliest = 0
+                elif (n - p) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                    earliest = min(earliest, p)
+
+    if legacy_state == "in_paren":
+        close_paren = tail.find(")")
+        if close_paren != -1 and (n - close_paren) <= _MAX_DEFANG_HOLDBACK_CHARS:
+            if _is_legacy_close_tail_prefix(tail[close_paren:]):
+                earliest = min(earliest, close_paren)
+    elif legacy_state == "after_bold":
+        p = 0
+        while p < n and tail[p] in (" ", "\t"):
+            p += 1
+        if p == n:
+            if n <= _MAX_DEFANG_HOLDBACK_CHARS:
+                earliest = 0
+        elif tail[p] == "·":
+            q = p + 1
+            while q < n and tail[q] in (" ", "\t"):
+                q += 1
+            if q == n:
+                if n <= _MAX_DEFANG_HOLDBACK_CHARS:
+                    earliest = 0
+                elif (n - p) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                    earliest = min(earliest, p)
+
     for idx in range(n):
-        if tail_low[idx] != "r":
-            continue
-        if idx > 0 and (tail_low[idx - 1].isalnum() or tail_low[idx - 1] == "_"):
-            continue
-        is_line_leading = at_line_start and tail[:idx].strip(" \t") == ""
-        hold_from = 0 if is_line_leading else idx
-        if n - hold_from > _MAX_DEFANG_HOLDBACK_CHARS:
-            continue
+        if idx >= earliest:
+            break
+        ch = tail[idx]
+        ch_low = tail_low[idx]
 
-        sub = tail_low[idx:]
-        if len(sub) < 6:
-            if "review".startswith(sub):
-                return hold_from
-            continue
-        if not sub.startswith("review"):
-            continue
+        # 1. `Review & Apply` prefix check.
+        if ch_low == "r":
+            if idx == 0 or not (tail_low[idx - 1].isalnum() or tail_low[idx - 1] == "_"):
+                is_line_leading = at_line_start and tail[:idx].strip(" \t") == ""
+                hold_from = 0 if is_line_leading else idx
+                if hold_from < earliest and (n - hold_from) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                    sub = tail_low[idx:]
+                    if len(sub) < 6:
+                        if "review".startswith(sub):
+                            earliest = min(earliest, hold_from)
+                    elif sub.startswith("review"):
+                        p = 6
+                        while p < len(sub) and sub[p] in (" ", "\t"):
+                            p += 1
+                        if p == len(sub):
+                            earliest = min(earliest, hold_from)
+                        elif sub[p] == "&":
+                            p += 1
+                            while p < len(sub) and sub[p] in (" ", "\t"):
+                                p += 1
+                            if p == len(sub):
+                                earliest = min(earliest, hold_from)
+                            else:
+                                rem = sub[p:]
+                                if len(rem) < 5:
+                                    if "apply".startswith(rem):
+                                        earliest = min(earliest, hold_from)
+                                elif rem.startswith("apply"):
+                                    p += 5
+                                    ws_after_apply = p
+                                    while p < len(sub) and sub[p] in (" ", "\t"):
+                                        p += 1
+                                    if p == len(sub):
+                                        earliest = min(earliest, hold_from)
+                                    else:
+                                        rest = sub[p:]
+                                        if is_line_leading:
+                                            if any(kw.startswith(rest) for kw in keywords):
+                                                earliest = min(earliest, hold_from)
+                                        elif rest.startswith(":"):
+                                            after_colon = rest[1:].lstrip(" \t")
+                                            if "staged".startswith(after_colon):
+                                                earliest = min(earliest, hold_from)
+                                        elif rest.startswith("("):
+                                            after_paren = rest[1:].lstrip(" \t")
+                                            if any(kw.startswith(after_paren) for kw in keywords):
+                                                earliest = min(earliest, hold_from)
+                                        elif p > ws_after_apply:
+                                            if any(kw.startswith(rest) for kw in keywords):
+                                                earliest = min(earliest, hold_from)
+                                            else:
+                                                for kw in keywords:
+                                                    if rest.startswith(kw):
+                                                        r2 = rest[len(kw) :]
+                                                        if r2 and r2[0] in (" ", "\t"):
+                                                            if "for".startswith(r2.lstrip(" \t")):
+                                                                earliest = min(earliest, hold_from)
+                                                                break
 
-        p = 6
-        while p < len(sub) and sub[p] in (" ", "\t"):
-            p += 1
-        if p == len(sub):
-            return hold_from
-        if sub[p] != "&":
-            continue
-        p += 1
-        while p < len(sub) and sub[p] in (" ", "\t"):
-            p += 1
-        if p == len(sub):
-            return hold_from
+        # 2. Sealed TEE HTML comment marker prefix (`<!-- PRIVACY_SHIELD_SEALED_TEE_(START|END) -->`).
+        elif ch == "<":
+            if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                sub = tail_low[idx:]
+                if len(sub) < 4:
+                    if "<!--".startswith(sub):
+                        earliest = min(earliest, idx)
+                elif sub.startswith("<!--"):
+                    p = 4
+                    while p < len(sub) and sub[p] in (" ", "\t"):
+                        p += 1
+                    if p == len(sub):
+                        earliest = min(earliest, idx)
+                    else:
+                        rem = sub[p:]
+                        if any(target.startswith(rem) for target in _SEALED_MARKER_LOWER_TARGETS):
+                            earliest = min(earliest, idx)
+                        else:
+                            for target in _SEALED_MARKER_LOWER_TARGETS:
+                                if rem.startswith(target):
+                                    after = rem[len(target) :].lstrip(" \t")
+                                    if after in ("", "-", "--"):
+                                        earliest = min(earliest, idx)
+                                    break
 
-        rem = sub[p:]
-        if len(rem) < 5:
-            if "apply".startswith(rem):
-                return hold_from
-            continue
-        if not rem.startswith("apply"):
-            continue
-        p += 5
-        ws_after_apply = p
-        while p < len(sub) and sub[p] in (" ", "\t"):
-            p += 1
-        if p == len(sub):
-            return hold_from
+        # 3. Bare `PRIVACY_SHIELD_SEALED_TEE_(START|END)` prefix.
+        elif ch_low == "p":
+            if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                sub = tail_low[idx:]
+                if any(target.startswith(sub) for target in _SEALED_MARKER_LOWER_TARGETS):
+                    earliest = min(earliest, idx)
 
-        rest = sub[p:]
-        if is_line_leading:
-            if any(kw.startswith(rest) for kw in keywords):
-                return hold_from
-            continue
+        # 4. Spoofed visible sealed heading prefix (`#+ [ws] [🔒 [ws]] Private Cloud AI (Sealed / Private Host Review Details`).
+        elif ch == "#":
+            if idx == 0 or tail[idx - 1] != "#":
+                p = idx
+                while p < n and tail[p] == "#":
+                    p += 1
+                if p == n:
+                    if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                        earliest = min(earliest, idx)
+                elif tail[p] in (" ", "\t"):
+                    while p < n and tail[p] in (" ", "\t"):
+                        p += 1
+                    if p < n and tail[p] == "🔒":
+                        p += 1
+                        while p < n and tail[p] in (" ", "\t"):
+                            p += 1
+                    hb = _heading_body_holdback_pos(tail, tail_low, p, full_hold_from=idx)
+                    if hb is not None:
+                        earliest = min(earliest, hb)
 
-        if rest.startswith(":"):
-            after_colon = rest[1:].lstrip(" \t")
-            if "staged".startswith(after_colon):
-                return hold_from
-        elif rest.startswith("("):
-            after_paren = rest[1:].lstrip(" \t")
-            if any(kw.startswith(after_paren) for kw in keywords):
-                return hold_from
-        elif p > ws_after_apply:
-            if any(kw.startswith(rest) for kw in keywords):
-                return hold_from
-            for kw in keywords:
-                if rest.startswith(kw):
-                    r2 = rest[len(kw) :]
-                    if r2 and r2[0] in (" ", "\t"):
-                        if "for".startswith(r2.lstrip(" \t")):
-                            return hold_from
-    return n
+        # 5. Spoofed legacy direct header prefix (`**Private Cloud AI (...)** · *`).
+        elif ch == "*":
+            if idx == 0 or tail[idx - 1] != "*":
+                if idx + 1 == n:
+                    earliest = min(earliest, idx)
+                elif tail[idx + 1] == "*":
+                    p = idx + 2
+                    if p == n:
+                        if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                            earliest = min(earliest, idx)
+                    else:
+                        if tail[p] == "🔒":
+                            p += 1
+                            while p < n and tail[p] in (" ", "\t"):
+                                p += 1
+                        if p == n:
+                            if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                                earliest = min(earliest, idx)
+                        else:
+                            rem = tail_low[p:]
+                            if _is_ws_separated_prefix(rem, _SEALED_LEGACY_OPEN_TOKENS):
+                                if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                                    earliest = min(earliest, idx)
+                            else:
+                                open_m = _UNTRUSTED_SEALED_LEGACY_OPEN_RE.match(tail, idx)
+                                if open_m is not None:
+                                    close_paren = tail.find(")", open_m.end())
+                                    if close_paren == -1:
+                                        if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                                            earliest = min(earliest, idx)
+                                    elif close_paren > open_m.end() and _is_legacy_close_tail_prefix(
+                                        tail[close_paren:]
+                                    ):
+                                        if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                                            earliest = min(earliest, idx)
+                                        elif (n - close_paren) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                                            earliest = min(earliest, close_paren)
+
+    return earliest
 
 
 class _StreamingProposalMarkerDefanger:
-    """Streaming-safe O(N) defanger for untrusted model-emitted `Review & Apply` markers."""
+    """Streaming-safe O(N) defanger for untrusted `Review & Apply` and sealed-section markers."""
 
     def __init__(self) -> None:
         self._buf: str = ""
         self._at_line_start: bool = True
+        self._heading_state: str = "none"
+        self._legacy_state: str = "none"
 
     def feed(self, chunk: str) -> str:
         if not chunk:
@@ -3711,18 +4250,42 @@ class _StreamingProposalMarkerDefanger:
         self._buf += chunk
         emitted: list[str] = []
 
-        last_nl = self._buf.rfind("\n")
-        if last_nl != -1:
-            complete = self._buf[: last_nl + 1]
-            self._buf = self._buf[last_nl + 1 :]
-            emitted.append(_defang_untrusted_proposal_markers(complete, at_line_start=self._at_line_start))
+        last_lb = _rfind_line_break(self._buf)
+        if last_lb != -1:
+            complete = self._buf[: last_lb + 1]
+            self._buf = self._buf[last_lb + 1 :]
+            emitted.append(
+                _defang_untrusted_proposal_markers(
+                    complete,
+                    at_line_start=self._at_line_start,
+                    is_complete_line=True,
+                    heading_state=self._heading_state,
+                    legacy_state=self._legacy_state,
+                )
+            )
             self._at_line_start = True
+            self._heading_state = "none"
+            self._legacy_state = "none"
 
         if self._buf:
-            self._buf = _defang_untrusted_proposal_markers(self._buf, at_line_start=self._at_line_start)
-            cut = _potential_marker_prefix_start(self._buf, at_line_start=self._at_line_start)
+            self._buf = _defang_untrusted_line(
+                self._buf,
+                at_line_start=self._at_line_start,
+                is_complete_line=False,
+                heading_state=self._heading_state,
+                legacy_state=self._legacy_state,
+            )
+            cut = _potential_marker_prefix_start(
+                self._buf,
+                at_line_start=self._at_line_start,
+                heading_state=self._heading_state,
+                legacy_state=self._legacy_state,
+            )
             if cut > 0:
-                emitted.append(self._buf[:cut])
+                flushed = self._buf[:cut]
+                emitted.append(flushed)
+                self._heading_state = _advance_heading_state(self._heading_state, flushed)
+                self._legacy_state = _advance_legacy_state(self._legacy_state, flushed)
                 self._buf = self._buf[cut:]
                 self._at_line_start = False
 
@@ -3731,16 +4294,32 @@ class _StreamingProposalMarkerDefanger:
     def finish(self) -> str:
         if not self._buf:
             return ""
-        out = _defang_untrusted_proposal_markers(self._buf, at_line_start=self._at_line_start)
+        out = _defang_untrusted_line(
+            self._buf,
+            at_line_start=self._at_line_start,
+            is_complete_line=True,
+            heading_state=self._heading_state,
+            legacy_state=self._legacy_state,
+        )
         self._buf = ""
         self._at_line_start = True
+        self._heading_state = "none"
+        self._legacy_state = "none"
         return out
 
 
-def _strip_fenced_code_blocks(text: str) -> str:
-    """Remove Markdown fenced code blocks (backticks and tildes) in strictly linear O(N) time."""
+def _scan_fenced_code_blocks(
+    text: str,
+    *,
+    collect_outside: bool,
+) -> tuple[str, tuple[str, int] | None]:
+    """Scan Markdown fenced code blocks (backticks and tildes) in strictly linear O(N) time.
+
+    Returns `(outside_text, unclosed_fence)` where `unclosed_fence` is
+    `(fence_char, fence_len)` if `text` ends inside an unclosed fence, else `None`.
+    """
     if not text:
-        return ""
+        return "", None
     kept: list[str] = []
     in_fence_char: str | None = None
     in_fence_len = 0
@@ -3757,12 +4336,14 @@ def _strip_fenced_code_blocks(text: str) -> str:
                     rest = stripped[count:]
                     # Backtick info strings cannot contain backticks (excludes inline ```code```).
                     if ch == "`" and "`" in rest:
-                        kept.append(line)
+                        if collect_outside:
+                            kept.append(line)
                     else:
                         in_fence_char = ch
                         in_fence_len = count
                     continue
-            kept.append(line)
+            if collect_outside:
+                kept.append(line)
         else:
             if stripped and stripped[0] == in_fence_char:
                 count = 0
@@ -3773,7 +4354,20 @@ def _strip_fenced_code_blocks(text: str) -> str:
                     in_fence_len = 0
             # Skip opening, body, and closing lines of fenced blocks.
 
-    return "\n".join(kept)
+    unclosed = (in_fence_char, in_fence_len) if in_fence_char is not None else None
+    return ("\n".join(kept) if collect_outside else ""), unclosed
+
+
+def _find_unclosed_code_fence(text: str) -> tuple[str, int] | None:
+    """Return `(fence_char, fence_len)` if `text` ends inside an unclosed Markdown code fence."""
+    _, unclosed = _scan_fenced_code_blocks(text, collect_outside=False)
+    return unclosed
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Remove Markdown fenced code blocks (backticks and tildes) in strictly linear O(N) time."""
+    outside, _ = _scan_fenced_code_blocks(text, collect_outside=True)
+    return outside
 
 
 @dataclass(frozen=True)
@@ -5231,7 +5825,8 @@ class SandboxBridgeHandler:
                     )
 
             # One-Way Sealed Private Cloud AI (TEE) / Local AI Subagent post-Frontier step:
-            # Runs strictly AFTER Frontier finishes and BEFORE emitting the host footer and SSE `[DONE]`.
+            # Compute sealed_block using pure Frontier findings BEFORE emitting host sections.
+            sealed_block = ""
             queued_requests = read_sealed_tee_requests(sealed_tee_request_file)
             matched_strict = select_matching_strict_files(
                 entries=entries,
@@ -5257,14 +5852,22 @@ class SandboxBridgeHandler:
                     if used_subagent:
                         privacy_headers["X-Privacy-TEE-Subagent"] = "1"
                         privacy_headers["X-Privacy-TEE-Files"] = str(read_count)
-                    appended_chunk = ("\n\n" if final_text.strip() else "") + sealed_block
-                    if not stream:
-                        final_text += appended_chunk
-                    else:
-                        _emit_sse_text(appended_chunk)
 
-            # Append the authentic host Review & Apply footer strictly AFTER any Sealed TEE section
-            # so it is always outside sealed markers and always the final canonical marker in the turn.
+            # Before appending any host section (Review & Apply footer or Sealed TEE block),
+            # close any unclosed Markdown code fence left open by untrusted Frontier output
+            # so `_strip_fenced_code_blocks` can never swallow authentic host sections.
+            if staged is not None or sealed_block:
+                unclosed_fence = _find_unclosed_code_fence(final_text)
+                if unclosed_fence is not None:
+                    fence_char, fence_len = unclosed_fence
+                    fence_close = "\n" + (fence_char * fence_len)
+                    final_text += fence_close
+                    if stream:
+                        _emit_sse_text(fence_close)
+
+            # Emit the authentic host Review & Apply footer strictly BEFORE any Sealed TEE section
+            # so HTML-comment-stripping chat clients never lose the host footer when
+            # `strip_sealed_tee_sections` strips from `### 🔒 Private Cloud AI ...` through `\Z`.
             if staged is not None:
                 footer = (
                     f"\n\nReview & Apply: staged {len(staged.files)} file(s) as "
@@ -5272,10 +5875,15 @@ class SandboxBridgeHandler:
                     f"or review at {resolved_dashboard_base_url}/#proposals/{staged.proposal_id} "
                     f"(`privacy-kit proposals review {staged.proposal_id}`)."
                 )
-                if not stream:
-                    final_text += footer
-                else:
+                final_text += footer
+                if stream:
                     _emit_sse_text(footer)
+
+            if sealed_block:
+                appended_chunk = ("\n\n" if final_text.strip() else "") + sealed_block
+                final_text += appended_chunk
+                if stream:
+                    _emit_sse_text(appended_chunk)
 
             if stream:
                 _ensure_sse_started()
@@ -5687,7 +6295,8 @@ class SandboxBridgeHandler:
             return err_block, False, 0
 
         answer_text = _defang_untrusted_proposal_markers(
-            str(resp.get("content") or "").strip()
+            str(resp.get("content") or "").strip(),
+            defang_sealed_headings=False,
         ) or (
             "No additional details found in the matched sensitive local files."
         )
@@ -5833,7 +6442,10 @@ class SandboxBridgeHandler:
             except (TypeError, ValueError):
                 return default
 
-        answer = _defang_untrusted_proposal_markers(str(resp.get("content") or "").strip())
+        answer = _defang_untrusted_proposal_markers(
+            str(resp.get("content") or "").strip(),
+            defang_sealed_headings=False,
+        )
         prompt_tokens = _safe_nonneg_int(resp.get("prompt_tokens"), 0)
         completion_tokens = _safe_nonneg_int(resp.get("completion_tokens"), 0)
         default_bytes_sent = len(json.dumps(enclave_messages, ensure_ascii=False).encode("utf-8"))
