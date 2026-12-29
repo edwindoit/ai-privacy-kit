@@ -132,7 +132,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "telemetry",
             },
             "keystore": {"contracts", "telemetry"},
-            "launcher": {"contracts", "egress", "proxy", "telemetry"},
+            "launcher": {"contracts", "egress", "proxy", "sandbox_bridge", "telemetry"},
             "router": {"contracts", "egress"},
             "schema_exec": {"contracts"},
             "masked_mirror": {"airlock", "contracts", "diff_risk", "entity_seeder", "keystore", "router", "telemetry"},

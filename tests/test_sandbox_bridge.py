@@ -23,6 +23,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from gateway.core.airlock import AirlockConfig, AirlockSecurityError, AirlockSession  # noqa: E402
+from gateway.core.contracts import ContractValidationError  # noqa: E402
 from gateway.core.control_center import ControlCenterSettings  # noqa: E402
 from gateway.core.keystore import InMemoryKeyStore  # noqa: E402
 from gateway.core.masked_mirror import (  # noqa: E402
@@ -35,6 +36,7 @@ from gateway.core.proxy import PrivacyProxyServer, ProxyConfig  # noqa: E402
 from gateway.core.sandbox_bridge import (  # noqa: E402
     AI_PRIVACY_KIT_ANTIGRAVITY_BIN_ENV,
     AI_PRIVACY_KIT_MCP_COMMAND_ENV,
+    AI_PRIVACY_KIT_PUBLIC_URL_ENV,
     SANDBOX_BRIDGE_MODELS,
     SandboxBridgeError,
     SandboxBridgeHandler,
@@ -45,7 +47,9 @@ from gateway.core.sandbox_bridge import (  # noqa: E402
     extract_reasoning_effort,
     is_sandbox_bridge_model,
     list_sandbox_bridge_models,
+    normalize_public_dashboard_url,
     resolve_bridge_mcp_command,
+    resolve_dashboard_base_url,
     resolve_sandbox_bridge_model,
     strip_airlock_model_prefix,
     validate_custom_mcp_command,
@@ -2460,6 +2464,306 @@ class SandboxBridgeRound1RegressionTests(unittest.TestCase):
                     )
             self.assertEqual(ctx.exception.http_status, 403)
             self.assertEqual(ctx.exception.error_code, "outbound_leak_blocked")
+
+
+class PublicDashboardUrlAndProposalDeepLinkTests(unittest.TestCase):
+    def test_normalize_public_dashboard_url_valid_and_adversarial(self) -> None:
+        self.assertEqual(
+            normalize_public_dashboard_url("https://demo-host.tailnet.example:8445/"),
+            "https://demo-host.tailnet.example:8445",
+        )
+        self.assertEqual(
+            normalize_public_dashboard_url("HTTPS://DEMO-HOST.TAILNET.EXAMPLE:8445/privacy/"),
+            "https://demo-host.tailnet.example:8445/privacy",
+        )
+        self.assertEqual(
+            normalize_public_dashboard_url("http://127.0.0.1:8787/"),
+            "http://127.0.0.1:8787",
+        )
+        self.assertEqual(
+            normalize_public_dashboard_url("http://[::1]:8787/"),
+            "http://[::1]:8787",
+        )
+        self.assertEqual(
+            normalize_public_dashboard_url("https://demo-host.tailnet.example"),
+            "https://demo-host.tailnet.example",
+        )
+
+        invalid_urls: tuple[Any, ...] = (
+            "",
+            "   ",
+            None,
+            123,
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ftp://demo-host.tailnet.example:8445",
+            "data:text/html,hello",
+            "demo-host.tailnet.example:8445",
+            "http:demo-host.tailnet.example",
+            "https://user:pass@demo-host.tailnet.example:8445",
+            "https://user@demo-host.tailnet.example:8445",
+            "https://demo-host.tailnet.example:8445?token=abc",
+            "https://demo-host.tailnet.example:8445/?",
+            "https://demo-host.tailnet.example:8445#proposals",
+            "https://demo-host.tailnet.example:8445/#",
+            "https://demo-host.tailnet.example:8445\n",
+            "https://demo-host.tailnet.example:8445\r\nX-Inject: 1",
+            "https://demo-host.tailnet.example:8445\x00",
+            " https://demo-host.tailnet.example:8445",
+            "https://demo-host.tailnet.example:8445 ",
+            "https://demo-host.tailnet.example:8445/a/../b",
+            "https://demo-host.tailnet.example:8445/..",
+            "https://demo-host.tailnet.example:8445/.",
+            "https://demo-host.tailnet.example:8445/%2e%2e/secret",
+            "https://demo-host.tailnet.example:8445//double",
+            "https://demo-host.tailnet.example:8445\\evil",
+            "https://demo-host.tailnet.example:",
+            "https://demo-host.tailnet.example:0",
+            "https://demo-host.tailnet.example:08445",
+            "https://demo-host.tailnet.example:65536",
+            "https://0.0.0.0:8787",
+            "https://[::]:8787",
+            "https://*.tailnet.example:8445",
+            "https://" + ("a" * 520) + ".example",
+        )
+        for bad_url in invalid_urls:
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ContractValidationError):
+                    normalize_public_dashboard_url(bad_url)
+
+    def test_resolve_dashboard_base_url_precedence(self) -> None:
+        # 1. Explicit public_url beats env and allowed_host_headers
+        self.assertEqual(
+            resolve_dashboard_base_url(
+                public_url="https://explicit.tailnet.example:8445/",
+                allowed_host_headers=("other.tailnet.example:9443",),
+                dashboard_port=8787,
+                env={AI_PRIVACY_KIT_PUBLIC_URL_ENV: "https://env.tailnet.example:9000"},
+            ),
+            "https://explicit.tailnet.example:8445",
+        )
+
+        # 2. AI_PRIVACY_KIT_PUBLIC_URL env beats allowed_host_headers and loopback default
+        self.assertEqual(
+            resolve_dashboard_base_url(
+                allowed_host_headers=("other.tailnet.example:9443",),
+                dashboard_port=8787,
+                env={AI_PRIVACY_KIT_PUBLIC_URL_ENV: "https://env.tailnet.example:9000/"},
+            ),
+            "https://env.tailnet.example:9000",
+        )
+
+        # Empty env value falls through; invalid env value fails closed
+        self.assertEqual(
+            resolve_dashboard_base_url(
+                allowed_host_headers=("demo-host.tailnet.example:8445",),
+                dashboard_port=8787,
+                env={AI_PRIVACY_KIT_PUBLIC_URL_ENV: ""},
+            ),
+            "https://demo-host.tailnet.example:8445",
+        )
+        with self.assertRaises(ContractValidationError):
+            resolve_dashboard_base_url(
+                env={AI_PRIVACY_KIT_PUBLIC_URL_ENV: "javascript:alert(1)"},
+            )
+
+        # 3. allowed_host_headers skips loopback and prefers first non-loopback entry with explicit port
+        self.assertEqual(
+            resolve_dashboard_base_url(
+                allowed_host_headers=(
+                    "localhost:8787",
+                    "127.0.0.1:8787",
+                    "[::1]:8787",
+                    "bare.tailnet.example",
+                    "DEMO-HOST.TAILNET.EXAMPLE:8445",
+                    "second.tailnet.example:9443",
+                ),
+                dashboard_port=8787,
+                env={},
+            ),
+            "https://demo-host.tailnet.example:8445",
+        )
+        # First non-loopback without port used when none has an explicit port
+        self.assertEqual(
+            resolve_dashboard_base_url(
+                allowed_host_headers=("localhost", "127.0.0.1:8787", "bare.tailnet.example"),
+                dashboard_port=8787,
+                env={},
+            ),
+            "https://bare.tailnet.example",
+        )
+        # Loopback-only allowed_host_headers falls through to loopback default
+        self.assertEqual(
+            resolve_dashboard_base_url(
+                allowed_host_headers=("localhost:8787", "127.0.0.1:8787", "[::1]:8787"),
+                dashboard_port=8791,
+                env={},
+            ),
+            "http://127.0.0.1:8791",
+        )
+
+        # 4. Default loopback with custom port & IPv6 support
+        self.assertEqual(
+            resolve_dashboard_base_url(dashboard_port=8787, env={}),
+            "http://127.0.0.1:8787",
+        )
+        self.assertEqual(
+            resolve_dashboard_base_url(dashboard_host="::1", dashboard_port=8799, env={}),
+            "http://[::1]:8799",
+        )
+
+        # Invalid allowed_host_headers fail closed
+        for bad_hosts in (
+            ("https://demo-host.tailnet.example:8445",),
+            ("demo-host.tailnet.example/subpath",),
+            ("*.tailnet.example",),
+            "demo-host.tailnet.example:8445",
+        ):
+            with self.subTest(bad_hosts=bad_hosts):
+                with self.assertRaises(ContractValidationError):
+                    resolve_dashboard_base_url(
+                        allowed_host_headers=bad_hosts,  # type: ignore[arg-type]
+                        env={},
+                    )
+
+    def test_sandbox_bridge_staged_proposal_footer_deep_link(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            src.mkdir()
+            (src / "notes.md").write_text("Initial note.\n", encoding="utf-8")
+            mirrors_root = root / "mirrors"
+            onboard_project_mirror(
+                src,
+                mirrors_root=mirrors_root,
+                project_id="demo-proj",
+                profile="vault",
+                verify_sandbox=False,
+                seed_entities=False,
+            )
+            proposals_dir = root / "proposals"
+            fake_seatbelt = root / "sandbox-exec"
+            fake_seatbelt.write_text("#!/bin/sh\n", encoding="utf-8")
+            _fchmod_file(fake_seatbelt, 0o755)
+
+            def _editing_popen(argv: list[str], **kw: Any) -> _FakePopen:
+                cow_dir = Path(kw["cwd"])
+                note = cow_dir / "notes.md"
+                note.write_text(note.read_text(encoding="utf-8") + "Added line.\n", encoding="utf-8")
+                return _FakePopen(
+                    argv,
+                    cwd=kw["cwd"],
+                    env=kw["env"],
+                    stdout_lines=[
+                        _claude_init_event(kw["cwd"]),
+                        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Edited."}},
+                    ],
+                )
+
+            # 1. Explicit dashboard_base_url (both non-stream and SSE stream)
+            handler_pub = SandboxBridgeHandler(
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+                audit_log_path=root / "audit.jsonl",
+                platform_name="darwin",
+                sandbox_exec_path=str(fake_seatbelt),
+                home_dir=root / "home",
+                env={},
+                which_fn=lambda name: f"/usr/local/bin/{name}",
+                popen_fn=_editing_popen,
+                session_base_dir=root / "sessions",
+                dashboard_base_url="https://demo-host.tailnet.example:8445/",
+            )
+            res_pub = handler_pub.handle_chat_completion(
+                {"model": "sandbox-airlock-opus", "messages": [{"role": "user", "content": "Edit notes"}]},
+                settings=ControlCenterSettings(sandbox_allow_edits=True),
+            )
+            self.assertIsNotNone(res_pub.staged_proposal_id)
+            assert res_pub.staged_proposal_id is not None
+            pub_text = res_pub.response_body["choices"][0]["message"]["content"]
+            self.assertIn(
+                f"https://demo-host.tailnet.example:8445/#proposals/{res_pub.staged_proposal_id}",
+                pub_text,
+            )
+
+            sse_chunks: list[Any] = []
+            res_stream = handler_pub.handle_chat_completion(
+                {
+                    "model": "sandbox-airlock-opus",
+                    "messages": [{"role": "user", "content": "Edit notes stream"}],
+                    "stream": True,
+                },
+                settings=ControlCenterSettings(sandbox_allow_edits=True),
+                on_sse_chunk=sse_chunks.append,
+            )
+            self.assertIsNotNone(res_stream.staged_proposal_id)
+            assert res_stream.staged_proposal_id is not None
+            streamed_text = "".join(
+                c["choices"][0]["delta"].get("content", "")
+                for c in sse_chunks
+                if isinstance(c, dict) and c.get("choices")
+            )
+            self.assertIn(
+                f"https://demo-host.tailnet.example:8445/#proposals/{res_stream.staged_proposal_id}",
+                streamed_text,
+            )
+
+            # 2. Fallback to AI_PRIVACY_KIT_PUBLIC_URL env when dashboard_base_url is None
+            handler_env = SandboxBridgeHandler(
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+                audit_log_path=root / "audit.jsonl",
+                platform_name="darwin",
+                sandbox_exec_path=str(fake_seatbelt),
+                home_dir=root / "home",
+                env={AI_PRIVACY_KIT_PUBLIC_URL_ENV: "https://env-host.tailnet.example:9443/"},
+                which_fn=lambda name: f"/usr/local/bin/{name}",
+                popen_fn=_editing_popen,
+                session_base_dir=root / "sessions",
+            )
+            res_env = handler_env.handle_chat_completion(
+                {"model": "sandbox-airlock-opus", "messages": [{"role": "user", "content": "Edit notes env"}]},
+                settings=ControlCenterSettings(sandbox_allow_edits=True),
+            )
+            self.assertIsNotNone(res_env.staged_proposal_id)
+            assert res_env.staged_proposal_id is not None
+            env_text = res_env.response_body["choices"][0]["message"]["content"]
+            self.assertIn(
+                f"https://env-host.tailnet.example:9443/#proposals/{res_env.staged_proposal_id}",
+                env_text,
+            )
+
+            # 3. Fallback to loopback http://127.0.0.1:<dashboard_port>/#proposals/<id>
+            handler_local = SandboxBridgeHandler(
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+                audit_log_path=root / "audit.jsonl",
+                platform_name="darwin",
+                sandbox_exec_path=str(fake_seatbelt),
+                home_dir=root / "home",
+                env={},
+                which_fn=lambda name: f"/usr/local/bin/{name}",
+                popen_fn=_editing_popen,
+                session_base_dir=root / "sessions",
+                dashboard_port=8791,
+            )
+            res_local = handler_local.handle_chat_completion(
+                {"model": "sandbox-airlock-opus", "messages": [{"role": "user", "content": "Edit notes local"}]},
+                settings=ControlCenterSettings(sandbox_allow_edits=True),
+            )
+            self.assertIsNotNone(res_local.staged_proposal_id)
+            assert res_local.staged_proposal_id is not None
+            local_text = res_local.response_body["choices"][0]["message"]["content"]
+            self.assertIn(
+                f"http://127.0.0.1:8791/#proposals/{res_local.staged_proposal_id}",
+                local_text,
+            )
+
+            # 4. Invalid dashboard_base_url fails closed at construction time
+            with self.assertRaises(ContractValidationError):
+                SandboxBridgeHandler(dashboard_base_url="javascript:alert(1)")
+            with self.assertRaises(ContractValidationError):
+                build_default_sandbox_chat_handler(dashboard_base_url="https://demo.example/#frag")
 
 
 if __name__ == "__main__":

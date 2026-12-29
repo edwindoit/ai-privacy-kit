@@ -33,6 +33,7 @@ import urllib.request
 from .contracts import ContractValidationError, CoreGatewayError
 from .egress import build_safe_opener
 from .proxy import normalize_allowed_host_headers, normalize_control_cors_origins
+from .sandbox_bridge import normalize_public_dashboard_url
 from .telemetry import (
     TelemetrySecurityError,
     open_parent_dir_nofollow,
@@ -585,15 +586,21 @@ def _append_serve_opt_in_args(
     allowed_host_headers: Sequence[str] = (),
     control_cors_allowed_origins: Sequence[str] = (),
     control_cors_allow_tokenless_desktop: bool = False,
+    public_url: str | None = None,
 ) -> list[str]:
     clean_allowed_hosts = normalize_allowed_host_headers(allowed_host_headers)
     clean_cors_origins = normalize_control_cors_origins(control_cors_allowed_origins)
     if not isinstance(control_cors_allow_tokenless_desktop, bool):
         raise ContractValidationError("control_cors_allow_tokenless_desktop must be a bool.")
+    clean_public_url = (
+        normalize_public_dashboard_url(public_url) if public_url is not None else None
+    )
 
     out = list(args)
     for allowed_host in clean_allowed_hosts:
         out.extend(["--allowed-host", allowed_host])
+    if clean_public_url is not None:
+        out.extend(["--public-url", clean_public_url])
     for cors_origin in clean_cors_origins:
         out.extend(["--control-cors-origin", cors_origin])
     if control_cors_allow_tokenless_desktop:
@@ -612,6 +619,7 @@ def build_launchagent_plist_bytes(
     allowed_host_headers: Sequence[str] = (),
     control_cors_allowed_origins: Sequence[str] = (),
     control_cors_allow_tokenless_desktop: bool = False,
+    public_url: str | None = None,
     path_entries: Sequence[str] | None = None,
     mcp_command: str | None = None,
 ) -> bytes:
@@ -625,9 +633,17 @@ def build_launchagent_plist_bytes(
     clean_cors_origins = normalize_control_cors_origins(control_cors_allowed_origins)
     if not isinstance(control_cors_allow_tokenless_desktop, bool):
         raise ContractValidationError("control_cors_allow_tokenless_desktop must be a bool.")
+    clean_public_url = (
+        normalize_public_dashboard_url(public_url) if public_url is not None else None
+    )
 
     if program_arguments is not None:
-        if clean_allowed_hosts or clean_cors_origins or control_cors_allow_tokenless_desktop:
+        if (
+            clean_allowed_hosts
+            or clean_cors_origins
+            or control_cors_allow_tokenless_desktop
+            or clean_public_url is not None
+        ):
             raise ContractValidationError(
                 "Cannot combine explicit program_arguments with serve opt-in flags."
             )
@@ -663,6 +679,7 @@ def build_launchagent_plist_bytes(
             allowed_host_headers=clean_allowed_hosts,
             control_cors_allowed_origins=clean_cors_origins,
             control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
+            public_url=clean_public_url,
         )
 
     eff_log_dir = _normalize_abs_log_dir(log_dir)
@@ -722,6 +739,7 @@ def build_systemd_unit_text(
     allowed_host_headers: Sequence[str] = (),
     control_cors_allowed_origins: Sequence[str] = (),
     control_cors_allow_tokenless_desktop: bool = False,
+    public_url: str | None = None,
     path_entries: Sequence[str] | None = None,
     mcp_command: str | None = None,
 ) -> str:
@@ -731,6 +749,9 @@ def build_systemd_unit_text(
     service_path = build_safe_service_path(path_entries)
     validated_mcp_command = (
         validate_service_mcp_command(mcp_command) if mcp_command is not None else None
+    )
+    clean_public_url = (
+        normalize_public_dashboard_url(public_url) if public_url is not None else None
     )
 
     raw_py = python_executable if python_executable is not None else sys.executable
@@ -764,6 +785,7 @@ def build_systemd_unit_text(
         allowed_host_headers=allowed_host_headers,
         control_cors_allowed_origins=control_cors_allowed_origins,
         control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
+        public_url=clean_public_url,
     )
     exec_start = " ".join(_systemd_quote(a) for a in exec_args)
     env_lines = [_systemd_env_assignment("PATH", service_path)]
@@ -1060,6 +1082,7 @@ def install_background_service(
     allowed_host_headers: Sequence[str] = (),
     control_cors_allowed_origins: Sequence[str] = (),
     control_cors_allow_tokenless_desktop: bool = False,
+    public_url: str | None = None,
     path_entries: Sequence[str] | None = None,
     mcp_command: str | None = None,
     wait_for_health_s: float | None = None,
@@ -1078,6 +1101,9 @@ def install_background_service(
     clean_cors_origins = normalize_control_cors_origins(control_cors_allowed_origins)
     if not isinstance(control_cors_allow_tokenless_desktop, bool):
         raise ContractValidationError("control_cors_allow_tokenless_desktop must be a bool.")
+    clean_public_url = (
+        normalize_public_dashboard_url(public_url) if public_url is not None else None
+    )
     if health_probe_fn is not None and not callable(health_probe_fn):
         raise ContractValidationError("health_probe_fn must be callable or None.")
     if conflict_probe_fn is not None and not callable(conflict_probe_fn):
@@ -1107,6 +1133,7 @@ def install_background_service(
             allowed_host_headers=clean_allowed_hosts,
             control_cors_allowed_origins=clean_cors_origins,
             control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
+            public_url=clean_public_url,
             path_entries=path_entries,
             mcp_command=validated_mcp_command,
         )
@@ -1125,6 +1152,7 @@ def install_background_service(
             allowed_host_headers=clean_allowed_hosts,
             control_cors_allowed_origins=clean_cors_origins,
             control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
+            public_url=clean_public_url,
             path_entries=path_entries,
             mcp_command=validated_mcp_command,
         )

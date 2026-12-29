@@ -1014,6 +1014,123 @@ class TestBackgroundServiceLifecycle(unittest.TestCase):
                 allowed_host_headers=("box.demo.ts.net:8445",),
             )
 
+    def test_service_public_url_flag_in_launchagent_and_systemd(self) -> None:
+        # 1. Default omits --public-url on both platforms
+        default_plist = plistlib.loads(
+            build_launchagent_plist_bytes(
+                host="127.0.0.1",
+                port=8787,
+                python_executable="/usr/bin/python3",
+                log_dir=Path("/tmp/fake-logs"),
+            )
+        )
+        self.assertNotIn("--public-url", default_plist["ProgramArguments"])
+
+        default_unit = build_systemd_unit_text(
+            host="127.0.0.1",
+            port=8787,
+            python_executable="/usr/bin/python3",
+            log_dir=Path("/tmp/fake-logs"),
+        )
+        self.assertNotIn("--public-url", default_unit)
+
+        # 2. Explicit public_url normalizes and appears in ProgramArguments and ExecStart
+        plist_pub = plistlib.loads(
+            build_launchagent_plist_bytes(
+                host="127.0.0.1",
+                port=8787,
+                python_executable="/usr/bin/python3",
+                log_dir=Path("/tmp/fake-logs"),
+                allowed_host_headers=("demo-host.tailnet.example:8445",),
+                public_url="https://DEMO-HOST.TAILNET.EXAMPLE:8445/",
+            )
+        )
+        self.assertEqual(
+            plist_pub["ProgramArguments"],
+            [
+                "/usr/bin/python3",
+                "-m",
+                "gateway.v2_cli",
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8787",
+                "--allowed-host",
+                "demo-host.tailnet.example:8445",
+                "--public-url",
+                "https://demo-host.tailnet.example:8445",
+            ],
+        )
+
+        unit_pub = build_systemd_unit_text(
+            host="127.0.0.1",
+            port=8787,
+            python_executable="/usr/bin/python3",
+            log_dir=Path("/tmp/fake-logs"),
+            public_url="https://DEMO-HOST.TAILNET.EXAMPLE:8445/",
+        )
+        self.assertIn(
+            "ExecStart=/usr/bin/python3 -m gateway.v2_cli serve --host 127.0.0.1 --port 8787 "
+            "--public-url https://demo-host.tailnet.example:8445",
+            unit_pub,
+        )
+
+        # 3. install_background_service dry-run wires public_url on both macOS & Linux
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res_mac = install_background_service(
+                platform_name="darwin",
+                service_file=root / "test.plist",
+                log_dir=root / "logs",
+                python_executable="/usr/bin/python3",
+                dry_run=True,
+                uid=501,
+                public_url="https://demo-host.tailnet.example:8445/",
+            )
+            parsed_mac = plistlib.loads(res_mac.content.encode("utf-8"))
+            self.assertIn("--public-url", parsed_mac["ProgramArguments"])
+            self.assertIn("https://demo-host.tailnet.example:8445", parsed_mac["ProgramArguments"])
+
+            res_lin = install_background_service(
+                platform_name="linux",
+                service_file=root / "ai-privacy-kit.service",
+                log_dir=root / "logs",
+                python_executable="/usr/bin/python3",
+                dry_run=True,
+                public_url="https://demo-host.tailnet.example:8445/",
+            )
+            self.assertIn("--public-url https://demo-host.tailnet.example:8445", res_lin.content)
+
+        # 4. Adversarial public_url and ambiguous program_arguments + public_url fail closed
+        for bad_url in (
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://user@demo-host.tailnet.example:8445",
+            "https://demo-host.tailnet.example:8445?a=1",
+            "https://demo-host.tailnet.example:8445#frag",
+            "https://demo-host.tailnet.example:8445/a/../b",
+            "https://demo-host.tailnet.example:8445\n",
+        ):
+            with self.subTest(bad_public_url=bad_url):
+                with self.assertRaises(ContractValidationError):
+                    build_launchagent_plist_bytes(public_url=bad_url)
+                with self.assertRaises(ContractValidationError):
+                    build_systemd_unit_text(public_url=bad_url)
+                with self.assertRaises(ContractValidationError):
+                    install_background_service(
+                        platform_name="darwin",
+                        dry_run=True,
+                        uid=501,
+                        public_url=bad_url,
+                    )
+
+        with self.assertRaises(ContractValidationError):
+            build_launchagent_plist_bytes(
+                program_arguments=["/usr/bin/python3", "-m", "gateway.v2_cli", "serve"],
+                public_url="https://demo-host.tailnet.example:8445",
+            )
+
     def test_deterministic_safe_service_path_in_launchagent_and_systemd(self) -> None:
         expected_entries = default_service_path_entries()
         self.assertEqual(expected_entries[0], str(Path.home() / ".local" / "bin"))
