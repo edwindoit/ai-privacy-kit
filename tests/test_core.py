@@ -156,6 +156,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "airlock",
                 "contracts",
                 "control_center",
+                "egress",
                 "keystore",
                 "masked_mirror",
                 "privacy_mcp",

@@ -5624,6 +5624,252 @@ class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
             self.assertIn(custom_file, srv.extra_deny_paths)
             self.assertIn(custom_dir, srv.extra_deny_paths)
 
+    def test_serve_and_service_install_public_url_and_allowed_host_wiring(self) -> None:
+        def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = v2_cli.main(argv)
+            return rc, out_buf.getvalue(), err_buf.getvalue()
+
+        # 1. load_runtime_config env parsing and fail-closed validation
+        default_cfg = v2_cli.load_runtime_config(env={})
+        self.assertIsNone(default_cfg.public_url)
+
+        env_cfg = v2_cli.load_runtime_config(
+            env={"AI_PRIVACY_KIT_PUBLIC_URL": "https://DEMO-HOST.TAILNET.EXAMPLE:8445/"}
+        )
+        self.assertEqual(env_cfg.public_url, "https://demo-host.tailnet.example:8445")
+
+        empty_env_cfg = v2_cli.load_runtime_config(env={"AI_PRIVACY_KIT_PUBLIC_URL": ""})
+        self.assertIsNone(empty_env_cfg.public_url)
+
+        for bad_url in (
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://user:pass@demo-host.tailnet.example:8445",
+            "https://demo-host.tailnet.example:8445?q=1",
+            "https://demo-host.tailnet.example:8445#proposals",
+            "https://demo-host.tailnet.example:8445/a/../b",
+        ):
+            with self.subTest(bad_env_public_url=bad_url):
+                with self.assertRaises(ContractValidationError):
+                    v2_cli.load_runtime_config(env={"AI_PRIVACY_KIT_PUBLIC_URL": bad_url})
+
+        # 2. build_default_proxy_server wires resolved dashboard_base_url to SandboxBridgeHandler
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in (
+                "AI_PRIVACY_KIT_PUBLIC_URL",
+                "AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS",
+                "AI_PRIVACY_KIT_CONTROL_CORS_ORIGINS",
+                "AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP",
+                "AI_PRIVACY_KIT_MCP_COMMAND",
+            )
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "public_url_audit.v2.jsonl"
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                # Explicit public_url wins over allowed_host_headers
+                cfg_pub = v2_cli.V2RuntimeConfig(
+                    audit_ledger_path=ledger_path,
+                    control_settings_path=None,
+                    proxy_port=0,
+                    allowed_host_headers=("other.tailnet.example:9443",),
+                    public_url="https://demo-host.tailnet.example:8445/",
+                )
+                srv_pub = v2_cli.build_default_proxy_server(cfg_pub)
+                try:
+                    self.assertEqual(
+                        srv_pub._state.sandbox_chat_handler.dashboard_base_url,
+                        "https://demo-host.tailnet.example:8445",
+                    )
+                finally:
+                    srv_pub.shutdown()
+
+                # --allowed-host fallback when public_url is None
+                cfg_ah = v2_cli.V2RuntimeConfig(
+                    audit_ledger_path=ledger_path,
+                    control_settings_path=None,
+                    proxy_port=0,
+                    allowed_host_headers=("demo-host.tailnet.example:8445",),
+                )
+                srv_ah = v2_cli.build_default_proxy_server(cfg_ah)
+                try:
+                    self.assertEqual(
+                        srv_ah._state.sandbox_chat_handler.dashboard_base_url,
+                        "https://demo-host.tailnet.example:8445",
+                    )
+                finally:
+                    srv_ah.shutdown()
+
+                # Loopback default with explicit port when neither public_url nor allowed_host is set
+                cfg_def = v2_cli.V2RuntimeConfig(
+                    audit_ledger_path=ledger_path,
+                    control_settings_path=None,
+                    proxy_port=8792,
+                )
+                srv_def = v2_cli.build_default_proxy_server(cfg_def)
+                try:
+                    self.assertEqual(
+                        srv_def._state.sandbox_chat_handler.dashboard_base_url,
+                        "http://127.0.0.1:8792",
+                    )
+                finally:
+                    srv_def.shutdown()
+
+                # Non-127.0.0.1 bind host (::1) propagates to dashboard_base_url
+                cfg_v6 = v2_cli.V2RuntimeConfig(
+                    audit_ledger_path=ledger_path,
+                    control_settings_path=None,
+                    proxy_host="::1",
+                    proxy_port=8793,
+                )
+                srv_v6 = v2_cli.build_default_proxy_server(cfg_v6)
+                try:
+                    self.assertEqual(
+                        srv_v6._state.sandbox_chat_handler.dashboard_base_url,
+                        "http://[::1]:8793",
+                    )
+                finally:
+                    srv_v6.shutdown()
+
+                rc_v6, out_v6, err_v6 = _run_cli([
+                    "serve",
+                    "--host", "::1",
+                    "--port", "8795",
+                    "--audit-log", str(ledger_path),
+                    "--settings-path", ":memory:",
+                    "--check-only",
+                    "--json",
+                ])
+                self.assertEqual(rc_v6, 0, err_v6)
+                sum_v6 = json.loads(out_v6)
+                self.assertEqual(sum_v6["host"], "::1")
+                self.assertEqual(sum_v6["dashboard_base_url"], "http://[::1]:8795")
+
+                # 3. `serve --check-only --json` CLI flags & env propagation
+                rc_flg, out_flg, err_flg = _run_cli([
+                    "serve",
+                    "--port", "0",
+                    "--audit-log", str(ledger_path),
+                    "--settings-path", ":memory:",
+                    "--public-url", "https://DEMO-HOST.TAILNET.EXAMPLE:8445/",
+                    "--allowed-host", "other.tailnet.example:9443",
+                    "--check-only",
+                    "--json",
+                ])
+                self.assertEqual(rc_flg, 0, err_flg)
+                sum_flg = json.loads(out_flg)
+                self.assertEqual(sum_flg["public_url"], "https://demo-host.tailnet.example:8445")
+                self.assertEqual(sum_flg["dashboard_base_url"], "https://demo-host.tailnet.example:8445")
+
+                rc_ah, out_ah, err_ah = _run_cli([
+                    "serve",
+                    "--port", "0",
+                    "--audit-log", str(ledger_path),
+                    "--settings-path", ":memory:",
+                    "--allowed-host", "demo-host.tailnet.example:8445",
+                    "--check-only",
+                    "--json",
+                ])
+                self.assertEqual(rc_ah, 0, err_ah)
+                sum_ah = json.loads(out_ah)
+                self.assertIsNone(sum_ah["public_url"])
+                self.assertEqual(sum_ah["dashboard_base_url"], "https://demo-host.tailnet.example:8445")
+
+                rc_bad, _, _ = _run_cli([
+                    "serve",
+                    "--port", "0",
+                    "--audit-log", str(ledger_path),
+                    "--settings-path", ":memory:",
+                    "--public-url", "javascript:alert(1)",
+                    "--check-only",
+                ])
+                self.assertEqual(rc_bad, 2)
+
+                # 4. `service install --dry-run --json` with `--public-url`
+                rc_svc, out_svc, err_svc = _run_cli([
+                    "service", "install",
+                    "--dry-run", "--json",
+                    "--public-url", "https://DEMO-HOST.TAILNET.EXAMPLE:8445/",
+                ])
+                self.assertEqual(rc_svc, 0, err_svc)
+                svc_content = json.loads(out_svc)["content"]
+                self.assertIn("--public-url", svc_content)
+                self.assertIn("https://demo-host.tailnet.example:8445", svc_content)
+
+                rc_svc_bad, _, _ = _run_cli([
+                    "service", "install",
+                    "--dry-run",
+                    "--public-url", "https://demo-host.tailnet.example:8445#frag",
+                ])
+                self.assertEqual(rc_svc_bad, 2)
+
+            # Env propagation for both `serve` and `service install`
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **clean_env,
+                    "AI_PRIVACY_KIT_PUBLIC_URL": "https://env-host.tailnet.example:8445/",
+                },
+                clear=True,
+            ):
+                rc_env, out_env, err_env = _run_cli([
+                    "serve",
+                    "--port", "0",
+                    "--audit-log", str(ledger_path),
+                    "--settings-path", ":memory:",
+                    "--check-only",
+                    "--json",
+                ])
+                self.assertEqual(rc_env, 0, err_env)
+                sum_env = json.loads(out_env)
+                self.assertEqual(sum_env["public_url"], "https://env-host.tailnet.example:8445")
+                self.assertEqual(sum_env["dashboard_base_url"], "https://env-host.tailnet.example:8445")
+
+                rc_svc_env, out_svc_env, err_svc_env = _run_cli([
+                    "service", "install", "--dry-run", "--json",
+                ])
+                self.assertEqual(rc_svc_env, 0, err_svc_env)
+                svc_env_content = json.loads(out_svc_env)["content"]
+                self.assertIn("--public-url", svc_env_content)
+                self.assertIn("https://env-host.tailnet.example:8445", svc_env_content)
+
+                # Programmatic V2RuntimeConfig(public_url=None) ignores ambient AI_PRIVACY_KIT_PUBLIC_URL
+                cfg_prog = v2_cli.V2RuntimeConfig(
+                    audit_ledger_path=ledger_path,
+                    control_settings_path=None,
+                    proxy_host="::1",
+                    proxy_port=8794,
+                    public_url=None,
+                )
+                srv_prog = v2_cli.build_default_proxy_server(cfg_prog)
+                try:
+                    self.assertEqual(
+                        srv_prog._state.sandbox_chat_handler.dashboard_base_url,
+                        "http://[::1]:8794",
+                    )
+                finally:
+                    srv_prog.shutdown()
+
+                cfg_prog_zero = v2_cli.V2RuntimeConfig(
+                    audit_ledger_path=ledger_path,
+                    control_settings_path=None,
+                    proxy_port=0,
+                    public_url=None,
+                )
+                srv_prog_zero = v2_cli.build_default_proxy_server(cfg_prog_zero)
+                try:
+                    self.assertEqual(
+                        srv_prog_zero._state.sandbox_chat_handler.dashboard_base_url,
+                        f"http://127.0.0.1:{v2_cli.DEFAULT_PROXY_PORT}",
+                    )
+                finally:
+                    srv_prog_zero.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

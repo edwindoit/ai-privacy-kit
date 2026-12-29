@@ -77,6 +77,11 @@ from .control_center import (
     apply_settings_custom_strip,
     is_local_only_lockdown,
 )
+from .egress import (
+    AI_PRIVACY_KIT_PUBLIC_URL_ENV,
+    normalize_public_dashboard_url,
+    resolve_dashboard_base_url,
+)
 from .keystore import MirrorKeyStore, resolve_default_keystore
 from .masked_mirror import (
     MirrorProjectEntry,
@@ -3577,6 +3582,7 @@ class SandboxBridgeHandler:
         vision_reader: LocalVisionReader | None = None,
         image_policy_mode: ImagePolicyMode | None = None,
         dashboard_port: int = DEFAULT_DASHBOARD_PORT,
+        dashboard_base_url: str | None = None,
         tee_chat_fn: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.mirrors_root = (
@@ -3612,6 +3618,15 @@ class SandboxBridgeHandler:
             parse_image_policy_mode(image_policy_mode) if image_policy_mode is not None else None
         )
         self.dashboard_port = int(dashboard_port)
+        self.dashboard_base_url: str | None = (
+            normalize_public_dashboard_url(dashboard_base_url)
+            if dashboard_base_url is not None
+            else None
+        )
+        if self.dashboard_base_url is None and env is not None:
+            env_public_url = env.get(AI_PRIVACY_KIT_PUBLIC_URL_ENV)
+            if env_public_url is not None and env_public_url != "":
+                normalize_public_dashboard_url(env_public_url)
         self.tee_chat_fn = tee_chat_fn
 
     def __call__(
@@ -3688,6 +3703,23 @@ class SandboxBridgeHandler:
         eff_which = self.which_fn or shutil.which
         eff_platform = sys.platform if self.platform_name is None else str(self.platform_name)
         eff_py = self.python_executable or sys.executable
+
+        # Eager fail-closed validation of dashboard_base_url / AI_PRIVACY_KIT_PUBLIC_URL
+        # BEFORE spawning any cloud CLI subprocess (never fail post-turn after staging).
+        try:
+            resolved_dashboard_base_url = resolve_dashboard_base_url(
+                public_url=self.dashboard_base_url,
+                dashboard_host=DEFAULT_DASHBOARD_HOST,
+                dashboard_port=self.dashboard_port,
+                env=eff_env,
+            )
+        except ContractValidationError as exc:
+            raise SandboxBridgeError(
+                str(exc),
+                http_status=400,
+                error_type="invalid_request_error",
+                error_code="invalid_public_url",
+            ) from exc
 
         if settings is not None:
             ctrl = settings
@@ -4171,7 +4203,7 @@ class SandboxBridgeHandler:
                         footer = (
                             f"\n\nReview & Apply: staged {len(staged.files)} file(s) as "
                             f"`{staged.proposal_id}` (`privacy-kit proposals review {staged.proposal_id}` "
-                            f"or http://{DEFAULT_DASHBOARD_HOST}:{self.dashboard_port}/#proposals)."
+                            f"or {resolved_dashboard_base_url}/#proposals/{staged.proposal_id})."
                         )
                         if not stream:
                             final_text += footer
@@ -4707,6 +4739,7 @@ def build_default_sandbox_chat_handler(
     keystore: MirrorKeyStore | None = None,
     keystore_dir: Path | str | None = None,
     dashboard_port: int = DEFAULT_DASHBOARD_PORT,
+    dashboard_base_url: str | None = None,
     **kwargs: Any,
 ) -> SandboxBridgeHandler:
     """Build the default `SandboxBridgeHandler` wired into `privacy-kit serve`."""
@@ -4718,6 +4751,7 @@ def build_default_sandbox_chat_handler(
         keystore=keystore,
         keystore_dir=keystore_dir,
         dashboard_port=dashboard_port,
+        dashboard_base_url=dashboard_base_url,
         **kwargs,
     )
 
@@ -4725,6 +4759,7 @@ def build_default_sandbox_chat_handler(
 __all__ = [
     "AI_PRIVACY_KIT_ANTIGRAVITY_BIN_ENV",
     "AI_PRIVACY_KIT_MCP_COMMAND_ENV",
+    "AI_PRIVACY_KIT_PUBLIC_URL_ENV",
     "SANDBOX_BRIDGE_MODELS",
     "SANDBOX_BRIDGE_SCHEMA_VERSION",
     "SANDBOX_REASONING_EFFORTS",
@@ -4740,7 +4775,9 @@ __all__ = [
     "extract_reasoning_effort",
     "is_sandbox_bridge_model",
     "list_sandbox_bridge_models",
+    "normalize_public_dashboard_url",
     "resolve_bridge_mcp_command",
+    "resolve_dashboard_base_url",
     "resolve_sandbox_bridge_model",
     "strip_airlock_model_prefix",
     "validate_custom_mcp_command",

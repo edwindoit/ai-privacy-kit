@@ -1529,6 +1529,31 @@ class SandboxCliCustomMcpCommandTests(unittest.TestCase):
             self.assertNotEqual(observed["child_home"], str(fake_home))
             self.assertEqual(observed["child_home_mode"], 0o500)
 
+    def test_build_sandbox_child_env_scrubs_public_url_and_allowed_host_headers(self) -> None:
+        from gateway.core.sandbox_cli import SCRUBBED_ENV_VARS, build_sandbox_child_env
+
+        self.assertIn("AI_PRIVACY_KIT_PUBLIC_URL", SCRUBBED_ENV_VARS)
+        self.assertIn("AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS", SCRUBBED_ENV_VARS)
+
+        dirty_env = {
+            "PATH": "/usr/bin:/bin",
+            "AI_PRIVACY_KIT_PUBLIC_URL": "https://demo-host.tailnet.example:8445",
+            "AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS": "demo-host.tailnet.example:8445,other.tailnet.example",
+            "BENIGN_VAR": "kept",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            iso_home = Path(td).resolve() / "iso_home"
+            for cli in ("claude", "codex", "antigravity"):
+                with self.subTest(cli=cli):
+                    cleaned = build_sandbox_child_env(
+                        dirty_env,
+                        cli=cli,  # type: ignore[arg-type]
+                        isolated_home=iso_home,
+                    )
+                    self.assertNotIn("AI_PRIVACY_KIT_PUBLIC_URL", cleaned)
+                    self.assertNotIn("AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS", cleaned)
+                    self.assertEqual(cleaned["BENIGN_VAR"], "kept")
+
 
 if __name__ == "__main__":
     unittest.main()

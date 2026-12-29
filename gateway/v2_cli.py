@@ -96,9 +96,12 @@ from .core.control_center import (
     is_pseudonym_encryption_available,
 )
 from .core.egress import (
+    AI_PRIVACY_KIT_PUBLIC_URL_ENV,
     SpendGuard,
     build_safe_opener,
     enforce_local_fallback_policy,
+    normalize_public_dashboard_url,
+    resolve_dashboard_base_url,
     validate_egress_url,
 )
 from .core.gliner_learner import (
@@ -287,6 +290,13 @@ def _load_control_cors_origins_env(source: Mapping[str, str]) -> tuple[str, ...]
         )
     entries = tuple(part.strip(" ") for part in raw.split(",") if part.strip(" "))
     return normalize_control_cors_origins(entries)
+
+
+def _load_public_url_env(source: Mapping[str, str]) -> str | None:
+    raw = source.get(AI_PRIVACY_KIT_PUBLIC_URL_ENV)
+    if raw is None or raw == "":
+        return None
+    return normalize_public_dashboard_url(raw)
 
 
 def _parse_float_env(raw: str | None, *, default: float, name: str) -> float:
@@ -637,6 +647,7 @@ class V2RuntimeConfig:
     allowed_host_headers: tuple[str, ...] = ()
     control_cors_allowed_origins: tuple[str, ...] = ()
     control_cors_allow_tokenless_desktop: bool = False
+    public_url: str | None = None
     token_file: Path | None = None
     token_env_var: str | None = None
     default_preset: Preset = Preset.AUTO
@@ -680,6 +691,12 @@ class V2RuntimeConfig:
         )
         if not isinstance(self.control_cors_allow_tokenless_desktop, bool):
             raise ContractValidationError("control_cors_allow_tokenless_desktop must be a bool.")
+        if self.public_url is not None:
+            object.__setattr__(
+                self,
+                "public_url",
+                normalize_public_dashboard_url(self.public_url),
+            )
         if (
             isinstance(self.mirror_auto_sync_interval_s, bool)
             or not isinstance(self.mirror_auto_sync_interval_s, (int, float))
@@ -799,6 +816,7 @@ def load_runtime_config(
         default=False,
         name="AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP",
     )
+    public_url = _load_public_url_env(source)
     token_file_raw = (source.get("AI_PRIVACY_KIT_TOKEN_FILE") or "").strip()
     token_file = Path(token_file_raw).expanduser() if token_file_raw else None
     token_env_var = (source.get("AI_PRIVACY_KIT_TOKEN_ENV") or "").strip() or None
@@ -849,6 +867,7 @@ def load_runtime_config(
         allowed_host_headers=allowed_host_headers,
         control_cors_allowed_origins=control_cors_allowed_origins,
         control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
+        public_url=public_url,
         token_file=token_file,
         token_env_var=token_env_var,
         default_preset=default_preset,
@@ -1058,6 +1077,9 @@ def build_default_proxy_server(
 
     resolved_mirrors_root = resolved_proxy_cfg.mirrors_root or cfg.mirrors_root
     resolved_proposals_dir = resolved_proxy_cfg.proposals_dir or resolve_proposals_dir()
+    eff_dashboard_port = (
+        resolved_proxy_cfg.port if resolved_proxy_cfg.port > 0 else DEFAULT_PROXY_PORT
+    )
     resolved_sandbox_handler = (
         sandbox_chat_handler
         if sandbox_chat_handler is not None
@@ -1067,7 +1089,8 @@ def build_default_proxy_server(
             settings_path=resolved_proxy_cfg.control_settings_path,
             audit_log_path=resolved_proxy_cfg.audit_ledger_path or cfg.audit_ledger_path,
             image_policy_mode=resolved_proxy_cfg.image_policy_mode,
-            dashboard_port=resolved_proxy_cfg.port,
+            dashboard_port=eff_dashboard_port,
+            dashboard_base_url=cfg.public_url,
         )
     )
     resolved_gliner_status_provider = (
@@ -1092,7 +1115,7 @@ def build_default_proxy_server(
         )
     )
 
-    return PrivacyProxyServer(
+    server = PrivacyProxyServer(
         resolved_proxy_cfg,
         router=resolved_router,
         availability=resolved_availability,
@@ -1110,6 +1133,17 @@ def build_default_proxy_server(
         desktop_permission_request_fn=desktop_permission_request_fn,
         sandbox_chat_handler=resolved_sandbox_handler,
     )
+    if sandbox_chat_handler is None:
+        eff_port = server.port if server.port > 0 else DEFAULT_PROXY_PORT
+        resolved_sandbox_handler.dashboard_port = eff_port
+        resolved_sandbox_handler.dashboard_base_url = resolve_dashboard_base_url(
+            public_url=cfg.public_url,
+            allowed_host_headers=resolved_proxy_cfg.allowed_host_headers,
+            dashboard_host=server.host,
+            dashboard_port=eff_port,
+            env={},
+        )
+    return server
 
 
 def _read_bounded_regular_file(
@@ -1630,6 +1664,16 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         help=(
             "Opt-in exact reverse-proxy Host header (`host` or `host:port`, e.g. for Tailscale Serve; "
             "repeatable; defaults to AI_PRIVACY_KIT_ALLOWED_HOST_HEADERS or empty/loopback-only)."
+        ),
+    )
+    sv.add_argument(
+        "--public-url",
+        default=None,
+        dest="public_url",
+        help=(
+            "Optional public dashboard base URL (http:// or https://, e.g. for Tailscale Serve "
+            "or reverse proxy; defaults to AI_PRIVACY_KIT_PUBLIC_URL, first non-loopback "
+            "--allowed-host over https, or local loopback)."
         ),
     )
     sv.add_argument(
@@ -2322,6 +2366,15 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         ),
     )
     svc_install.add_argument(
+        "--public-url",
+        default=None,
+        dest="public_url",
+        help=(
+            "Optional public dashboard base URL (http:// or https://, e.g. for Tailscale Serve "
+            "or reverse proxy; defaults to AI_PRIVACY_KIT_PUBLIC_URL or omitted)."
+        ),
+    )
+    svc_install.add_argument(
         "--control-cors-origin",
         action="append",
         default=None,
@@ -2606,6 +2659,12 @@ def _run_serve(args: argparse.Namespace) -> int:
         if cli_allowed_hosts is not None
         else base_cfg.allowed_host_headers
     )
+    cli_public_url = getattr(args, "public_url", None)
+    public_url = (
+        normalize_public_dashboard_url(cli_public_url)
+        if cli_public_url is not None
+        else base_cfg.public_url
+    )
     cli_cors_origins = getattr(args, "control_cors_origins", None)
     control_cors_origins = (
         tuple(cli_cors_origins)
@@ -2665,6 +2724,7 @@ def _run_serve(args: argparse.Namespace) -> int:
         allowed_host_headers=proxy_cfg.allowed_host_headers,
         control_cors_allowed_origins=proxy_cfg.control_cors_allowed_origins,
         control_cors_allow_tokenless_desktop=proxy_cfg.control_cors_allow_tokenless_desktop,
+        public_url=public_url,
         token_file=token_file,
         token_env_var=token_env,
         default_preset=preset,
@@ -2684,6 +2744,8 @@ def _run_serve(args: argparse.Namespace) -> int:
         "bind_mode": server.bind_mode,
         "auth_required": server.auth_required,
         "allowed_host_headers": list(proxy_cfg.allowed_host_headers),
+        "public_url": runtime_cfg.public_url,
+        "dashboard_base_url": server._state.sandbox_chat_handler.dashboard_base_url,
         "control_cors_allowed_origins": list(proxy_cfg.control_cors_allowed_origins),
         "control_cors_allow_tokenless_desktop": proxy_cfg.control_cors_allow_tokenless_desktop,
         "local_available": server._state.availability.local_available,
@@ -6219,6 +6281,12 @@ def _run_service(args: argparse.Namespace) -> int:
                 name="AI_PRIVACY_KIT_CONTROL_CORS_TOKENLESS_DESKTOP",
             )
         )
+        cli_public_url = getattr(args, "public_url", None)
+        public_url = (
+            normalize_public_dashboard_url(cli_public_url)
+            if cli_public_url is not None
+            else _load_public_url_env(os.environ)
+        )
         res = install_background_service(
             host=str(getattr(args, "host", DEFAULT_PROXY_HOST)),
             port=int(getattr(args, "port", DEFAULT_PROXY_PORT)),
@@ -6226,6 +6294,7 @@ def _run_service(args: argparse.Namespace) -> int:
             allowed_host_headers=allowed_host_headers,
             control_cors_allowed_origins=control_cors_origins,
             control_cors_allow_tokenless_desktop=control_cors_allow_tokenless_desktop,
+            public_url=public_url,
             mcp_command=getattr(args, "mcp_command", None),
         )
         if as_json:

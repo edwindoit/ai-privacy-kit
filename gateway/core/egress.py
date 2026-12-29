@@ -5,6 +5,8 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import os
+import re
 import socket
 import threading
 import urllib.error
@@ -31,6 +33,15 @@ from .contracts import (
 )
 
 DEFAULT_HTTP_TIMEOUT_S = 30.0
+AI_PRIVACY_KIT_PUBLIC_URL_ENV = "AI_PRIVACY_KIT_PUBLIC_URL"
+
+_DEFAULT_DASHBOARD_HOST = "127.0.0.1"
+_DEFAULT_DASHBOARD_PORT = 8787
+_MAX_PUBLIC_DASHBOARD_URL_LEN = 512
+_PUBLIC_URL_HOST_NAME_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+_PUBLIC_URL_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._~-]+$")
 
 _TAILSCALE_CGNAT_V4 = ipaddress.ip_network("100.64.0.0/10")
 _TAILSCALE_ULA_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
@@ -851,3 +862,250 @@ def post_local_json(
         return parse_strict_json(raw)
     except ValueError as exc:
         raise VaultClientError(f"Invalid strict JSON from local endpoint: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Public Dashboard URL Validation & Resolution (fail-closed, stdlib-only)
+# ---------------------------------------------------------------------------
+
+
+def _parse_host_port_strict(netloc: str, *, field_label: str) -> tuple[str, int | None, bool]:
+    """Strictly parse `host[:port]` (IPv4, bracketed IPv6, or hostname) without userinfo/paths.
+
+    Returns `(canonical_host_rendered, port_or_none, is_loopback)`.
+    """
+    if not isinstance(netloc, str) or not netloc:
+        raise ContractValidationError(f"{field_label} must contain a non-empty host.")
+    if not netloc.isascii() or any(ord(ch) <= 32 or ord(ch) == 127 or ch.isspace() for ch in netloc):
+        raise ContractValidationError(
+            f"{field_label} must contain only printable ASCII characters without whitespace or control chars."
+        )
+    if any(ch in netloc for ch in ("@", "/", "\\", "?", "#", "*", ",", ";", "'", '"', "%")):
+        raise ContractValidationError(
+            f"{field_label} contains forbidden characters: {netloc!r}."
+        )
+
+    port: int | None = None
+    if netloc.startswith("["):
+        end_idx = netloc.find("]")
+        if end_idx <= 1:
+            raise ContractValidationError(f"Malformed IPv6 host in {field_label}: {netloc!r}.")
+        host_part = netloc[1:end_idx]
+        remainder = netloc[end_idx + 1 :]
+        try:
+            ipv6 = ipaddress.IPv6Address(host_part)
+        except ValueError as exc:
+            raise ContractValidationError(f"Invalid IPv6 address in {field_label}: {netloc!r}.") from exc
+        if ipv6.is_unspecified:
+            raise ContractValidationError(
+                f"Unspecified IPv6 address is not allowed in {field_label}: {netloc!r}."
+            )
+        if remainder:
+            if not remainder.startswith(":"):
+                raise ContractValidationError(f"Invalid port syntax in {field_label}: {netloc!r}.")
+            port_str = remainder[1:]
+            if not port_str or not port_str.isdigit() or port_str.startswith("0"):
+                raise ContractValidationError(f"Invalid port in {field_label}: {netloc!r}.")
+            port = int(port_str)
+            if port < 1 or port > 65535:
+                raise ContractValidationError(
+                    f"Port out of range (1..65535) in {field_label}: {netloc!r}."
+                )
+        return f"[{ipv6.compressed}]", port, bool(ipv6.is_loopback)
+
+    if "[" in netloc or "]" in netloc:
+        raise ContractValidationError(f"Malformed brackets in {field_label}: {netloc!r}.")
+    if netloc.count(":") > 1:
+        raise ContractValidationError(
+            f"Unbracketed IPv6 or extra colon in {field_label}: {netloc!r}."
+        )
+    if ":" in netloc:
+        host_part, port_str = netloc.split(":", 1)
+        if not port_str or not port_str.isdigit() or port_str.startswith("0"):
+            raise ContractValidationError(f"Invalid port in {field_label}: {netloc!r}.")
+        port = int(port_str)
+        if port < 1 or port > 65535:
+            raise ContractValidationError(
+                f"Port out of range (1..65535) in {field_label}: {netloc!r}."
+            )
+    else:
+        host_part = netloc
+
+    norm_host = host_part.lower()
+    if not norm_host or len(norm_host) > 253:
+        raise ContractValidationError(f"Invalid hostname in {field_label}: {netloc!r}.")
+
+    try:
+        ipv4 = ipaddress.IPv4Address(norm_host)
+    except ValueError:
+        ipv4 = None
+
+    if ipv4 is not None:
+        if ipv4.is_unspecified:
+            raise ContractValidationError(
+                f"Unspecified IPv4 address is not allowed in {field_label}: {netloc!r}."
+            )
+        return str(ipv4), port, bool(ipv4.is_loopback)
+
+    labels = norm_host.split(".")
+    if all(lbl.isdigit() for lbl in labels):
+        raise ContractValidationError(f"Invalid IPv4 address in {field_label}: {netloc!r}.")
+    if not _PUBLIC_URL_HOST_NAME_RE.fullmatch(norm_host):
+        raise ContractValidationError(f"Invalid hostname in {field_label}: {netloc!r}.")
+
+    is_loopback = norm_host == "localhost" or norm_host.endswith(".localhost")
+    return norm_host, port, is_loopback
+
+
+def normalize_public_dashboard_url(raw_url: str) -> str:
+    """Strictly validate and normalize a public dashboard base URL (fail-closed).
+
+    Accepts ONLY `http://` or `https://` URLs with a valid hostname/IP, optional valid port,
+    and optional clean path whose non-empty segments strictly match `^[A-Za-z0-9._~-]+$`
+    (no userinfo/credentials, no query string, no fragment, no percent-encoding, no HTML/
+    Markdown/shell metacharacters, no control chars or whitespace, no `.` or `..` segments).
+    Strips trailing `/`. Raises `ContractValidationError` on any invalid value.
+    """
+    if not isinstance(raw_url, str) or not raw_url:
+        raise ContractValidationError("Public dashboard URL must be a non-empty string.")
+    if len(raw_url) > _MAX_PUBLIC_DASHBOARD_URL_LEN:
+        raise ContractValidationError(
+            f"Public dashboard URL exceeds maximum length of {_MAX_PUBLIC_DASHBOARD_URL_LEN} characters."
+        )
+    if not raw_url.isascii() or any(ord(ch) <= 32 or ord(ch) == 127 or ch.isspace() for ch in raw_url):
+        raise ContractValidationError(
+            "Public dashboard URL must contain only printable ASCII characters without whitespace or control chars."
+        )
+    if "\\" in raw_url:
+        raise ContractValidationError(
+            f"Public dashboard URL must not contain backslashes: {raw_url!r}."
+        )
+    if "?" in raw_url or "#" in raw_url:
+        raise ContractValidationError(
+            f"Public dashboard URL must not include a query string or fragment: {raw_url!r}."
+        )
+    if "%" in raw_url:
+        raise ContractValidationError(
+            f"Public dashboard URL must not contain percent-encoded sequences: {raw_url!r}."
+        )
+
+    lower = raw_url.lower()
+    if not (lower.startswith("http://") or lower.startswith("https://")):
+        raise ContractValidationError(
+            f"Public dashboard URL must use http:// or https:// scheme: {raw_url!r}."
+        )
+
+    parsed = urllib.parse.urlsplit(raw_url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ContractValidationError(
+            f"Public dashboard URL scheme must be http or https: {raw_url!r}."
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ContractValidationError(
+            f"Public dashboard URL must not include credentials or userinfo: {raw_url!r}."
+        )
+    if parsed.query or parsed.fragment:
+        raise ContractValidationError(
+            f"Public dashboard URL must not include a query string or fragment: {raw_url!r}."
+        )
+    if not parsed.netloc:
+        raise ContractValidationError(
+            f"Public dashboard URL must include a valid hostname: {raw_url!r}."
+        )
+
+    host_rendered, port, _is_loopback = _parse_host_port_strict(
+        parsed.netloc, field_label="public dashboard URL"
+    )
+
+    path = parsed.path
+    if path:
+        if "//" in path:
+            raise ContractValidationError(
+                f"Public dashboard URL path must not contain empty segments: {raw_url!r}."
+            )
+        for seg in path.split("/"):
+            if not seg:
+                continue
+            if seg in (".", ".."):
+                raise ContractValidationError(
+                    f"Public dashboard URL path must not contain '.' or '..' segments: {raw_url!r}."
+                )
+            if not _PUBLIC_URL_PATH_SEGMENT_RE.fullmatch(seg):
+                raise ContractValidationError(
+                    f"Public dashboard URL path segment contains disallowed characters: {raw_url!r}."
+                )
+
+    clean_path = path.rstrip("/")
+    netloc_canon = f"{host_rendered}:{port}" if port is not None else host_rendered
+    return f"{scheme}://{netloc_canon}{clean_path}"
+
+
+def resolve_dashboard_base_url(
+    *,
+    public_url: str | None = None,
+    allowed_host_headers: Sequence[str] = (),
+    dashboard_host: str = _DEFAULT_DASHBOARD_HOST,
+    dashboard_port: int = _DEFAULT_DASHBOARD_PORT,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the reachable dashboard base URL with strict fail-closed validation.
+
+    Precedence:
+    1. Explicit `public_url` (validated via `normalize_public_dashboard_url`).
+    2. `AI_PRIVACY_KIT_PUBLIC_URL` from `env` (or `os.environ`) if set and non-empty.
+    3. First non-loopback host in `allowed_host_headers` as `https://<host[:port]>`,
+       preferring the first entry with an explicit port if present.
+    4. Loopback default `http://<dashboard_host>:<dashboard_port>`.
+    """
+    if public_url is not None:
+        return normalize_public_dashboard_url(public_url)
+
+    source: Mapping[str, str] = os.environ if env is None else env
+    env_public = source.get(AI_PRIVACY_KIT_PUBLIC_URL_ENV)
+    if env_public is not None and env_public != "":
+        return normalize_public_dashboard_url(env_public)
+
+    if isinstance(allowed_host_headers, (str, bytes)):
+        raise ContractValidationError(
+            "allowed_host_headers must be a sequence of host[:port] strings."
+        )
+    first_with_port: str | None = None
+    first_without_port: str | None = None
+    for raw_entry in allowed_host_headers:
+        if not isinstance(raw_entry, str) or not raw_entry:
+            raise ContractValidationError("Allowed host header must be a non-empty string.")
+        if "://" in raw_entry:
+            raise ContractValidationError(
+                f"Allowed host header must not include a URL scheme: {raw_entry!r}."
+            )
+        host_rendered, port, is_loopback = _parse_host_port_strict(
+            raw_entry, field_label="allowed host header"
+        )
+        if is_loopback:
+            continue
+        candidate = f"{host_rendered}:{port}" if port is not None else host_rendered
+        if port is not None and first_with_port is None:
+            first_with_port = candidate
+        elif port is None and first_without_port is None:
+            first_without_port = candidate
+
+    chosen_host = first_with_port if first_with_port is not None else first_without_port
+    if chosen_host is not None:
+        return normalize_public_dashboard_url(f"https://{chosen_host}")
+
+    if isinstance(dashboard_port, bool) or not isinstance(dashboard_port, int):
+        raise ContractValidationError(
+            f"dashboard_port must be an integer, got {dashboard_port!r}."
+        )
+    if dashboard_port < 1 or dashboard_port > 65535:
+        raise ContractValidationError(
+            f"dashboard_port must be between 1 and 65535, got {dashboard_port}."
+        )
+    if not isinstance(dashboard_host, str) or not dashboard_host:
+        raise ContractValidationError("dashboard_host must be a non-empty string.")
+    if ":" in dashboard_host and not dashboard_host.startswith("["):
+        host_for_url = f"[{dashboard_host}]"
+    else:
+        host_for_url = dashboard_host
+    return normalize_public_dashboard_url(f"http://{host_for_url}:{dashboard_port}")
