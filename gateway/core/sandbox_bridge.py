@@ -3598,7 +3598,7 @@ _UNTRUSTED_REVIEW_APPLY_LINE_RE = re.compile(
 )
 _UNTRUSTED_REVIEW_APPLY_INLINE_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])Review[ \t]*&[ \t]*Apply"
-    r"(?=[ \t]*(?::[ \t]*staged\b|\([ \t]*(?:blocked|stopped|conflict)\b|[ \t]+(?:blocked|stopped|conflict)[ \t]+for\b))"
+    r"(?=(?:[ \t]*(?::[ \t]*staged\b|\([ \t]*(?:blocked|stopped|conflict)\b)|[ \t]+(?:blocked|stopped|conflict)[ \t]+for\b))"
 )
 _UNTRUSTED_SEALED_COMMENT_MARKER_RE = re.compile(
     r"(?i)<!--[ \t]*PRIVACY_SHIELD_SEALED_TEE_(START|END)[ \t]*-->"
@@ -3610,10 +3610,10 @@ _UNTRUSTED_SEALED_BARE_MARKER_RE = re.compile(
     r"(?i)PRIVACY_SHIELD_SEALED_TEE_(START|END)"
 )
 _UNTRUSTED_SEALED_CLOUD_HEADING_RE = re.compile(
-    r"(?i)#+[ \t]+(?:🔒[ \t]*)?Private[ \t]+Cloud[ \t]+AI[ \t]+\([ \t]*Sealed\b"
+    r"(?i)(?<!#)#+[ \t]+(?:🔒[ \t]*)?Private[ \t]+Cloud[ \t]+AI[ \t]+\([ \t]*Sealed\b"
 )
 _UNTRUSTED_SEALED_HOST_REVIEW_HEADING_RE = re.compile(
-    r"(?i)#+[ \t]+(?:🔒[ \t]*)?Private[ \t]+Host[ \t]+Review[ \t]+Details\b"
+    r"(?i)(?<!#)#+[ \t]+(?:🔒[ \t]*)?Private[ \t]+Host[ \t]+Review[ \t]+Details\b"
 )
 _UNTRUSTED_SEALED_CLOUD_CONT_HASH0_RE = re.compile(
     r"(?i)\A([ \t]+(?:🔒[ \t]*)?)Private[ \t]+Cloud[ \t]+AI[ \t]+\([ \t]*Sealed\b"
@@ -3644,6 +3644,9 @@ _UNTRUSTED_SEALED_LEGACY_CLOSE_TAIL_RE = re.compile(
 )
 _UNTRUSTED_SEALED_LEGACY_DOT_CONT_RE = re.compile(
     r"\A([ \t]*)·(?=[ \t]*\*)"
+)
+_UNTRUSTED_SEALED_LEGACY_STAR_CONT_RE = re.compile(
+    r"\A([ \t]*)\*"
 )
 _DEFANG_REPLACEMENT = "[model-emitted] Review and Apply"
 _DEFANG_SEALED_CLOUD_REPLACEMENT = "[model-emitted] Private Cloud AI (untrusted sealed"
@@ -3743,9 +3746,10 @@ def _defang_untrusted_line(
     out = line
 
     # 1. Defang untrusted `Review & Apply` markers.
-    if at_line_start:
-        out = _UNTRUSTED_REVIEW_APPLY_LINE_RE.sub(rf"\1{_DEFANG_REPLACEMENT}", out)
-    out = _UNTRUSTED_REVIEW_APPLY_INLINE_RE.sub(_DEFANG_REPLACEMENT, out)
+    if "&" in out:
+        if at_line_start:
+            out = _UNTRUSTED_REVIEW_APPLY_LINE_RE.sub(rf"\1{_DEFANG_REPLACEMENT}", out)
+        out = _UNTRUSTED_REVIEW_APPLY_INLINE_RE.sub(_DEFANG_REPLACEMENT, out)
 
     # 2. Defang untrusted `SEALED_TEE_START_MARKER` / `SEALED_TEE_END_MARKER` (comment and bare forms).
     if "privacy_shield_sealed_tee_" in out.lower():
@@ -3793,7 +3797,7 @@ def _defang_untrusted_line(
         elif heading_state == "hash_pca_ws":
             out = _UNTRUSTED_SEALED_CLOUD_CONT_PCA_RE.sub(r"\1(untrusted sealed", out)
 
-        if "#" in out:
+        if "#" in out and "private" in out.lower():
             out = _UNTRUSTED_SEALED_CLOUD_HEADING_RE.sub(_DEFANG_SEALED_CLOUD_REPLACEMENT, out)
             out = _UNTRUSTED_SEALED_HOST_REVIEW_HEADING_RE.sub(_DEFANG_SEALED_HOST_REVIEW_REPLACEMENT, out)
 
@@ -3803,6 +3807,8 @@ def _defang_untrusted_line(
                 out = out[:close_paren] + ") [model-emitted]" + out[close_paren + 3 :]
         elif legacy_state == "after_bold":
             out = _UNTRUSTED_SEALED_LEGACY_DOT_CONT_RE.sub(r"\1-", out)
+        elif legacy_state == "after_dot":
+            out = _UNTRUSTED_SEALED_LEGACY_STAR_CONT_RE.sub(r"\1[model-emitted] ", out)
 
         out = _defang_legacy_direct_headers(out)
 
@@ -3846,25 +3852,29 @@ def _defang_untrusted_proposal_markers(
     return "".join(out_parts)
 
 
-def _is_ws_separated_prefix(rem: str, tokens: tuple[tuple[str, bool], ...]) -> bool:
-    """Return True iff `rem` (already lowercased, non-empty) is a prefix of `tokens`."""
-    if not rem:
+def _is_ws_separated_prefix(
+    text_low: str,
+    tokens: tuple[tuple[str, bool], ...],
+    start: int = 0,
+) -> bool:
+    """Return True iff `text_low[start:]` (already lowercased) is a prefix of `tokens`."""
+    n = len(text_low)
+    if start >= n:
         return True
-    p = 0
-    n = len(rem)
+    p = start
     for idx, (lit, req_ws) in enumerate(tokens):
         if idx > 0:
             ws_start = p
-            while p < n and rem[p] in (" ", "\t"):
+            while p < n and text_low[p] in (" ", "\t"):
                 p += 1
             if p == n:
                 return (p > ws_start) if req_ws else True
             if req_ws and p == ws_start:
                 return False
-        seg = rem[p:]
-        if len(seg) < len(lit):
-            return lit.startswith(seg)
-        if not seg.startswith(lit):
+        rem_len = n - p
+        if rem_len < len(lit):
+            return lit.startswith(text_low[p:])
+        if not text_low.startswith(lit, p):
             return False
         p += len(lit)
         if p == n:
@@ -3872,11 +3882,11 @@ def _is_ws_separated_prefix(rem: str, tokens: tuple[tuple[str, bool], ...]) -> b
     return False
 
 
-def _is_prefix_of_sealed_heading_body(rem_low: str) -> bool:
-    """Return True iff `rem_low` can still complete a spoofed sealed visible heading."""
-    return _is_ws_separated_prefix(rem_low, _SEALED_CLOUD_HEADING_TOKENS) or _is_ws_separated_prefix(
-        rem_low, _SEALED_HOST_REVIEW_HEADING_TOKENS
-    )
+def _is_prefix_of_sealed_heading_body(text_low: str, start: int = 0) -> bool:
+    """Return True iff `text_low[start:]` can still complete a spoofed sealed visible heading."""
+    return _is_ws_separated_prefix(
+        text_low, _SEALED_CLOUD_HEADING_TOKENS, start
+    ) or _is_ws_separated_prefix(text_low, _SEALED_HOST_REVIEW_HEADING_TOKENS, start)
 
 
 def _heading_body_holdback_pos(
@@ -3890,7 +3900,7 @@ def _heading_body_holdback_pos(
     n = len(tail)
     if p == n:
         return full_hold_from if (n - full_hold_from) <= _MAX_DEFANG_HOLDBACK_CHARS else None
-    if not _is_prefix_of_sealed_heading_body(tail_low[p:]):
+    if not _is_prefix_of_sealed_heading_body(tail_low, p):
         return None
     if (n - full_hold_from) <= _MAX_DEFANG_HOLDBACK_CHARS:
         return full_hold_from
@@ -3902,7 +3912,7 @@ def _heading_body_holdback_pos(
             while q < n and tail[q] in (" ", "\t"):
                 q += 1
             if q < n and (n - q) <= _MAX_DEFANG_HOLDBACK_CHARS and _is_ws_separated_prefix(
-                tail_low[q:], _SEALED_PCA_CONT_TOKENS
+                tail_low, _SEALED_PCA_CONT_TOKENS, q
             ):
                 return q
     return None
@@ -4001,6 +4011,16 @@ def _advance_legacy_state(state: str, text: str) -> str:
                 pos += 1
             if pos == n:
                 return "after_bold"
+            if text[pos] == "·":
+                state = "after_dot"
+                pos += 1
+            else:
+                state = "none"
+        elif state == "after_dot":
+            while pos < n and text[pos] in (" ", "\t"):
+                pos += 1
+            if pos == n:
+                return "after_dot"
             state = "none"
     return state
 
@@ -4049,7 +4069,7 @@ def _potential_marker_prefix_start(
             if p == n:
                 if n <= _MAX_DEFANG_HOLDBACK_CHARS:
                     earliest = 0
-            elif _is_ws_separated_prefix(tail_low[p:], _SEALED_PCA_CONT_TOKENS):
+            elif _is_ws_separated_prefix(tail_low, _SEALED_PCA_CONT_TOKENS, p):
                 if n <= _MAX_DEFANG_HOLDBACK_CHARS:
                     earliest = 0
                 elif (n - p) <= _MAX_DEFANG_HOLDBACK_CHARS:
@@ -4076,6 +4096,12 @@ def _potential_marker_prefix_start(
                     earliest = 0
                 elif (n - p) <= _MAX_DEFANG_HOLDBACK_CHARS:
                     earliest = min(earliest, p)
+    elif legacy_state == "after_dot":
+        p = 0
+        while p < n and tail[p] in (" ", "\t"):
+            p += 1
+        if p == n and n <= _MAX_DEFANG_HOLDBACK_CHARS:
+            earliest = 0
 
     for idx in range(n):
         if idx >= earliest:
@@ -4213,11 +4239,11 @@ def _potential_marker_prefix_start(
                             if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS:
                                 earliest = min(earliest, idx)
                         else:
-                            rem = tail_low[p:]
-                            if _is_ws_separated_prefix(rem, _SEALED_LEGACY_OPEN_TOKENS):
-                                if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS:
-                                    earliest = min(earliest, idx)
-                            else:
+                            if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS and _is_ws_separated_prefix(
+                                tail_low, _SEALED_LEGACY_OPEN_TOKENS, p
+                            ):
+                                earliest = min(earliest, idx)
+                            elif tail_low[p] == "p":
                                 open_m = _UNTRUSTED_SEALED_LEGACY_OPEN_RE.match(tail, idx)
                                 if open_m is not None:
                                     close_paren = tail.find(")", open_m.end())
@@ -4312,19 +4338,30 @@ def _scan_fenced_code_blocks(
     text: str,
     *,
     collect_outside: bool,
-) -> tuple[str, tuple[str, int] | None]:
+) -> tuple[str, tuple[str, int, int] | None]:
     """Scan Markdown fenced code blocks (backticks and tildes) in strictly linear O(N) time.
 
     Returns `(outside_text, unclosed_fence)` where `unclosed_fence` is
-    `(fence_char, fence_len)` if `text` ends inside an unclosed fence, else `None`.
+    `(fence_char, fence_len, fence_open_pos)` if `text` ends inside an unclosed fence, else `None`.
     """
     if not text:
         return "", None
     kept: list[str] = []
     in_fence_char: str | None = None
     in_fence_len = 0
+    in_fence_open_pos = -1
+    offset = 0
 
-    for line in text.splitlines():
+    for raw_line in text.splitlines(keepends=True):
+        line_start = offset
+        offset += len(raw_line)
+        if raw_line.endswith("\r\n"):
+            line = raw_line[:-2]
+        elif raw_line and raw_line[-1] in _LINE_BREAK_CHARS:
+            line = raw_line[:-1]
+        else:
+            line = raw_line
+
         stripped = line.lstrip(" \t")
         if in_fence_char is None:
             if stripped and stripped[0] in ("`", "~"):
@@ -4341,6 +4378,7 @@ def _scan_fenced_code_blocks(
                     else:
                         in_fence_char = ch
                         in_fence_len = count
+                        in_fence_open_pos = line_start + (len(line) - len(stripped))
                     continue
             if collect_outside:
                 kept.append(line)
@@ -4352,16 +4390,49 @@ def _scan_fenced_code_blocks(
                 if count >= in_fence_len and stripped[count:].strip(" \t") == "":
                     in_fence_char = None
                     in_fence_len = 0
+                    in_fence_open_pos = -1
             # Skip opening, body, and closing lines of fenced blocks.
 
-    unclosed = (in_fence_char, in_fence_len) if in_fence_char is not None else None
+    unclosed = (
+        (in_fence_char, in_fence_len, in_fence_open_pos)
+        if in_fence_char is not None
+        else None
+    )
     return ("\n".join(kept) if collect_outside else ""), unclosed
+
+
+def _find_unclosed_code_fence_with_pos(text: str) -> tuple[str, int, int] | None:
+    """Return `(fence_char, fence_len, fence_open_pos)` if `text` ends inside an unclosed fence."""
+    _, unclosed = _scan_fenced_code_blocks(text, collect_outside=False)
+    return unclosed
 
 
 def _find_unclosed_code_fence(text: str) -> tuple[str, int] | None:
     """Return `(fence_char, fence_len)` if `text` ends inside an unclosed Markdown code fence."""
-    _, unclosed = _scan_fenced_code_blocks(text, collect_outside=False)
-    return unclosed
+    unclosed = _find_unclosed_code_fence_with_pos(text)
+    if unclosed is None:
+        return None
+    return unclosed[0], unclosed[1]
+
+
+def _closing_suffix_for_unclosed_delimiters(text: str) -> str:
+    """Return LIFO closing delimiters for any unclosed HTML comment and/or Markdown code fence."""
+    unclosed_fence = _find_unclosed_code_fence_with_pos(text)
+    last_open = text.rfind("<!--")
+    last_close = text.rfind("-->")
+    has_unclosed_comment = last_open != -1 and last_close < (last_open + 4)
+
+    if unclosed_fence is None and not has_unclosed_comment:
+        return ""
+    if unclosed_fence is None:
+        return "\n-->"
+    fence_char, fence_len, fence_open_pos = unclosed_fence
+    fence_close = "\n" + (fence_char * fence_len)
+    if not has_unclosed_comment:
+        return fence_close
+    if last_open > fence_open_pos:
+        return "\n-->" + fence_close
+    return fence_close + "\n-->"
 
 
 def _strip_fenced_code_blocks(text: str) -> str:
@@ -5854,16 +5925,15 @@ class SandboxBridgeHandler:
                         privacy_headers["X-Privacy-TEE-Files"] = str(read_count)
 
             # Before appending any host section (Review & Apply footer or Sealed TEE block),
-            # close any unclosed Markdown code fence left open by untrusted Frontier output
-            # so `_strip_fenced_code_blocks` can never swallow authentic host sections.
+            # close any unclosed HTML comment and/or Markdown code fence left open by untrusted
+            # Frontier output in LIFO order so neither comment-stripping chat clients nor
+            # `_strip_fenced_code_blocks` can ever swallow authentic host sections.
             if staged is not None or sealed_block:
-                unclosed_fence = _find_unclosed_code_fence(final_text)
-                if unclosed_fence is not None:
-                    fence_char, fence_len = unclosed_fence
-                    fence_close = "\n" + (fence_char * fence_len)
-                    final_text += fence_close
+                delimiter_close = _closing_suffix_for_unclosed_delimiters(final_text)
+                if delimiter_close:
+                    final_text += delimiter_close
                     if stream:
-                        _emit_sse_text(fence_close)
+                        _emit_sse_text(delimiter_close)
 
             # Emit the authentic host Review & Apply footer strictly BEFORE any Sealed TEE section
             # so HTML-comment-stripping chat clients never lose the host footer when

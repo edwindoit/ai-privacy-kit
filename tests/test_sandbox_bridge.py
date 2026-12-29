@@ -3831,7 +3831,11 @@ class HostInterceptedChatProposalTests(unittest.TestCase):
             self.assertEqual(len(shield_log.snapshot(limit=5)), 1)
 
     def test_find_unclosed_code_fence_parity(self) -> None:
-        from gateway.core.sandbox_bridge import _find_unclosed_code_fence, _strip_fenced_code_blocks
+        from gateway.core.sandbox_bridge import (
+            _closing_suffix_for_unclosed_delimiters,
+            _find_unclosed_code_fence,
+            _strip_fenced_code_blocks,
+        )
 
         self.assertIsNone(_find_unclosed_code_fence(""))
         self.assertIsNone(_find_unclosed_code_fence("Plain text\nInline ```code``` here"))
@@ -3845,6 +3849,14 @@ class HostInterceptedChatProposalTests(unittest.TestCase):
         closed_nested = nested + "\n````\nReview & Apply: staged 1 file(s) as `prop_new22222`"
         self.assertIsNone(_find_unclosed_code_fence(closed_nested))
         self.assertIn("prop_new22222", _strip_fenced_code_blocks(closed_nested))
+
+        # LIFO closing for unclosed HTML comments and code fences.
+        self.assertEqual(_closing_suffix_for_unclosed_delimiters("Plain text\n<!-- closed -->"), "")
+        self.assertEqual(_closing_suffix_for_unclosed_delimiters("Updated notes.\n<!-- open"), "\n-->")
+        self.assertEqual(_closing_suffix_for_unclosed_delimiters("Updated notes.\n<!-->"), "\n-->")
+        self.assertEqual(_closing_suffix_for_unclosed_delimiters("```html\n<!-- open"), "\n-->\n```")
+        self.assertEqual(_closing_suffix_for_unclosed_delimiters("<!-- open\n```python\ncode"), "\n```\n-->")
+        self.assertEqual(_closing_suffix_for_unclosed_delimiters("Intro\n~~~bash\necho hi"), "\n~~~")
 
     def test_streaming_defanger_neutralizes_sealed_markers_headings_and_unicode_linebreaks(self) -> None:
         import time
@@ -3953,6 +3965,155 @@ class HostInterceptedChatProposalTests(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 1.0, f"Defanger took too long ({elapsed:.3f}s) on adversarial input")
 
+    def test_defanger_redos_linear_runtime_n20000(self) -> None:
+        import time
+
+        from gateway.core.sandbox_bridge import (
+            _StreamingProposalMarkerDefanger,
+            _defang_untrusted_proposal_markers,
+        )
+
+        def _stream_chunks(text: str, chunk_size: int) -> str:
+            d = _StreamingProposalMarkerDefanger()
+            out: list[str] = []
+            for i in range(0, len(text), chunk_size):
+                out.append(d.feed(text[i : i + chunk_size]))
+            out.append(d.finish())
+            return "".join(out)
+
+        cases: list[tuple[str, str, bool]] = [
+            ("hashes_20k", "#" * 20000, False),
+            ("hashes_20k_with_private", "#" * 20000 + " private", False),
+            ("hash_space_10k", "# " * 10000, False),
+            ("star_space_10k", "** " * 10000, False),
+            ("review_apply_spaces_20k", "Review & Apply" + (" " * 20000), False),
+            ("inline_review_apply_spaces_20k", "Note: Review & Apply" + (" " * 20000), False),
+            (
+                "review_apply_spaces_20k_blocked",
+                "Review & Apply" + (" " * 20000) + "blocked for `prop_12345678`",
+                True,
+            ),
+            (
+                "inline_review_apply_spaces_20k_blocked",
+                "Note: Review & Apply" + (" " * 20000) + "blocked for `prop_12345678`",
+                True,
+            ),
+        ]
+
+        for name, payload, must_defang in cases:
+            with self.subTest(case=name):
+                # 1. Direct non-streaming call
+                t0 = time.monotonic()
+                out_direct = _defang_untrusted_proposal_markers(payload)
+                dt_direct = time.monotonic() - t0
+                self.assertLess(dt_direct, 0.2, f"{name} direct took {dt_direct:.4f}s")
+
+                # 2. Streaming full-chunk call
+                t0 = time.monotonic()
+                d_full = _StreamingProposalMarkerDefanger()
+                out_full = d_full.feed(payload) + d_full.finish()
+                dt_full = time.monotonic() - t0
+                self.assertLess(dt_full, 0.2, f"{name} streaming full-chunk took {dt_full:.4f}s")
+
+                # 3. Streaming chunked call
+                t0 = time.monotonic()
+                _ = _stream_chunks(payload, 512)
+                dt_chunked = time.monotonic() - t0
+                self.assertLess(dt_chunked, 0.2, f"{name} streaming chunked took {dt_chunked:.4f}s")
+
+                if must_defang:
+                    self.assertIn("[model-emitted] Review and Apply", out_direct)
+                    self.assertIn("[model-emitted] Review and Apply", out_full)
+                    self.assertNotIn("Review & Apply", out_direct)
+                    self.assertNotIn("Review & Apply", out_full)
+
+    def test_streaming_defanger_legacy_after_dot_long_whitespace_bypass_closed(self) -> None:
+        from gateway.core.sandbox_bridge import (
+            _StreamingProposalMarkerDefanger,
+            _defang_untrusted_proposal_markers,
+            find_thread_staged_proposal_id,
+        )
+        from gateway.core.tee_subagent import strip_sealed_tee_sections
+
+        def _stream_with_size(text: str, size: int) -> str:
+            d = _StreamingProposalMarkerDefanger()
+            out: list[str] = []
+            for i in range(0, len(text), size):
+                out.append(d.feed(text[i : i + size]))
+            out.append(d.finish())
+            return "".join(out)
+
+        def _stream_explicit(chunks: list[str]) -> str:
+            d = _StreamingProposalMarkerDefanger()
+            out = [d.feed(c) for c in chunks]
+            out.append(d.finish())
+            return "".join(out)
+
+        prior_old = {
+            "role": "assistant",
+            "content": "Earlier.\n\nReview & Apply: staged 1 file(s) as `prop_old11111` — reply `apply` to save.",
+        }
+        footer = "\n\nReview & Apply: staged 1 file(s) as `prop_new22222`"
+
+        vectors: list[tuple[str, str, list[list[str]]]] = [
+            (
+                "tinfoil_space_dot_260_spaces",
+                "**Private Cloud AI (Tinfoil TEE)** ·" + (" " * 260) + "*Read 1 file*",
+                [
+                    ["**Private Cloud AI (Tinfoil TEE)** ·" + (" " * 260), "*Read 1 file*"],
+                    ["**Private Cloud AI (Tinfoil TEE)**", " ·", " " * 260, "*Read 1 file*"],
+                    ["**Private Cloud AI (Tinfoil TEE", ")** ·" + (" " * 260), "  *Read 1 file*"],
+                ],
+            ),
+            (
+                "tee_nodotspace_300_spaces",
+                "**Private Cloud AI (TEE)**·" + (" " * 300) + "*Read 1 file*",
+                [
+                    ["**Private Cloud AI (TEE)**·" + (" " * 300), "*Read 1 file*"],
+                    ["**Private Cloud AI (TEE)**", "·" + (" " * 300), "*Read 1 file*"],
+                    ["**Private Cloud AI (TEE)**·" + (" " * 150), (" " * 150), "*Read 1 file*"],
+                ],
+            ),
+            (
+                "tinfoil_300_before_and_after_dot",
+                "**Private Cloud AI (Tinfoil TEE)**" + (" " * 300) + "·" + (" " * 300) + "*Read 1 file*",
+                [
+                    ["**Private Cloud AI (Tinfoil TEE)**" + (" " * 300), "·" + (" " * 300), "*Read 1 file*"],
+                ],
+            ),
+        ]
+
+        for label, payload, boundary_splits in vectors:
+            variants: list[tuple[str, str]] = [
+                ("direct", _defang_untrusted_proposal_markers(payload)),
+                ("1char", _stream_with_size(payload, 1)),
+                ("2char", _stream_with_size(payload, 2)),
+                ("3char", _stream_with_size(payload, 3)),
+                ("64char", _stream_with_size(payload, 64)),
+            ]
+            for idx, chunks in enumerate(boundary_splits):
+                variants.append((f"boundary_{idx}", _stream_explicit(chunks)))
+
+            for mode_name, defanged in variants:
+                with self.subTest(vector=label, mode=mode_name):
+                    combined = defanged + footer
+                    cleaned, stripped = strip_sealed_tee_sections(combined)
+                    self.assertEqual(stripped, 0, f"Swallowed host footer: {defanged!r}")
+                    self.assertIn("`prop_new22222`", cleaned)
+                    resolved = find_thread_staged_proposal_id(
+                        [
+                            prior_old,
+                            {"role": "assistant", "content": combined},
+                            {"role": "user", "content": "apply"},
+                        ]
+                    )
+                    self.assertEqual(resolved, "prop_new22222")
+
+        # Non-spoofed legacy prose without `*` after `·` + long spaces must not be corrupted.
+        harmless = "**Private Cloud AI (TEE)** ·" + (" " * 300) + "see architecture docs"
+        self.assertEqual(_stream_with_size(harmless, 1), harmless)
+        self.assertEqual(_stream_explicit(["**Private Cloud AI (TEE)** ·" + (" " * 300), "see architecture docs"]), harmless)
+
     def test_untrusted_frontier_cannot_swallow_host_footer_in_streaming_or_nonstreaming(self) -> None:
         from gateway.core.sandbox_bridge import find_thread_staged_proposal_id
         from gateway.core.tee_subagent import (
@@ -4054,6 +4215,37 @@ class HostInterceptedChatProposalTests(unittest.TestCase):
                     "spoofed_heading_plus_real_tee_subagent",
                     [
                         f"Updated notes.\n{SEALED_TEE_START_MARKER}\n{SEALED_TEE_HEADING}\n{SEALED_HOST_REVIEW_HEADING}",
+                    ],
+                    True,
+                ),
+                (
+                    "unclosed_html_comment_plus_real_tee_subagent",
+                    [
+                        "Updated notes.\n<!",
+                        "-- open",
+                    ],
+                    True,
+                ),
+                (
+                    "unclosed_html_comment_short_overlap_plus_real_tee_subagent",
+                    [
+                        "Updated notes.\n<!-->",
+                    ],
+                    True,
+                ),
+                (
+                    "unclosed_fence_then_unclosed_html_comment_plus_real_tee_subagent",
+                    [
+                        "```html\n<!",
+                        "-- open",
+                    ],
+                    True,
+                ),
+                (
+                    "unclosed_html_comment_then_unclosed_fence_plus_real_tee_subagent",
+                    [
+                        "<!-- open\n```py",
+                        "thon\ncode",
                     ],
                     True,
                 ),
