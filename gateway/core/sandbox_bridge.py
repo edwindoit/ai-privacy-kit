@@ -4037,11 +4037,18 @@ def _potential_marker_prefix_start(
         return 0
     n = len(tail)
     earliest = n
-    if at_line_start and tail.strip(" \t") == "":
+    first_non_ws = 0
+    while first_non_ws < n and tail[first_non_ws] in (" ", "\t"):
+        first_non_ws += 1
+    if at_line_start and first_non_ws == n:
         earliest = min(earliest, 0 if n <= _MAX_DEFANG_HOLDBACK_CHARS else max(0, n - _MAX_DEFANG_HOLDBACK_CHARS))
 
     tail_low = tail.lower()
     keywords = ("blocked", "stopped", "conflict")
+    tail_win = max(0, n - _MAX_DEFANG_HOLDBACK_CHARS)
+    last_early_paren = tail.rfind(")", 0, tail_win)
+    first_win_paren = tail.find(")", tail_win)
+    first_win_paren_is_legacy_prefix: bool | None = None
 
     # Continuation holdback when a heading or legacy direct header prefix was already flushed earlier on this line.
     if heading_state != "none":
@@ -4112,7 +4119,7 @@ def _potential_marker_prefix_start(
         # 1. `Review & Apply` prefix check.
         if ch_low == "r":
             if idx == 0 or not (tail_low[idx - 1].isalnum() or tail_low[idx - 1] == "_"):
-                is_line_leading = at_line_start and tail[:idx].strip(" \t") == ""
+                is_line_leading = at_line_start and idx == first_non_ws
                 hold_from = 0 if is_line_leading else idx
                 if hold_from < earliest and (n - hold_from) <= _MAX_DEFANG_HOLDBACK_CHARS:
                     sub = tail_low[idx:]
@@ -4239,24 +4246,28 @@ def _potential_marker_prefix_start(
                             if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS:
                                 earliest = min(earliest, idx)
                         else:
-                            if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS and _is_ws_separated_prefix(
+                            if idx >= tail_win and _is_ws_separated_prefix(
                                 tail_low, _SEALED_LEGACY_OPEN_TOKENS, p
                             ):
                                 earliest = min(earliest, idx)
                             elif tail_low[p] == "p":
                                 open_m = _UNTRUSTED_SEALED_LEGACY_OPEN_RE.match(tail, idx)
                                 if open_m is not None:
-                                    close_paren = tail.find(")", open_m.end())
-                                    if close_paren == -1:
-                                        if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                                    if idx >= tail_win:
+                                        close_paren = tail.find(")", open_m.end())
+                                        if close_paren == -1:
                                             earliest = min(earliest, idx)
-                                    elif close_paren > open_m.end() and _is_legacy_close_tail_prefix(
-                                        tail[close_paren:]
-                                    ):
-                                        if (n - idx) <= _MAX_DEFANG_HOLDBACK_CHARS:
+                                        elif close_paren > open_m.end() and _is_legacy_close_tail_prefix(
+                                            tail[close_paren:]
+                                        ):
                                             earliest = min(earliest, idx)
-                                        elif (n - close_paren) <= _MAX_DEFANG_HOLDBACK_CHARS:
-                                            earliest = min(earliest, close_paren)
+                                    elif open_m.end() > last_early_paren and first_win_paren > open_m.end():
+                                        if first_win_paren_is_legacy_prefix is None:
+                                            first_win_paren_is_legacy_prefix = _is_legacy_close_tail_prefix(
+                                                tail[first_win_paren:]
+                                            )
+                                        if first_win_paren_is_legacy_prefix:
+                                            earliest = min(earliest, first_win_paren)
 
     return earliest
 
@@ -4415,24 +4426,59 @@ def _find_unclosed_code_fence(text: str) -> tuple[str, int] | None:
     return unclosed[0], unclosed[1]
 
 
-def _closing_suffix_for_unclosed_delimiters(text: str) -> str:
-    """Return LIFO closing delimiters for any unclosed HTML comment and/or Markdown code fence."""
-    unclosed_fence = _find_unclosed_code_fence_with_pos(text)
-    last_open = text.rfind("<!--")
-    last_close = text.rfind("-->")
-    has_unclosed_comment = last_open != -1 and last_close < (last_open + 4)
+def _strip_html_comments_linear(text: str) -> tuple[str, bool]:
+    """Strip closed HTML comments in strictly O(N) time and report any unclosed comment.
 
-    if unclosed_fence is None and not has_unclosed_comment:
-        return ""
-    if unclosed_fence is None:
-        return "\n-->"
-    fence_char, fence_len, fence_open_pos = unclosed_fence
-    fence_close = "\n" + (fence_char * fence_len)
-    if not has_unclosed_comment:
-        return fence_close
-    if last_open > fence_open_pos:
-        return "\n-->" + fence_close
-    return fence_close + "\n-->"
+    Matches `re.sub(r"<!--[\\s\\S]*?-->", "", text)` semantics with zero O(N^2) backtracking.
+    """
+    if not text or "<!--" not in text:
+        return text, False
+    parts: list[str] = []
+    pos = 0
+    while True:
+        open_pos = text.find("<!--", pos)
+        if open_pos == -1:
+            parts.append(text[pos:])
+            return "".join(parts), False
+        close_pos = text.find("-->", open_pos + 4)
+        if close_pos == -1:
+            parts.append(text[pos:])
+            return "".join(parts), True
+        parts.append(text[pos:open_pos])
+        pos = close_pos + 3
+
+
+def _closing_suffix_for_unclosed_delimiters(text: str) -> str:
+    """Return closing delimiters for unclosed HTML comments/fences in both raw and comment-stripped views."""
+    suffix_parts: list[str] = []
+    stripped_text, has_unclosed_comment = _strip_html_comments_linear(text)
+    if has_unclosed_comment:
+        suffix_parts.append("\n-->")
+        closed_text = text + "\n-->"
+        stripped_text, _ = _strip_html_comments_linear(closed_text)
+    else:
+        closed_text = text
+
+    raw_fence = _find_unclosed_code_fence(closed_text)
+    stripped_fence = _find_unclosed_code_fence(stripped_text)
+
+    if raw_fence is not None and stripped_fence is not None:
+        if raw_fence[0] == stripped_fence[0]:
+            suffix_parts.append("\n" + (raw_fence[0] * max(raw_fence[1], stripped_fence[1])))
+        else:
+            raw_close = raw_fence[0] * raw_fence[1]
+            stripped_close = stripped_fence[0] * stripped_fence[1]
+            suffix_parts.append(
+                f"\n<!--\n{raw_close}\n-->\n{stripped_close}\n<!--\n{stripped_close}\n-->"
+            )
+    elif raw_fence is not None:
+        raw_close = raw_fence[0] * raw_fence[1]
+        suffix_parts.append(f"\n<!--\n{raw_close}\n-->")
+    elif stripped_fence is not None:
+        stripped_close = stripped_fence[0] * stripped_fence[1]
+        suffix_parts.append(f"\n{stripped_close}\n<!--\n{stripped_close}\n-->")
+
+    return "".join(suffix_parts)
 
 
 def _strip_fenced_code_blocks(text: str) -> str:
@@ -5926,8 +5972,8 @@ class SandboxBridgeHandler:
 
             # Before appending any host section (Review & Apply footer or Sealed TEE block),
             # close any unclosed HTML comment and/or Markdown code fence left open by untrusted
-            # Frontier output in LIFO order so neither comment-stripping chat clients nor
-            # `_strip_fenced_code_blocks` can ever swallow authentic host sections.
+            # Frontier output in both raw and comment-stripped views so neither comment-stripping
+            # chat clients nor `_strip_fenced_code_blocks` can ever swallow authentic host sections.
             if staged is not None or sealed_block:
                 delimiter_close = _closing_suffix_for_unclosed_delimiters(final_text)
                 if delimiter_close:

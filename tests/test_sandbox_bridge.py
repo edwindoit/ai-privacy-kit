@@ -3850,12 +3850,15 @@ class HostInterceptedChatProposalTests(unittest.TestCase):
         self.assertIsNone(_find_unclosed_code_fence(closed_nested))
         self.assertIn("prop_new22222", _strip_fenced_code_blocks(closed_nested))
 
-        # LIFO closing for unclosed HTML comments and code fences.
+        # Dual-view closing for unclosed HTML comments and code fences.
         self.assertEqual(_closing_suffix_for_unclosed_delimiters("Plain text\n<!-- closed -->"), "")
         self.assertEqual(_closing_suffix_for_unclosed_delimiters("Updated notes.\n<!-- open"), "\n-->")
         self.assertEqual(_closing_suffix_for_unclosed_delimiters("Updated notes.\n<!-->"), "\n-->")
         self.assertEqual(_closing_suffix_for_unclosed_delimiters("```html\n<!-- open"), "\n-->\n```")
-        self.assertEqual(_closing_suffix_for_unclosed_delimiters("<!-- open\n```python\ncode"), "\n```\n-->")
+        self.assertEqual(
+            _closing_suffix_for_unclosed_delimiters("<!-- open\n```python\ncode"),
+            "\n-->\n<!--\n```\n-->",
+        )
         self.assertEqual(_closing_suffix_for_unclosed_delimiters("Intro\n~~~bash\necho hi"), "\n~~~")
 
     def test_streaming_defanger_neutralizes_sealed_markers_headings_and_unicode_linebreaks(self) -> None:
@@ -3998,6 +4001,21 @@ class HostInterceptedChatProposalTests(unittest.TestCase):
                 "Note: Review & Apply" + (" " * 20000) + "blocked for `prop_12345678`",
                 True,
             ),
+            (
+                "legacy_open_1000_close_spaces_20k",
+                "**Private Cloud AI (" * 1000 + ")**" + (" " * 20000),
+                False,
+            ),
+            (
+                "legacy_open_1000_close_spaces_100",
+                "**Private Cloud AI (" * 1000 + ")**" + (" " * 100),
+                False,
+            ),
+            (
+                "space_r_20k",
+                " r" * 20000,
+                False,
+            ),
         ]
 
         for name, payload, must_defang in cases:
@@ -4026,6 +4044,145 @@ class HostInterceptedChatProposalTests(unittest.TestCase):
                     self.assertIn("[model-emitted] Review and Apply", out_full)
                     self.assertNotIn("Review & Apply", out_direct)
                     self.assertNotIn("Review & Apply", out_full)
+
+        # Verify linear scaling (N=20k vs N=40k, ~2x rather than quadratic ~4x) on streaming feed().
+        def _bench_feed(payload: str) -> float:
+            samples: list[float] = []
+            for _ in range(3):
+                d = _StreamingProposalMarkerDefanger()
+                t0 = time.perf_counter()
+                _ = d.feed(payload)
+                _ = d.finish()
+                samples.append(time.perf_counter() - t0)
+            return min(samples)
+
+        scaling_pairs = [
+            (
+                "legacy_open_close_spaces",
+                "**Private Cloud AI (" * 1000 + ")**" + (" " * 20000),
+                "**Private Cloud AI (" * 2000 + ")**" + (" " * 40000),
+            ),
+            (
+                "space_r",
+                " r" * 20000,
+                " r" * 40000,
+            ),
+        ]
+        for label, p20k, p40k in scaling_pairs:
+            with self.subTest(scaling=label):
+                t20 = _bench_feed(p20k)
+                t40 = _bench_feed(p40k)
+                self.assertLess(t20, 0.2, f"{label} N=20k took {t20:.4f}s")
+                self.assertLess(t40, 0.2, f"{label} N=40k took {t40:.4f}s")
+                ratio = t40 / max(t20, 1e-6)
+                self.assertLess(
+                    ratio,
+                    3.2,
+                    f"{label} scaled non-linearly: N=20k={t20:.5f}s, N=40k={t40:.5f}s, ratio={ratio:.2f}x",
+                )
+
+    def test_dual_view_delimiter_closure_adversarial_matrix_and_linear_comments(self) -> None:
+        import time
+
+        from gateway.core.sandbox_bridge import (
+            _StreamingProposalMarkerDefanger,
+            _closing_suffix_for_unclosed_delimiters,
+            _defang_untrusted_proposal_markers,
+            _find_unclosed_code_fence,
+            _strip_html_comments_linear,
+            find_thread_staged_proposal_id,
+        )
+        from gateway.core.tee_subagent import (
+            SEALED_TEE_END_MARKER,
+            SEALED_TEE_HEADING,
+            SEALED_TEE_START_MARKER,
+        )
+
+        prior_old = {
+            "role": "assistant",
+            "content": "Earlier.\n\nReview & Apply: staged 1 file(s) as `prop_old11111` — reply `apply` to save.",
+        }
+        footer = "\n\nReview & Apply: staged 1 file(s) as `prop_new22222` — reply `apply` to save."
+        sealed_block = (
+            f"\n\n---\n\n{SEALED_TEE_START_MARKER}\n{SEALED_TEE_HEADING}\n"
+            f"Private result.\n{SEALED_TEE_END_MARKER}"
+        )
+
+        payloads: list[tuple[str, str]] = [
+            ("comment_wrapped_backtick", "<!--\n```\n-->"),
+            ("comment_wrapped_tilde", "<!--\n~~~\n-->"),
+            ("backtick_then_unclosed_comment_then_backtick", "```html\n<!--\n```"),
+            ("comment_wrapped_backtick_then_backtick", "<!--\n```\n-->\n```"),
+            ("comment_wrapped_tilde_then_tilde", "<!--\n~~~\n-->\n~~~"),
+            ("backtick_then_comment_wrapped_tilde", "```\n<!--\n~~~\n-->"),
+            ("tilde_then_comment_wrapped_backtick", "~~~\n<!--\n```\n-->"),
+            ("comment_wrapped_backtick_then_tilde", "<!--\n```\n-->\n~~~"),
+            ("comment_wrapped_tilde_then_backtick", "<!--\n~~~\n-->\n```"),
+            ("unclosed_comment", "Updated notes.\n<!-- open"),
+            ("short_overlap_unclosed_comment", "Updated notes.\n<!-->"),
+            ("backtick_then_unclosed_comment", "```html\n<!-- open"),
+            ("unclosed_comment_then_backtick", "<!-- open\n```python\ncode"),
+            ("many_unclosed_comments_20k", "<!--" * 20000),
+        ]
+
+        for name, payload in payloads:
+            for mode in ("non_streaming", "streaming"):
+                with self.subTest(payload=name, mode=mode):
+                    t0 = time.perf_counter()
+                    if mode == "non_streaming":
+                        defanged = _defang_untrusted_proposal_markers(payload)
+                    else:
+                        d = _StreamingProposalMarkerDefanger()
+                        chunk_size = 4096 if len(payload) > 1000 else 1
+                        parts = [d.feed(payload[i : i + chunk_size]) for i in range(0, len(payload), chunk_size)]
+                        parts.append(d.finish())
+                        defanged = "".join(parts)
+                    suffix = _closing_suffix_for_unclosed_delimiters(defanged)
+                    dt = time.perf_counter() - t0
+                    self.assertLess(dt, 0.2, f"{name} ({mode}) took {dt:.4f}s")
+
+                    full_text = defanged + suffix + footer + sealed_block
+                    comment_stripped = re.sub(r"<!--[\s\S]*?-->", "", full_text)
+
+                    # Raw view: zero unclosed fences and zero unclosed HTML comments.
+                    self.assertIsNone(
+                        _find_unclosed_code_fence(full_text),
+                        f"Unclosed raw fence for {name} ({mode}): {full_text[-200:]!r}",
+                    )
+                    _, raw_has_unclosed_comment = _strip_html_comments_linear(full_text)
+                    self.assertFalse(
+                        raw_has_unclosed_comment,
+                        f"Unclosed raw HTML comment for {name} ({mode})",
+                    )
+
+                    # Comment-stripped view: zero unclosed fences and zero unclosed HTML comments.
+                    self.assertIsNone(
+                        _find_unclosed_code_fence(comment_stripped),
+                        f"Unclosed stripped fence for {name} ({mode}): {comment_stripped[-200:]!r}",
+                    )
+                    _, stripped_has_unclosed_comment = _strip_html_comments_linear(comment_stripped)
+                    self.assertFalse(
+                        stripped_has_unclosed_comment,
+                        f"Unclosed stripped HTML comment for {name} ({mode})",
+                    )
+
+                    # Proposal resolution succeeds in BOTH raw and comment-stripped histories.
+                    for strip_comments, history_text in (
+                        (False, full_text),
+                        (True, comment_stripped),
+                    ):
+                        resolved = find_thread_staged_proposal_id(
+                            [
+                                prior_old,
+                                {"role": "assistant", "content": history_text},
+                                {"role": "user", "content": "apply"},
+                            ]
+                        )
+                        self.assertEqual(
+                            resolved,
+                            "prop_new22222",
+                            f"Failed resolution for {name} ({mode}, strip_comments={strip_comments})",
+                        )
 
     def test_streaming_defanger_legacy_after_dot_long_whitespace_bypass_closed(self) -> None:
         from gateway.core.sandbox_bridge import (
@@ -4115,7 +4272,11 @@ class HostInterceptedChatProposalTests(unittest.TestCase):
         self.assertEqual(_stream_explicit(["**Private Cloud AI (TEE)** ·" + (" " * 300), "see architecture docs"]), harmless)
 
     def test_untrusted_frontier_cannot_swallow_host_footer_in_streaming_or_nonstreaming(self) -> None:
-        from gateway.core.sandbox_bridge import find_thread_staged_proposal_id
+        from gateway.core.sandbox_bridge import (
+            _find_unclosed_code_fence,
+            _strip_html_comments_linear,
+            find_thread_staged_proposal_id,
+        )
         from gateway.core.tee_subagent import (
             SEALED_HOST_REVIEW_HEADING,
             SEALED_TEE_END_MARKER,
@@ -4249,6 +4410,78 @@ class HostInterceptedChatProposalTests(unittest.TestCase):
                     ],
                     True,
                 ),
+                (
+                    "comment_wrapped_backtick_fence_plus_real_tee_subagent",
+                    [
+                        "<!--\n``",
+                        "`\n-->",
+                    ],
+                    True,
+                ),
+                (
+                    "comment_wrapped_tilde_fence_plus_real_tee_subagent",
+                    [
+                        "<!--\n~~",
+                        "~\n-->",
+                    ],
+                    True,
+                ),
+                (
+                    "backtick_then_unclosed_comment_then_backtick_plus_real_tee_subagent",
+                    [
+                        "```html\n<!--\n",
+                        "```",
+                    ],
+                    True,
+                ),
+                (
+                    "comment_wrapped_backtick_then_backtick_plus_real_tee_subagent",
+                    [
+                        "<!--\n```\n-->\n",
+                        "```",
+                    ],
+                    True,
+                ),
+                (
+                    "comment_wrapped_tilde_then_tilde_plus_real_tee_subagent",
+                    [
+                        "<!--\n~~~\n-->\n",
+                        "~~~",
+                    ],
+                    True,
+                ),
+                (
+                    "backtick_then_comment_wrapped_tilde_plus_real_tee_subagent",
+                    [
+                        "```\n<!--\n~~",
+                        "~\n-->",
+                    ],
+                    True,
+                ),
+                (
+                    "tilde_then_comment_wrapped_backtick_plus_real_tee_subagent",
+                    [
+                        "~~~\n<!--\n``",
+                        "`\n-->",
+                    ],
+                    True,
+                ),
+                (
+                    "comment_wrapped_backtick_then_tilde_plus_real_tee_subagent",
+                    [
+                        "<!--\n```\n-->\n",
+                        "~~~",
+                    ],
+                    True,
+                ),
+                (
+                    "comment_wrapped_tilde_then_backtick_plus_real_tee_subagent",
+                    [
+                        "<!--\n~~~\n-->\n",
+                        "```",
+                    ],
+                    True,
+                ),
             ]
 
             def _spoofing_tee_chat(**_kw: Any) -> dict[str, Any]:
@@ -4361,6 +4594,15 @@ class HostInterceptedChatProposalTests(unittest.TestCase):
                         for strip_comments in (False, True):
                             persisted = (
                                 re.sub(r"<!--[\s\S]*?-->", "", full_text) if strip_comments else full_text
+                            )
+                            self.assertIsNone(
+                                _find_unclosed_code_fence(persisted),
+                                f"Unclosed fence for {vector_name} ({mode_name}, strip_comments={strip_comments}): {persisted!r}",
+                            )
+                            _, has_unclosed_comment = _strip_html_comments_linear(persisted)
+                            self.assertFalse(
+                                has_unclosed_comment,
+                                f"Unclosed comment for {vector_name} ({mode_name}, strip_comments={strip_comments}): {persisted!r}",
                             )
                             resolved = find_thread_staged_proposal_id(
                                 [
