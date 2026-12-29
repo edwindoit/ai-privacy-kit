@@ -17241,6 +17241,186 @@ class PeriodicMirrorAutoSyncAndNightlyGlinerTests(unittest.TestCase):
             self.assertEqual(sync_called["n"], 0, "Plaintext sync must NOT run after encrypt_pseudonym_maps flips True")
             self.assertFalse(plain_store.exists(), "Plaintext pseudonym store must NOT be created after encryption toggle")
 
+    def test_proposal_apply_on_encrypted_mirror_preserves_encryption_and_syncs_cleanly(self) -> None:
+        import hashlib
+        import hmac
+        from gateway.core import airlock as airlock_mod
+        from gateway.core.keystore import KeyFileKeyStore, KeyStoreError
+        from gateway.core.masked_mirror import (
+            ProjectPseudonymStore,
+            StagedProposalStore,
+            onboard_project_mirror,
+            stage_mirror_diff_as_proposal,
+        )
+
+        class _TestAEAD:
+            def __init__(self, key: bytes) -> None:
+                self._key = bytes(key)
+
+            def _keystream(self, nonce: bytes, length: int) -> bytes:
+                out = bytearray()
+                ctr = 0
+                while len(out) < length:
+                    out.extend(hashlib.sha256(self._key + nonce + ctr.to_bytes(4, "big")).digest())
+                    ctr += 1
+                return bytes(out[:length])
+
+            def encrypt(self, nonce: bytes, data: bytes, aad: bytes | None) -> bytes:
+                ks_b = self._keystream(nonce, len(data))
+                ct = bytes(a ^ b for a, b in zip(data, ks_b))
+                tag = hmac.new(self._key, nonce + (aad or b"") + ct, hashlib.sha256).digest()[:16]
+                return ct + tag
+
+            def decrypt(self, nonce: bytes, data: bytes, aad: bytes | None) -> bytes:
+                if len(data) < 16:
+                    raise ValueError("short ciphertext")
+                ct, tag = data[:-16], data[-16:]
+                exp = hmac.new(self._key, nonce + (aad or b"") + ct, hashlib.sha256).digest()[:16]
+                if not hmac.compare_digest(tag, exp):
+                    raise ValueError("auth tag mismatch")
+                ks_b = self._keystream(nonce, len(ct))
+                return bytes(a ^ b for a, b in zip(ct, ks_b))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = root / "enc_prop_vault"
+            src.mkdir()
+            real_note = src / "notes.md"
+            real_note.write_text(
+                "Client Nora Lindqvist at Northbridge Holdings requested a review.\n",
+                encoding="utf-8",
+            )
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            sep_key_dir = root / "keys"
+            sep_key_dir.mkdir(mode=0o700)
+            ks = KeyFileKeyStore(sep_key_dir)
+
+            with mock.patch.object(
+                airlock_mod,
+                "_resolve_aesgcm",
+                side_effect=lambda key, aead_cls=None: (aead_cls or _TestAEAD)(bytes(key)),
+            ):
+                rep = onboard_project_mirror(
+                    src,
+                    mirrors_root=mirrors_root,
+                    project_id="enc-prop-proj",
+                    profile="vault",
+                    verify_sandbox=False,
+                    seed_entities=False,
+                    encrypt_at_rest=True,
+                    keystore=ks,
+                )
+                state_dir = Path(rep.entry.state_dir)
+                enc_file = state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
+                plain_file = state_dir / ProjectPseudonymStore.FILENAME
+                self.assertTrue(enc_file.is_file())
+                self.assertFalse(plain_file.exists())
+
+                mir_note = Path(rep.entry.mirror_root) / "notes.md"
+                masked_orig = mir_note.read_text(encoding="utf-8")
+                self.assertNotIn("Nora Lindqvist", masked_orig)
+                mir_note.write_text(masked_orig + "Follow-up confirmed for Q3.\n", encoding="utf-8")
+
+                prop_store = StagedProposalStore(proposals_dir)
+                prop = stage_mirror_diff_as_proposal(
+                    {rep.entry.project_id: rep.entry.to_config()},
+                    store=prop_store,
+                    proposal_id="prop_e4c7a1b2",
+                    keystore=ks,
+                )
+                self.assertIsNotNone(prop)
+
+                cfg = ProxyConfig(
+                    host="127.0.0.1",
+                    port=0,
+                    audit_ledger_path=root / "enc_prop_audit.jsonl",
+                    mirrors_root=mirrors_root,
+                    proposals_dir=proposals_dir,
+                )
+                ctrl_store = ControlCenterStore(
+                    defaults=ControlCenterSettings(
+                        encrypt_pseudonym_maps=True,
+                        reconciler_review_mode="off",
+                    )
+                )
+                with PrivacyProxyServer(cfg, mirror_keystore=ks, control_store=ctrl_store) as srv:
+                    hdrs = {
+                        "Content-Type": "application/json",
+                        "X-Privacy-Control-Token": srv.control_token,
+                        "Origin": f"http://127.0.0.1:{srv.port}",
+                    }
+
+                    # Encrypted mirror file explorer works with resolved keystore
+                    st_files, _, raw_files = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        "/v1/control/mirrors/files?project=enc-prop-proj&limit=20",
+                        headers=hdrs,
+                    )
+                    self.assertEqual(st_files, 200, raw_files.decode("utf-8"))
+                    files_payload = json.loads(raw_files.decode("utf-8"))
+                    self.assertGreaterEqual(files_payload["total_files"], 1)
+
+                    # Apply staged proposal against encrypted mirror
+                    st_app, _, raw_app = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/proposals/prop_e4c7a1b2/apply",
+                        body=b"{}",
+                        headers=hdrs,
+                    )
+                    self.assertEqual(st_app, 200, raw_app.decode("utf-8"))
+                    app = json.loads(raw_app.decode("utf-8"))
+                    self.assertTrue(app["ok"])
+                    self.assertTrue(app["proposal_deleted"])
+                    self.assertEqual(app["applied_files"], ["notes.md"])
+                    self.assertEqual(app["conflict_files"], [])
+                    self.assertIsNone(prop_store.load("prop_e4c7a1b2"))
+
+                    # Real file has restored content + edit
+                    real_after = real_note.read_text(encoding="utf-8")
+                    self.assertIn("Nora Lindqvist", real_after)
+                    self.assertIn("Follow-up confirmed for Q3.", real_after)
+
+                    # Mirror re-synced cleanly and remains encrypted with ZERO plaintext map
+                    mir_after = mir_note.read_text(encoding="utf-8")
+                    self.assertNotIn("Nora Lindqvist", mir_after)
+                    self.assertIn("Follow-up confirmed for Q3.", mir_after)
+                    self.assertTrue(enc_file.is_file())
+                    self.assertFalse(plain_file.exists())
+                    reloaded = ProjectPseudonymStore.load(state_dir, "enc-prop-proj", keystore=ks)
+                    self.assertTrue(reloaded.encrypt_at_rest)
+
+                    # KeyStoreError surfaces cleanly as 500 keystore_error and retains proposal
+                    mir_note.write_text(mir_after + "Second update.\n", encoding="utf-8")
+                    prop2 = stage_mirror_diff_as_proposal(
+                        {rep.entry.project_id: rep.entry.to_config()},
+                        store=prop_store,
+                        proposal_id="prop_e4c7a1b3",
+                        keystore=ks,
+                    )
+                    self.assertIsNotNone(prop2)
+                    with mock.patch.object(
+                        ks,
+                        "get_key",
+                        side_effect=KeyStoreError("separated keystore temporarily locked"),
+                    ):
+                        st_err, _, raw_err = _http_raw_request(
+                            "127.0.0.1",
+                            srv.port,
+                            "POST",
+                            "/v1/control/proposals/prop_e4c7a1b3/apply",
+                            body=b"{}",
+                            headers=hdrs,
+                        )
+                    self.assertEqual(st_err, 500, raw_err.decode("utf-8"))
+                    err_body = json.loads(raw_err.decode("utf-8"))
+                    self.assertEqual(err_body["error"]["code"], "keystore_error")
+                    self.assertIsNotNone(prop_store.load("prop_e4c7a1b3"))
+
 
 if __name__ == "__main__":
     unittest.main()

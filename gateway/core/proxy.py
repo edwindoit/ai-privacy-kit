@@ -9846,7 +9846,17 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         )
         if not is_strict:
             try:
-                pstore = ProjectPseudonymStore.load(Path(entry.state_dir), entry.project_id)
+                preview_state_dir = Path(entry.state_dir)
+                preview_ks = (
+                    self._resolve_mirror_keystore(preview_state_dir)
+                    if self._mirror_store_is_encrypted(preview_state_dir, entry.project_id)
+                    else None
+                )
+                pstore = ProjectPseudonymStore.load(
+                    preview_state_dir,
+                    entry.project_id,
+                    keystore=preview_ks,
+                )
                 if norm_rel in pstore.strict_excluded_files():
                     is_strict = True
             except Exception:
@@ -10004,14 +10014,31 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
         manifest: dict[str, Any] = {}
         state_dir = Path(entry.state_dir)
-        map_path = state_dir / ProjectPseudonymStore.FILENAME
+        is_encrypted = self._mirror_store_is_encrypted(state_dir, entry.project_id)
+        store_path = (
+            state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
+            if is_encrypted
+            else state_dir / ProjectPseudonymStore.FILENAME
+        )
         try:
-            mst = os.lstat(map_path)
+            mst = os.lstat(store_path)
             if not stat.S_ISLNK(mst.st_mode) and stat.S_ISREG(mst.st_mode):
-                pstore = ProjectPseudonymStore.load(state_dir, entry.project_id)
+                files_ks = self._resolve_mirror_keystore(state_dir) if is_encrypted else None
+                pstore = ProjectPseudonymStore.load(state_dir, entry.project_id, keystore=files_ks)
                 manifest = dict(pstore.file_manifest)
         except FileNotFoundError:
             manifest = {}
+        except OptionalDependencyError as exc:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "encryption_unavailable",
+                "Optional 'cryptography' package is required to inspect an encrypted mirror.",
+            ) from exc
+        except KeyStoreError as exc:
+            raise _HttpRequestError(
+                500, "internal_error", "keystore_error", self._scrub_warning(exc)
+            ) from exc
         except (MirrorSecurityError, MirrorConflictError, ContractValidationError, OSError) as exc:
             raise _HttpRequestError(
                 500, "internal_error", "mirror_store_error", self._scrub_warning(exc)
@@ -10449,14 +10476,49 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     else ()
                 )
 
+                apply_keystore: MirrorKeyStore | None = None
+                any_encrypted = any(
+                    self._state.mirror_store_is_encrypted(cfg.state_dir, cfg.project_id)
+                    for cfg in project_configs.values()
+                )
+                if project_configs and (any_encrypted or self._state.mirror_keystore is not None):
+                    first_state_dir = next(iter(project_configs.values())).state_dir
+                    try:
+                        apply_keystore = self._state.resolve_mirror_keystore(first_state_dir)
+                        if isinstance(apply_keystore, KeyFileKeyStore):
+                            for cfg in project_configs.values():
+                                apply_keystore.validate_separated_from(cfg.state_dir)
+                    except KeyStoreError as exc:
+                        raise _HttpRequestError(
+                            500,
+                            "internal_error",
+                            "keystore_error",
+                            self._scrub_warning(exc, *source_roots),
+                        ) from exc
+
                 try:
                     apply_results = apply_staged_proposal(
                         proposal,
                         project_configs,
                         selected_paths=selected_paths,
                         force_conflicts=force,
+                        keystore=apply_keystore,
                         learned_person_names=vault_learned_names,
                     )
+                except OptionalDependencyError as exc:
+                    raise _HttpRequestError(
+                        503,
+                        "service_unavailable",
+                        "encryption_unavailable",
+                        "Optional 'cryptography' package is required to apply a proposal on an encrypted mirror.",
+                    ) from exc
+                except KeyStoreError as exc:
+                    raise _HttpRequestError(
+                        500,
+                        "internal_error",
+                        "keystore_error",
+                        self._scrub_warning(exc, *source_roots),
+                    ) from exc
                 except MirrorSecurityError as exc:
                     raise _HttpRequestError(
                         403, "forbidden", "proposal_apply_forbidden", self._scrub_warning(exc, *source_roots)

@@ -2159,6 +2159,11 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
                 action="store_true",
                 help="Skip the local LLM reconciler review step.",
             )
+            pp.add_argument(
+                "--key-dir",
+                default=None,
+                help="Optional separated 0700 directory for KeyFileKeyStore on headless servers.",
+            )
         pp.add_argument("--json", action="store_true", help="Output JSON.")
 
     vis = sub.add_parser(
@@ -4308,8 +4313,10 @@ def _summarize_proposal_modes(files: Sequence[Any]) -> str:
 
 
 def _run_proposals(args: argparse.Namespace) -> int:
+    from .core.keystore import KeyFileKeyStore, resolve_default_keystore  # noqa: PLC0415
     from .core.masked_mirror import (  # noqa: PLC0415
         MirrorProjectRegistry,
+        ProjectPseudonymStore,
         StagedProposalStore,
         apply_staged_proposal,
     )
@@ -4423,14 +4430,39 @@ def _run_proposals(args: argparse.Namespace) -> int:
 
     if action == "apply":
         reg = MirrorProjectRegistry.load_or_create(mirrors_root)
+        needed_pids = list(dict.fromkeys([*proposal.project_ids, *(sf.project_id for sf in proposal.files)]))
         project_configs: dict[str, Any] = {}
-        for pid in proposal.project_ids:
+        for pid in needed_pids:
             entry = reg.get(pid)
             if entry is None:
                 raise ContractValidationError(
                     f"Project {pid!r} referenced by {proposal.proposal_id} is not registered in {reg.registry_path}."
                 )
             project_configs[pid] = entry.to_config()
+
+        def _is_reg_nosym(p: Path) -> bool:
+            try:
+                st_p = os.lstat(p)
+            except OSError:
+                return False
+            return (not stat.S_ISLNK(st_p.st_mode)) and stat.S_ISREG(st_p.st_mode)
+
+        key_dir_arg_raw = getattr(args, "key_dir", None)
+        key_dir_arg = Path(key_dir_arg_raw).expanduser() if key_dir_arg_raw else None
+        apply_keystore: Any | None = None
+        encrypted_state_dirs = [
+            cfg.state_dir
+            for cfg in project_configs.values()
+            if _is_reg_nosym(cfg.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME)
+        ]
+        if encrypted_state_dirs:
+            apply_keystore = resolve_default_keystore(
+                key_file_dir=key_dir_arg,
+                state_dir=encrypted_state_dirs[0],
+            )
+            if isinstance(apply_keystore, KeyFileKeyStore):
+                for cfg in project_configs.values():
+                    apply_keystore.validate_separated_from(cfg.state_dir)
 
         rt_cfg = load_runtime_config()
         review_res = None
@@ -4475,6 +4507,7 @@ def _run_proposals(args: argparse.Namespace) -> int:
             proposal,
             project_configs,
             force_conflicts=bool(args.force),
+            keystore=apply_keystore,
             learned_person_names=vault_learned_names,
         )
         clean_apply = _is_clean_apply(results)

@@ -5870,6 +5870,152 @@ class VanillaProxyBrowserAndDesktopDriverTests(unittest.TestCase):
                 finally:
                     srv_prog_zero.shutdown()
 
+    def test_proposals_apply_cli_on_encrypted_mirror_preserves_encryption(self) -> None:
+        import hashlib
+        import hmac
+        from gateway.core import airlock as airlock_mod
+        from gateway.core.keystore import KeyFileKeyStore
+        from gateway.core.masked_mirror import (
+            ProjectPseudonymStore,
+            StagedProposalStore,
+            onboard_project_mirror,
+            stage_mirror_diff_as_proposal,
+        )
+
+        class _TestAEAD:
+            def __init__(self, key: bytes) -> None:
+                self._key = bytes(key)
+
+            def _keystream(self, nonce: bytes, length: int) -> bytes:
+                out = bytearray()
+                ctr = 0
+                while len(out) < length:
+                    out.extend(hashlib.sha256(self._key + nonce + ctr.to_bytes(4, "big")).digest())
+                    ctr += 1
+                return bytes(out[:length])
+
+            def encrypt(self, nonce: bytes, data: bytes, aad: bytes | None) -> bytes:
+                ks_b = self._keystream(nonce, len(data))
+                ct = bytes(a ^ b for a, b in zip(data, ks_b))
+                tag = hmac.new(self._key, nonce + (aad or b"") + ct, hashlib.sha256).digest()[:16]
+                return ct + tag
+
+            def decrypt(self, nonce: bytes, data: bytes, aad: bytes | None) -> bytes:
+                if len(data) < 16:
+                    raise ValueError("short ciphertext")
+                ct, tag = data[:-16], data[-16:]
+                exp = hmac.new(self._key, nonce + (aad or b"") + ct, hashlib.sha256).digest()[:16]
+                if not hmac.compare_digest(tag, exp):
+                    raise ValueError("auth tag mismatch")
+                ks_b = self._keystream(nonce, len(ct))
+                return bytes(a ^ b for a, b in zip(ct, ks_b))
+
+        def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = v2_cli.main(argv)
+            return rc, out_buf.getvalue(), err_buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            src = root / "enc-cli-vault"
+            src.mkdir()
+            real_note = src / "note.md"
+            real_note.write_text(
+                "Notes from Nora Lindqvist about Northbridge Holdings.\n",
+                encoding="utf-8",
+            )
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            sep_key_dir = root / "keys"
+            sep_key_dir.mkdir(mode=0o700)
+            ks = KeyFileKeyStore(sep_key_dir)
+
+            with mock.patch.object(
+                airlock_mod,
+                "_resolve_aesgcm",
+                side_effect=lambda key, aead_cls=None: (aead_cls or _TestAEAD)(bytes(key)),
+            ):
+                rep = onboard_project_mirror(
+                    src,
+                    mirrors_root=mirrors_root,
+                    project_id="enc-cli-prop",
+                    profile="vault",
+                    verify_sandbox=False,
+                    seed_entities=False,
+                    encrypt_at_rest=True,
+                    keystore=ks,
+                )
+                state_dir = Path(rep.entry.state_dir)
+                enc_file = state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
+                plain_file = state_dir / ProjectPseudonymStore.FILENAME
+                self.assertTrue(enc_file.is_file())
+                self.assertFalse(plain_file.exists())
+
+                mir_note = Path(rep.entry.mirror_root) / "note.md"
+                masked_before = mir_note.read_text(encoding="utf-8")
+                self.assertNotIn("Nora Lindqvist", masked_before)
+                mir_note.write_text(masked_before + "CLI edit confirmed.\n", encoding="utf-8")
+
+                prop_store = StagedProposalStore(proposals_dir)
+                prop = stage_mirror_diff_as_proposal(
+                    {rep.entry.project_id: rep.entry.to_config()},
+                    store=prop_store,
+                    proposal_id="prop_e9c1b2a3",
+                    keystore=ks,
+                )
+                self.assertIsNotNone(prop)
+
+                # 1. Co-located --key-dir inside state_dir MUST fail closed
+                bad_key_dir = state_dir / "bad-keys"
+                bad_key_dir.mkdir(mode=0o700)
+                rc_bad, _, err_bad = _run_cli([
+                    "proposals",
+                    "apply",
+                    "prop_e9c1b2a3",
+                    "--no-review",
+                    "--proposals-dir", str(proposals_dir),
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", ":memory:",
+                    "--key-dir", str(bad_key_dir),
+                    "--json",
+                ])
+                self.assertNotEqual(rc_bad, 0)
+                self.assertIn("proposals", err_bad)
+                self.assertIsNotNone(prop_store.load("prop_e9c1b2a3"))
+                self.assertNotIn("CLI edit confirmed.", real_note.read_text(encoding="utf-8"))
+
+                # 2. Valid separated --key-dir applies, re-syncs encrypted mirror, and deletes proposal
+                rc_ok, out_ok, err_ok = _run_cli([
+                    "proposals",
+                    "apply",
+                    "prop_e9c1b2a3",
+                    "--no-review",
+                    "--proposals-dir", str(proposals_dir),
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", ":memory:",
+                    "--key-dir", str(sep_key_dir),
+                    "--json",
+                ])
+                self.assertEqual(rc_ok, 0, err_ok)
+                payload = json.loads(out_ok)
+                self.assertTrue(payload["applied"])
+                self.assertTrue(payload["deleted"])
+                self.assertIsNone(prop_store.load("prop_e9c1b2a3"))
+
+                real_after = real_note.read_text(encoding="utf-8")
+                self.assertIn("Nora Lindqvist", real_after)
+                self.assertIn("CLI edit confirmed.", real_after)
+
+                mir_after = mir_note.read_text(encoding="utf-8")
+                self.assertNotIn("Nora Lindqvist", mir_after)
+                self.assertIn("CLI edit confirmed.", mir_after)
+                self.assertTrue(enc_file.is_file())
+                self.assertFalse(plain_file.exists())
+                reloaded = ProjectPseudonymStore.load(state_dir, "enc-cli-prop", keystore=ks)
+                self.assertTrue(reloaded.encrypt_at_rest)
+
 
 if __name__ == "__main__":
     unittest.main()

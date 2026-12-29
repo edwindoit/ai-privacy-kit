@@ -6622,9 +6622,14 @@ def apply_mirror_diff(
         )
         has_remaining_edits = bool(skipped_files or conflict_files or strict_blocked_files)
         if not has_remaining_edits:
+            was_encrypted = _lstat_store_file_exists(
+                config.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME,
+                label=ProjectPseudonymStore.ENCRYPTED_FILENAME,
+            )
             resync_result = sync_project_mirror(
                 config,
                 force_full=False,
+                encrypt_at_rest=was_encrypted,
                 keystore=keystore,
                 aead_cls=aead_cls,
                 learned_person_names=eff_learned_names or None,
@@ -9024,9 +9029,18 @@ def apply_staged_proposal(
 
         resync_result: MirrorSyncResult | None = None
         if (applied_files or deleted_files) and (cfg.mirror_root / ".git").is_dir():
+            was_encrypted = (
+                bool(pstore.encrypt_at_rest)
+                if pstore is not None
+                else _lstat_store_file_exists(
+                    cfg.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME,
+                    label=ProjectPseudonymStore.ENCRYPTED_FILENAME,
+                )
+            )
             resync_result = sync_project_mirror(
                 cfg,
                 force_full=False,
+                encrypt_at_rest=was_encrypted,
                 keystore=keystore,
                 aead_cls=aead_cls,
                 learned_person_names=(
